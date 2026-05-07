@@ -14,6 +14,7 @@ from tasty_checklist import (
     check_risk,
     classify_portfolio_health,
     entry_quality,
+    group_open_strategies,
     minimum_account_size_for,
     PositionLeg,
     select_auto_width_candidates,
@@ -283,13 +284,57 @@ def test_verdict_line_marks_entry_ok_when_credit_meets_preferred():
 def test_defined_risk_max_loss_uses_one_side_for_iron_condor():
     exp = date(2026, 5, 29)
     legs = [
-        PositionLeg(symbol="SPY  260529P00710000", underlying="SPY", expiration=exp, option_type="put", strike=710, quantity=-1),
-        PositionLeg(symbol="SPY  260529P00705000", underlying="SPY", expiration=exp, option_type="put", strike=705, quantity=1),
-        PositionLeg(symbol="SPY  260529C00750000", underlying="SPY", expiration=exp, option_type="call", strike=750, quantity=-1),
-        PositionLeg(symbol="SPY  260529C00755000", underlying="SPY", expiration=exp, option_type="call", strike=755, quantity=1),
+        PositionLeg(symbol="SPY  260529P00710000", underlying="SPY", expiration=exp, option_type="put", strike=710, quantity=-1, average_open_price=1.20),
+        PositionLeg(symbol="SPY  260529P00705000", underlying="SPY", expiration=exp, option_type="put", strike=705, quantity=1, average_open_price=0.40),
+        PositionLeg(symbol="SPY  260529C00750000", underlying="SPY", expiration=exp, option_type="call", strike=750, quantity=-1, average_open_price=1.10),
+        PositionLeg(symbol="SPY  260529C00755000", underlying="SPY", expiration=exp, option_type="call", strike=755, quantity=1, average_open_price=0.30),
     ]
 
-    assert calculate_defined_risk_max_loss(legs) == 500
+    strategies = group_open_strategies(legs)
+
+    assert len(strategies) == 1
+    assert strategies[0].strategy == "iron-condor"
+    assert strategies[0].net_credit == 160
+    assert calculate_defined_risk_max_loss(legs) == 340
+
+
+def test_group_open_strategies_classifies_credit_spreads_and_strangles():
+    exp = date(2026, 5, 29)
+    put_spread = [
+        PositionLeg(symbol="SPY  260529P00710000", underlying="SPY", expiration=exp, option_type="put", strike=710, quantity=-1, average_open_price=0.90),
+        PositionLeg(symbol="SPY  260529P00705000", underlying="SPY", expiration=exp, option_type="put", strike=705, quantity=1, average_open_price=0.20),
+    ]
+    call_spread = [
+        PositionLeg(symbol="QQQ  260529C00450000", underlying="QQQ", expiration=exp, option_type="call", strike=450, quantity=-1, average_open_price=0.80),
+        PositionLeg(symbol="QQQ  260529C00455000", underlying="QQQ", expiration=exp, option_type="call", strike=455, quantity=1, average_open_price=0.30),
+    ]
+    strangle = [
+        PositionLeg(symbol="IWM  260529P00190000", underlying="IWM", expiration=exp, option_type="put", strike=190, quantity=-1, average_open_price=1.00),
+        PositionLeg(symbol="IWM  260529C00220000", underlying="IWM", expiration=exp, option_type="call", strike=220, quantity=-1, average_open_price=1.10),
+    ]
+
+    strategies = group_open_strategies(put_spread + call_spread + strangle)
+
+    by_name = {strategy.strategy: strategy for strategy in strategies}
+    assert by_name["put-credit-spread"].max_loss == 430
+    assert by_name["call-credit-spread"].max_loss == 450
+    assert by_name["short-strangle"].max_loss is None
+    assert by_name["short-strangle"].note == "UNDEFINED RISK"
+
+
+def test_group_open_strategies_marks_unknown_complex_review_required():
+    exp = date(2026, 5, 29)
+    legs = [
+        PositionLeg(symbol="SPY  260529P00710000", underlying="SPY", expiration=exp, option_type="put", strike=710, quantity=-1),
+        PositionLeg(symbol="SPY  260529P00705000", underlying="SPY", expiration=exp, option_type="put", strike=705, quantity=1),
+        PositionLeg(symbol="SPY  260529P00700000", underlying="SPY", expiration=exp, option_type="put", strike=700, quantity=1),
+    ]
+
+    strategies = group_open_strategies(legs)
+
+    assert len(strategies) == 1
+    assert strategies[0].strategy == "unknown-complex"
+    assert strategies[0].note == "REVIEW REQUIRED"
 
 
 def test_portfolio_health_blocks_when_open_risk_exceeds_max():
@@ -304,13 +349,24 @@ def test_portfolio_health_blocks_when_open_risk_exceeds_max():
 
 def test_portfolio_health_warns_for_position_count_and_negative_theta():
     settings = Settings(max_open_positions=2)
-    state = PortfolioState(net_liq=10_000, open_positions=3, open_risk=100, portfolio_theta=-1.25)
+    state = PortfolioState(
+        net_liq=10_000,
+        open_positions=3,
+        open_risk=100,
+        portfolio_theta=-1.25,
+        raw_option_legs=10,
+        grouped_strategies=3,
+        undefined_risk_count=1,
+        review_required_count=1,
+    )
 
     classified = classify_portfolio_health(state, settings)
 
     assert classified.health_status == "CAUTION"
     assert "position count exceeds configured max" in classified.health_warnings
     assert "theta is low or negative for premium selling" in classified.health_warnings
+    assert "undefined-risk strategy present" in classified.health_warnings
+    assert "complex strategy requires review" in classified.health_warnings
 
 
 def test_risk_decision_warns_when_trade_increases_concentrated_delta():

@@ -189,6 +189,10 @@ class PortfolioState(BaseModel):
     net_liq: float
     open_positions: int
     open_risk: float
+    raw_option_legs: int = 0
+    grouped_strategies: int = 0
+    undefined_risk_count: int = 0
+    review_required_count: int = 0
     portfolio_delta: float = 0.0
     portfolio_theta: float = 0.0
     buying_power_used: float | None = None
@@ -226,6 +230,17 @@ class PositionLeg(BaseModel):
     strike: float
     quantity: int
     average_open_price: float | None = None
+
+
+class OpenStrategy(BaseModel):
+    strategy: str
+    underlying: str
+    expiration: date
+    quantity: int
+    legs: list[PositionLeg]
+    max_loss: float | None = None
+    net_credit: float = 0.0
+    note: str = ""
 
 
 class GreekPoint(BaseModel):
@@ -457,35 +472,142 @@ async def resolve_position_streamers(session: Any, positions: list[Any]) -> dict
 
 
 def calculate_defined_risk_max_loss(legs: list[PositionLeg]) -> float:
+    return round(sum(strategy.max_loss or 0 for strategy in group_open_strategies(legs)), 2)
+
+
+def leg_net_credit(leg: PositionLeg) -> float:
+    if leg.average_open_price is None:
+        return 0.0
+    return -leg.quantity * leg.average_open_price * CONTRACT_MULTIPLIER
+
+
+def strategy_net_credit(legs: list[PositionLeg]) -> float:
+    return round(sum(leg_net_credit(leg) for leg in legs), 2)
+
+
+def vertical_strategy(group_legs: list[PositionLeg], option_type: str) -> OpenStrategy | None:
+    if len(group_legs) != 2 or any(leg.option_type != option_type for leg in group_legs):
+        return None
+    short = next((leg for leg in group_legs if leg.quantity < 0), None)
+    long = next((leg for leg in group_legs if leg.quantity > 0), None)
+    if not short or not long or abs(short.quantity) != abs(long.quantity):
+        return None
+    if option_type == "put" and not long.strike < short.strike:
+        return None
+    if option_type == "call" and not long.strike > short.strike:
+        return None
+    width = abs(short.strike - long.strike)
+    net_credit = strategy_net_credit(group_legs)
+    max_loss = max(width * CONTRACT_MULTIPLIER * abs(short.quantity) - net_credit, 0)
+    return OpenStrategy(
+        strategy=f"{option_type}-credit-spread",
+        underlying=short.underlying,
+        expiration=short.expiration,
+        quantity=abs(short.quantity),
+        legs=group_legs,
+        max_loss=round(max_loss, 2),
+        net_credit=net_credit,
+    )
+
+
+def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
+    strategies: list[OpenStrategy] = []
     grouped: dict[tuple[str, date], list[PositionLeg]] = {}
     for leg in legs:
         grouped.setdefault((leg.underlying, leg.expiration), []).append(leg)
 
-    total_risk = 0.0
-    for group_legs in grouped.values():
-        side_risks: list[float] = []
-        for option_type in ("put", "call"):
-            side = [leg for leg in group_legs if leg.option_type == option_type]
-            shorts = [leg for leg in side if leg.quantity < 0]
-            longs = [leg for leg in side if leg.quantity > 0]
-            for short in shorts:
-                candidates = [
-                    long
-                    for long in longs
-                    if (option_type == "put" and long.strike < short.strike)
-                    or (option_type == "call" and long.strike > short.strike)
-                ]
-                if not candidates:
-                    continue
-                long = min(candidates, key=lambda item: abs(item.strike - short.strike))
-                paired_qty = min(abs(short.quantity), abs(long.quantity))
-                width = abs(short.strike - long.strike)
-                side_risks.append(width * CONTRACT_MULTIPLIER * paired_qty)
-        if len(side_risks) >= 2:
-            total_risk += max(side_risks)
-        else:
-            total_risk += sum(side_risks)
-    return round(total_risk, 2)
+    for (underlying, expiration), group_legs in grouped.items():
+        group_legs = sorted(group_legs, key=lambda leg: (leg.option_type, leg.strike, leg.quantity))
+        abs_quantities = {abs(leg.quantity) for leg in group_legs}
+        quantity = min(abs_quantities) if abs_quantities else 0
+
+        if len(group_legs) == 1:
+            leg = group_legs[0]
+            strategies.append(
+                OpenStrategy(
+                    strategy="single-leg",
+                    underlying=underlying,
+                    expiration=expiration,
+                    quantity=abs(leg.quantity),
+                    legs=group_legs,
+                    max_loss=None if leg.quantity < 0 else abs(leg.quantity) * (leg.average_open_price or 0) * CONTRACT_MULTIPLIER,
+                    net_credit=strategy_net_credit(group_legs),
+                    note="UNDEFINED RISK" if leg.quantity < 0 else "",
+                )
+            )
+            continue
+
+        put_vertical = vertical_strategy(group_legs, "put")
+        if put_vertical:
+            strategies.append(put_vertical)
+            continue
+
+        call_vertical = vertical_strategy(group_legs, "call")
+        if call_vertical:
+            strategies.append(call_vertical)
+            continue
+
+        puts = [leg for leg in group_legs if leg.option_type == "put"]
+        calls = [leg for leg in group_legs if leg.option_type == "call"]
+        put_vertical = vertical_strategy(puts, "put") if len(puts) == 2 else None
+        call_vertical = vertical_strategy(calls, "call") if len(calls) == 2 else None
+        if (
+            len(group_legs) == 4
+            and put_vertical
+            and call_vertical
+            and {abs(leg.quantity) for leg in group_legs} == {quantity}
+        ):
+            net_credit = strategy_net_credit(group_legs)
+            put_width = max(leg.strike for leg in puts) - min(leg.strike for leg in puts)
+            call_width = max(leg.strike for leg in calls) - min(leg.strike for leg in calls)
+            max_loss = max(put_width, call_width) * CONTRACT_MULTIPLIER * quantity - net_credit
+            strategies.append(
+                OpenStrategy(
+                    strategy="iron-condor",
+                    underlying=underlying,
+                    expiration=expiration,
+                    quantity=quantity,
+                    legs=group_legs,
+                    max_loss=round(max(max_loss, 0), 2),
+                    net_credit=net_credit,
+                )
+            )
+            continue
+
+        if (
+            len(group_legs) == 2
+            and len(puts) == 1
+            and len(calls) == 1
+            and all(leg.quantity < 0 for leg in group_legs)
+            and abs(puts[0].quantity) == abs(calls[0].quantity)
+        ):
+            strategies.append(
+                OpenStrategy(
+                    strategy="short-strangle",
+                    underlying=underlying,
+                    expiration=expiration,
+                    quantity=abs(puts[0].quantity),
+                    legs=group_legs,
+                    max_loss=None,
+                    net_credit=strategy_net_credit(group_legs),
+                    note="UNDEFINED RISK",
+                )
+            )
+            continue
+
+        strategies.append(
+            OpenStrategy(
+                strategy="unknown-complex",
+                underlying=underlying,
+                expiration=expiration,
+                quantity=quantity,
+                legs=group_legs,
+                max_loss=None,
+                net_credit=strategy_net_credit(group_legs),
+                note="REVIEW REQUIRED",
+            )
+        )
+    return strategies
 
 
 def classify_portfolio_health(state: PortfolioState, settings: Settings) -> PortfolioState:
@@ -498,6 +620,12 @@ def classify_portfolio_health(state: PortfolioState, settings: Settings) -> Port
     if state.open_positions > settings.max_open_positions:
         status = "CAUTION" if status == "HEALTHY" else status
         warnings.append("position count exceeds configured max")
+    if state.undefined_risk_count:
+        status = "CAUTION" if status == "HEALTHY" else status
+        warnings.append("undefined-risk strategy present")
+    if state.review_required_count:
+        status = "CAUTION" if status == "HEALTHY" else status
+        warnings.append("complex strategy requires review")
     if abs(state.portfolio_delta) >= settings.max_abs_delta_exposure * 0.75:
         status = "CAUTION" if status == "HEALTHY" else status
         warnings.append("directional delta is concentrated")
@@ -557,10 +685,19 @@ async def live_portfolio_state(
         if equity_bp is not None:
             buying_power_used = max(net_liq - equity_bp, 0)
 
+    strategies = group_open_strategies(legs)
+    defined_risk = sum(strategy.max_loss or 0 for strategy in strategies)
+    undefined_count = sum(1 for strategy in strategies if strategy.note == "UNDEFINED RISK")
+    review_count = sum(1 for strategy in strategies if strategy.note == "REVIEW REQUIRED")
+
     state = PortfolioState(
         net_liq=net_liq,
-        open_positions=len(option_positions),
-        open_risk=calculate_defined_risk_max_loss(legs),
+        open_positions=len(strategies),
+        open_risk=round(defined_risk, 2),
+        raw_option_legs=len(option_positions),
+        grouped_strategies=len(strategies),
+        undefined_risk_count=undefined_count,
+        review_required_count=review_count,
         portfolio_delta=round(portfolio_delta, 1),
         portfolio_theta=round(portfolio_theta, 2),
         buying_power_used=buying_power_used,
@@ -882,9 +1019,14 @@ def print_portfolio_snapshot(state: PortfolioState, settings: Settings) -> None:
     print(
         f"{state.health_status} | net liq ${state.net_liq:,.0f} | "
         f"open risk ${state.open_risk:,.0f}/${max_portfolio_risk:,.0f} | "
-        f"option pos {state.open_positions}/{settings.max_open_positions} | "
+        f"grouped strategies {state.grouped_strategies}/{settings.max_open_positions} | "
         f"delta {state.portfolio_delta:+.0f} | theta {state.portfolio_theta:+.2f} | "
         f"BP used {bp_used} | short premium ${state.short_premium_exposure:,.0f}"
+    )
+    print(
+        f"raw option legs: {state.raw_option_legs} | grouped strategies: {state.grouped_strategies} | "
+        f"defined-risk open risk: ${state.open_risk:,.0f} | "
+        f"undefined-risk: {state.undefined_risk_count} | review required: {state.review_required_count}"
     )
     if state.health_warnings:
         print(f"Warnings: {', '.join(state.health_warnings)}")
