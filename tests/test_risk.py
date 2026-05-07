@@ -1,0 +1,249 @@
+from datetime import date
+
+from tasty_checklist import (
+    ChainOption,
+    OptionLeg,
+    PortfolioState,
+    QuotePoint,
+    Settings,
+    StrategyCandidate,
+    StrategyType,
+    AUTO_WIDTH_BLOCK_REASON,
+    build_candidates,
+    check_risk,
+    entry_quality,
+    minimum_account_size_for,
+    select_auto_width_candidates,
+    smallest_available_candidate,
+    validate_candidate_structure,
+)
+
+
+def test_iron_condor_risk_uses_one_side_width_minus_credit():
+    candidate = StrategyCandidate(
+        strategy=StrategyType.IRON_CONDOR,
+        underlying="SPY",
+        expiration=date(2026, 6, 19),
+        dte=43,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY P1", streamer_symbol=".P1", option_type="put", strike=500, expiration=date(2026, 6, 19), quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P1", bid=1.2, ask=1.3)),
+            OptionLeg(role="long_put", occ_symbol="SPY P2", streamer_symbol=".P2", option_type="put", strike=495, expiration=date(2026, 6, 19), quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P2", bid=0.4, ask=0.5)),
+            OptionLeg(role="short_call", occ_symbol="SPY C1", streamer_symbol=".C1", option_type="call", strike=560, expiration=date(2026, 6, 19), quantity=-1, delta=0.2, quote=QuotePoint(symbol=".C1", bid=1.1, ask=1.2)),
+            OptionLeg(role="long_call", occ_symbol="SPY C2", streamer_symbol=".C2", option_type="call", strike=565, expiration=date(2026, 6, 19), quantity=1, delta=0.1, quote=QuotePoint(symbol=".C2", bid=0.3, ask=0.4)),
+        ],
+    )
+
+    assert candidate.credit_mid == 1.6
+    assert candidate.max_width == 5
+    assert candidate.max_risk == 340
+    assert candidate.delta_exposure == 0
+
+
+def test_guardrail_blocks_position_count_and_trade_risk():
+    candidate = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=date(2026, 6, 19),
+        dte=43,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY P1", streamer_symbol=".P1", option_type="put", strike=500, expiration=date(2026, 6, 19), quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P1", bid=1.0, ask=1.1)),
+            OptionLeg(role="long_put", occ_symbol="SPY P2", streamer_symbol=".P2", option_type="put", strike=490, expiration=date(2026, 6, 19), quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P2", bid=0.2, ask=0.3)),
+        ],
+    )
+    settings = Settings(max_trade_risk_pct=0.01, max_open_positions=1)
+    state = PortfolioState(net_liq=25_000, open_positions=1, open_risk=0)
+
+    decision = check_risk(candidate, state, settings)
+
+    assert not decision.allowed
+    assert any("trade risk" in reason for reason in decision.reasons)
+    assert any("position count" in reason for reason in decision.reasons)
+
+
+def test_put_credit_spread_never_selects_call_long_leg():
+    exp = date(2026, 5, 29)
+    options = [
+        ChainOption("SPY  260529P00710000", ".SPY260529P710", "put", 710, exp),
+        ChainOption("SPY  260529C00705000", ".SPY260529C705", "call", 705, exp),
+        ChainOption("SPY  260529P00705000", ".SPY260529P705", "put", 705, exp),
+    ]
+    greeks = {
+        ".SPY260529P710": -0.20,
+        ".SPY260529C705": 0.50,
+        ".SPY260529P705": -0.10,
+    }
+
+    candidates = build_candidates("SPY", exp, 22, options, greeks, {}, 5, 0.20, require_quotes=False)
+    put_spread = next(c for c in candidates if c.strategy == StrategyType.PUT_CREDIT_SPREAD)
+
+    long_leg = next(leg for leg in put_spread.legs if leg.role == "long_put")
+    assert long_leg.option_type == "put"
+    assert long_leg.occ_symbol == "SPY  260529P00705000"
+    assert long_leg.strike == 705
+
+
+def test_call_credit_spread_never_selects_put_long_leg():
+    exp = date(2026, 5, 29)
+    options = [
+        ChainOption("SPY  260529C00710000", ".SPY260529C710", "call", 710, exp),
+        ChainOption("SPY  260529P00715000", ".SPY260529P715", "put", 715, exp),
+        ChainOption("SPY  260529C00715000", ".SPY260529C715", "call", 715, exp),
+    ]
+    greeks = {
+        ".SPY260529C710": 0.20,
+        ".SPY260529P715": -0.50,
+        ".SPY260529C715": 0.10,
+    }
+
+    candidates = build_candidates("SPY", exp, 22, options, greeks, {}, 5, 0.20, require_quotes=False)
+    call_spread = next(c for c in candidates if c.strategy == StrategyType.CALL_CREDIT_SPREAD)
+
+    long_leg = next(leg for leg in call_spread.legs if leg.role == "long_call")
+    assert long_leg.option_type == "call"
+    assert long_leg.occ_symbol == "SPY  260529C00715000"
+    assert long_leg.strike == 715
+
+
+def test_malformed_mixed_type_spread_is_rejected():
+    exp = date(2026, 5, 29)
+    candidate = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529C00705000", streamer_symbol=".C705", option_type="put", strike=705, expiration=exp, quantity=1),
+        ],
+    )
+
+    is_valid, reason = validate_candidate_structure(candidate, requested_width=5)
+
+    assert not is_valid
+    assert "OCC symbol is call" in reason
+
+
+def test_auto_width_returns_widest_candidate_that_fits_trade_risk():
+    exp = date(2026, 5, 29)
+    state = PortfolioState(net_liq=3_681, open_positions=0, open_risk=0)
+    settings = Settings(max_trade_risk_pct=0.02)
+    one_wide = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=0.55, ask=0.60)),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529P00709000", streamer_symbol=".P709", option_type="put", strike=709, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P709", bid=0.20, ask=0.25)),
+        ],
+    )
+    two_wide = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=0.80, ask=0.85)),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529P00708000", streamer_symbol=".P708", option_type="put", strike=708, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P708", bid=0.30, ask=0.35)),
+        ],
+    )
+
+    selected = select_auto_width_candidates([one_wide, two_wide], state, settings)
+
+    assert len(selected) == 1
+    assert selected[0].max_width == 1
+    assert selected[0].max_risk <= state.net_liq * settings.max_trade_risk_pct
+
+
+def test_auto_width_returns_empty_when_no_candidate_fits_trade_risk():
+    exp = date(2026, 5, 29)
+    state = PortfolioState(net_liq=3_681, open_positions=0, open_risk=0)
+    settings = Settings(max_trade_risk_pct=0.02)
+    candidate = StrategyCandidate(
+        strategy=StrategyType.CALL_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_call", occ_symbol="SPY  260529C00710000", streamer_symbol=".C710", option_type="call", strike=710, expiration=exp, quantity=-1, delta=0.2, quote=QuotePoint(symbol=".C710", bid=0.20, ask=0.25)),
+            OptionLeg(role="long_call", occ_symbol="SPY  260529C00711000", streamer_symbol=".C711", option_type="call", strike=711, expiration=exp, quantity=1, delta=0.1, quote=QuotePoint(symbol=".C711", bid=0.05, ask=0.10)),
+        ],
+    )
+
+    selected = select_auto_width_candidates([candidate], state, settings)
+
+    assert selected == []
+    assert AUTO_WIDTH_BLOCK_REASON == "NO TRADE: smallest available spread still exceeds risk limit."
+
+
+def test_smallest_available_spread_and_min_account_size_for_no_fit_message():
+    exp = date(2026, 5, 29)
+    settings = Settings(max_trade_risk_pct=0.02)
+    one_wide = StrategyCandidate(
+        strategy=StrategyType.CALL_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_call", occ_symbol="SPY  260529C00710000", streamer_symbol=".C710", option_type="call", strike=710, expiration=exp, quantity=-1, delta=0.2, quote=QuotePoint(symbol=".C710", bid=0.20, ask=0.25)),
+            OptionLeg(role="long_call", occ_symbol="SPY  260529C00711000", streamer_symbol=".C711", option_type="call", strike=711, expiration=exp, quantity=1, delta=0.1, quote=QuotePoint(symbol=".C711", bid=0.05, ask=0.10)),
+        ],
+    )
+    two_wide = StrategyCandidate(
+        strategy=StrategyType.CALL_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_call", occ_symbol="SPY  260529C00710000", streamer_symbol=".C710", option_type="call", strike=710, expiration=exp, quantity=-1, delta=0.2, quote=QuotePoint(symbol=".C710", bid=0.45, ask=0.50)),
+            OptionLeg(role="long_call", occ_symbol="SPY  260529C00712000", streamer_symbol=".C712", option_type="call", strike=712, expiration=exp, quantity=1, delta=0.1, quote=QuotePoint(symbol=".C712", bid=0.10, ask=0.15)),
+        ],
+    )
+
+    smallest = smallest_available_candidate([two_wide, one_wide])
+
+    assert smallest == one_wide
+    assert smallest.max_risk == 85
+    assert minimum_account_size_for(smallest, settings) == 4250
+
+
+def _put_spread_with_credit(short_bid: float, short_ask: float, long_bid: float, long_ask: float) -> StrategyCandidate:
+    exp = date(2026, 5, 29)
+    return StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=short_bid, ask=short_ask)),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529P00705000", streamer_symbol=".P705", option_type="put", strike=705, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P705", bid=long_bid, ask=long_ask)),
+        ],
+    )
+
+
+def test_entry_quality_pass_skinny_and_block_thresholds():
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    settings = Settings()
+
+    good = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    skinny = _put_spread_with_credit(0.75, 0.85, 0.10, 0.20)
+    blocked = _put_spread_with_credit(0.55, 0.65, 0.10, 0.20)
+
+    assert good.credit_to_width == 0.18
+    assert entry_quality(good, check_risk(good, state, settings)).status == "PASS"
+    assert skinny.credit_to_width == 0.13
+    assert entry_quality(skinny, check_risk(skinny, state, settings)).status == "PASS-BUT-SKINNY"
+    assert blocked.credit_to_width == 0.09
+    assert entry_quality(blocked, check_risk(blocked, state, settings)).status == "BLOCK"
+
+
+def test_entry_quality_warns_when_market_width_exceeds_ten_percent_of_credit():
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    settings = Settings()
+    candidate = _put_spread_with_credit(1.00, 1.30, 0.20, 0.30)
+
+    quality = entry_quality(candidate, check_risk(candidate, state, settings))
+
+    assert candidate.bid_ask_spread_quality > 0.10
+    assert quality.status == "PASS"
+    assert quality.warnings == ["wide market"]
