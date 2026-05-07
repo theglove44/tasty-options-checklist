@@ -22,6 +22,7 @@ DB_PATH = Path("trades.sqlite3")
 CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
+DTE_BUCKET_LABELS = ["0DTE", "1-7 DTE", "8-30 DTE", "31+ DTE"]
 
 
 class StrategyType(str, Enum):
@@ -197,6 +198,7 @@ class PortfolioState(BaseModel):
     portfolio_theta: float = 0.0
     buying_power_used: float | None = None
     short_premium_exposure: float = 0.0
+    expiry_buckets: list["PortfolioBucket"] = Field(default_factory=list)
     health_status: str = "HEALTHY"
     health_warnings: list[str] = Field(default_factory=list)
 
@@ -241,6 +243,15 @@ class OpenStrategy(BaseModel):
     max_loss: float | None = None
     net_credit: float = 0.0
     note: str = ""
+
+
+class PortfolioBucket(BaseModel):
+    label: str
+    grouped_strategies: int = 0
+    defined_risk: float = 0.0
+    delta: float = 0.0
+    theta: float = 0.0
+    short_premium: float = 0.0
 
 
 class GreekPoint(BaseModel):
@@ -610,6 +621,45 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
     return strategies
 
 
+def dte_bucket_label(expiration: date, today: date) -> str:
+    dte = (expiration - today).days
+    if dte <= 0:
+        return "0DTE"
+    if dte <= 7:
+        return "1-7 DTE"
+    if dte <= 30:
+        return "8-30 DTE"
+    return "31+ DTE"
+
+
+def bucket_open_strategies(
+    strategies: list[OpenStrategy],
+    greeks: dict[str, GreekPoint],
+    quotes: dict[str, QuotePoint],
+    today: date,
+) -> list[PortfolioBucket]:
+    buckets = {label: PortfolioBucket(label=label) for label in DTE_BUCKET_LABELS}
+    for strategy in strategies:
+        bucket = buckets[dte_bucket_label(strategy.expiration, today)]
+        bucket.grouped_strategies += 1
+        bucket.defined_risk = round(bucket.defined_risk + (strategy.max_loss or 0), 2)
+        for leg in strategy.legs:
+            point = greeks.get(leg.streamer_symbol or "")
+            if point:
+                bucket.delta += leg.quantity * point.delta * CONTRACT_MULTIPLIER
+                bucket.theta += leg.quantity * point.theta * CONTRACT_MULTIPLIER
+            if leg.quantity < 0:
+                quote = quotes.get(leg.streamer_symbol or "")
+                mark = quote.mid if quote else leg.average_open_price
+                if mark is not None:
+                    bucket.short_premium += abs(leg.quantity) * mark * CONTRACT_MULTIPLIER
+    for bucket in buckets.values():
+        bucket.delta = round(bucket.delta, 1)
+        bucket.theta = round(bucket.theta, 2)
+        bucket.short_premium = round(bucket.short_premium, 2)
+    return [buckets[label] for label in DTE_BUCKET_LABELS]
+
+
 def classify_portfolio_health(state: PortfolioState, settings: Settings) -> PortfolioState:
     warnings: list[str] = []
     max_portfolio_risk = state.net_liq * settings.max_portfolio_risk_pct
@@ -702,6 +752,7 @@ async def live_portfolio_state(
         portfolio_theta=round(portfolio_theta, 2),
         buying_power_used=buying_power_used,
         short_premium_exposure=round(short_premium, 2),
+        expiry_buckets=bucket_open_strategies(strategies, greeks, quotes, date.today()),
     )
     return classify_portfolio_health(state, settings)
 
@@ -1028,6 +1079,13 @@ def print_portfolio_snapshot(state: PortfolioState, settings: Settings) -> None:
         f"defined-risk open risk: ${state.open_risk:,.0f} | "
         f"undefined-risk: {state.undefined_risk_count} | review required: {state.review_required_count}"
     )
+    if state.expiry_buckets:
+        for bucket in state.expiry_buckets:
+            print(
+                f"{bucket.label}: strategies {bucket.grouped_strategies} | "
+                f"risk ${bucket.defined_risk:,.0f} | delta {bucket.delta:+.0f} | "
+                f"theta {bucket.theta:+.2f} | short premium ${bucket.short_premium:,.0f}"
+            )
     if state.health_warnings:
         print(f"Warnings: {', '.join(state.health_warnings)}")
 

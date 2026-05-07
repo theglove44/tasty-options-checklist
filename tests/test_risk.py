@@ -9,11 +9,14 @@ from tasty_checklist import (
     StrategyCandidate,
     StrategyType,
     AUTO_WIDTH_BLOCK_REASON,
+    bucket_open_strategies,
     calculate_defined_risk_max_loss,
     build_candidates,
     check_risk,
     classify_portfolio_health,
+    dte_bucket_label,
     entry_quality,
+    GreekPoint,
     group_open_strategies,
     minimum_account_size_for,
     PositionLeg,
@@ -335,6 +338,52 @@ def test_group_open_strategies_marks_unknown_complex_review_required():
     assert len(strategies) == 1
     assert strategies[0].strategy == "unknown-complex"
     assert strategies[0].note == "REVIEW REQUIRED"
+
+
+def test_dte_bucket_labels():
+    today = date(2026, 5, 7)
+
+    assert dte_bucket_label(today, today) == "0DTE"
+    assert dte_bucket_label(date(2026, 5, 14), today) == "1-7 DTE"
+    assert dte_bucket_label(date(2026, 6, 6), today) == "8-30 DTE"
+    assert dte_bucket_label(date(2026, 6, 7), today) == "31+ DTE"
+
+
+def test_bucket_open_strategies_aggregates_grouped_metrics():
+    today = date(2026, 5, 7)
+    zero_exp = today
+    month_exp = date(2026, 5, 29)
+    legs = [
+        PositionLeg(symbol="SPY  260507P00710000", streamer_symbol=".P710", underlying="SPY", expiration=zero_exp, option_type="put", strike=710, quantity=-1, average_open_price=1.20),
+        PositionLeg(symbol="SPY  260507P00705000", streamer_symbol=".P705", underlying="SPY", expiration=zero_exp, option_type="put", strike=705, quantity=1, average_open_price=0.40),
+        PositionLeg(symbol="QQQ  260529C00450000", streamer_symbol=".C450", underlying="QQQ", expiration=month_exp, option_type="call", strike=450, quantity=-1, average_open_price=0.80),
+        PositionLeg(symbol="QQQ  260529C00455000", streamer_symbol=".C455", underlying="QQQ", expiration=month_exp, option_type="call", strike=455, quantity=1, average_open_price=0.30),
+    ]
+    strategies = group_open_strategies(legs)
+    greeks = {
+        ".P710": GreekPoint(delta=-0.20, theta=-0.15),
+        ".P705": GreekPoint(delta=-0.10, theta=-0.05),
+        ".C450": GreekPoint(delta=0.20, theta=-0.10),
+        ".C455": GreekPoint(delta=0.10, theta=-0.03),
+    }
+    quotes = {
+        ".P710": QuotePoint(symbol=".P710", bid=1.10, ask=1.30),
+        ".C450": QuotePoint(symbol=".C450", bid=0.70, ask=0.90),
+    }
+
+    buckets = {bucket.label: bucket for bucket in bucket_open_strategies(strategies, greeks, quotes, today)}
+
+    assert buckets["0DTE"].grouped_strategies == 1
+    assert buckets["0DTE"].defined_risk == 420
+    assert buckets["0DTE"].delta == 10
+    assert buckets["0DTE"].theta == 10
+    assert buckets["0DTE"].short_premium == 120
+    assert buckets["8-30 DTE"].grouped_strategies == 1
+    assert buckets["8-30 DTE"].defined_risk == 450
+    assert buckets["8-30 DTE"].delta == -10
+    assert buckets["8-30 DTE"].theta == 7
+    assert buckets["8-30 DTE"].short_premium == 80
+    assert buckets["1-7 DTE"].grouped_strategies == 0
 
 
 def test_portfolio_health_blocks_when_open_risk_exceeds_max():
