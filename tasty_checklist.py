@@ -660,6 +660,21 @@ def bucket_open_strategies(
     return [buckets[label] for label in DTE_BUCKET_LABELS]
 
 
+def theta_health_warning(state: PortfolioState) -> str | None:
+    if state.portfolio_theta >= 0 or state.open_positions <= 0:
+        return None
+    bucket_by_label = {bucket.label: bucket for bucket in state.expiry_buckets}
+    zero_dte_theta = bucket_by_label.get("0DTE", PortfolioBucket(label="0DTE")).theta
+    non_zero_dte_theta = sum(bucket.theta for bucket in state.expiry_buckets if bucket.label != "0DTE")
+    if abs(zero_dte_theta) > abs(state.portfolio_theta) * 0.75:
+        return "0DTE position dominates portfolio theta"
+    if non_zero_dte_theta < 0:
+        return "theta is low or negative for premium selling"
+    if not state.expiry_buckets:
+        return "theta is low or negative for premium selling"
+    return None
+
+
 def classify_portfolio_health(state: PortfolioState, settings: Settings) -> PortfolioState:
     warnings: list[str] = []
     max_portfolio_risk = state.net_liq * settings.max_portfolio_risk_pct
@@ -679,9 +694,10 @@ def classify_portfolio_health(state: PortfolioState, settings: Settings) -> Port
     if abs(state.portfolio_delta) >= settings.max_abs_delta_exposure * 0.75:
         status = "CAUTION" if status == "HEALTHY" else status
         warnings.append("directional delta is concentrated")
-    if state.portfolio_theta <= 0 and state.open_positions > 0:
+    theta_warning = theta_health_warning(state)
+    if theta_warning:
         status = "CAUTION" if status == "HEALTHY" else status
-        warnings.append("theta is low or negative for premium selling")
+        warnings.append(theta_warning)
     state.health_status = status
     state.health_warnings = warnings
     return state

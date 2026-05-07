@@ -20,6 +20,7 @@ from tasty_checklist import (
     group_open_strategies,
     minimum_account_size_for,
     PositionLeg,
+    PortfolioBucket,
     select_auto_width_candidates,
     smallest_available_candidate,
     validate_candidate_structure,
@@ -416,6 +417,44 @@ def test_portfolio_health_warns_for_position_count_and_negative_theta():
     assert "theta is low or negative for premium selling" in classified.health_warnings
     assert "undefined-risk strategy present" in classified.health_warnings
     assert "complex strategy requires review" in classified.health_warnings
+
+
+def test_portfolio_health_uses_0dte_theta_warning_when_dominant():
+    settings = Settings()
+    state = PortfolioState(
+        net_liq=10_000,
+        open_positions=2,
+        open_risk=100,
+        portfolio_theta=-100,
+        expiry_buckets=[
+            PortfolioBucket(label="0DTE", grouped_strategies=1, theta=-90),
+            PortfolioBucket(label="31+ DTE", grouped_strategies=1, theta=-10),
+        ],
+    )
+
+    classified = classify_portfolio_health(state, settings)
+
+    assert "0DTE position dominates portfolio theta" in classified.health_warnings
+    assert "theta is low or negative for premium selling" not in classified.health_warnings
+
+
+def test_portfolio_health_keeps_generic_theta_warning_when_non_0dte_negative():
+    settings = Settings()
+    state = PortfolioState(
+        net_liq=10_000,
+        open_positions=2,
+        open_risk=100,
+        portfolio_theta=-100,
+        expiry_buckets=[
+            PortfolioBucket(label="0DTE", grouped_strategies=1, theta=-20),
+            PortfolioBucket(label="31+ DTE", grouped_strategies=1, theta=-80),
+        ],
+    )
+
+    classified = classify_portfolio_health(state, settings)
+
+    assert "theta is low or negative for premium selling" in classified.health_warnings
+    assert "0DTE position dominates portfolio theta" not in classified.health_warnings
 
 
 def test_risk_decision_warns_when_trade_increases_concentrated_delta():
