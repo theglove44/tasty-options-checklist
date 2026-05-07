@@ -606,21 +606,24 @@ async def collect_greek_points(session: Any, symbols: list[str], timeout: float)
     greeks: dict[str, GreekPoint] = {}
     if not symbols:
         return greeks
-    async with DXLinkStreamer(session) as streamer:
-        await streamer.subscribe(Greeks, symbols)
-        end = asyncio.get_running_loop().time() + timeout
-        while len(greeks) < len(symbols) and asyncio.get_running_loop().time() < end:
-            try:
-                event = await asyncio.wait_for(streamer.get_event(Greeks), timeout=0.75)
-            except asyncio.TimeoutError:
-                continue
-            symbol = getattr(event, "event_symbol", None)
-            delta = getattr(event, "delta", None)
-            if symbol:
-                greeks[str(symbol)] = GreekPoint(
-                    delta=_float_or_none(delta) or 0.0,
-                    theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
-                )
+    try:
+        async with DXLinkStreamer(session) as streamer:
+            await streamer.subscribe(Greeks, symbols)
+            end = asyncio.get_running_loop().time() + timeout
+            while len(greeks) < len(symbols) and asyncio.get_running_loop().time() < end:
+                try:
+                    event = await asyncio.wait_for(streamer.get_event(Greeks), timeout=0.75)
+                except asyncio.TimeoutError:
+                    continue
+                symbol = getattr(event, "event_symbol", None)
+                delta = getattr(event, "delta", None)
+                if symbol:
+                    greeks[str(symbol)] = GreekPoint(
+                        delta=_float_or_none(delta) or 0.0,
+                        theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
+                    )
+    except Exception as exc:
+        print(f"DXLink greeks unavailable: {type(exc).__name__}: {exc}")
     return greeks
 
 
@@ -629,22 +632,27 @@ async def collect_quotes(session: Any, symbols: list[str], timeout: float) -> di
     from tastytrade.dxfeed import Quote
 
     quotes: dict[str, QuotePoint] = {}
-    async with DXLinkStreamer(session) as streamer:
-        await streamer.subscribe(Quote, symbols)
-        end = asyncio.get_running_loop().time() + timeout
-        while len(quotes) < len(symbols) and asyncio.get_running_loop().time() < end:
-            try:
-                event = await asyncio.wait_for(streamer.get_event(Quote), timeout=0.75)
-            except asyncio.TimeoutError:
-                continue
-            symbol = getattr(event, "event_symbol", None)
-            if symbol:
-                quotes[str(symbol)] = QuotePoint(
-                    symbol=str(symbol),
-                    bid=_float_or_none(getattr(event, "bid_price", None)),
-                    ask=_float_or_none(getattr(event, "ask_price", None)),
-                    last=_float_or_none(getattr(event, "price", None)),
-                )
+    if not symbols:
+        return quotes
+    try:
+        async with DXLinkStreamer(session) as streamer:
+            await streamer.subscribe(Quote, symbols)
+            end = asyncio.get_running_loop().time() + timeout
+            while len(quotes) < len(symbols) and asyncio.get_running_loop().time() < end:
+                try:
+                    event = await asyncio.wait_for(streamer.get_event(Quote), timeout=0.75)
+                except asyncio.TimeoutError:
+                    continue
+                symbol = getattr(event, "event_symbol", None)
+                if symbol:
+                    quotes[str(symbol)] = QuotePoint(
+                        symbol=str(symbol),
+                        bid=_float_or_none(getattr(event, "bid_price", None)),
+                        ask=_float_or_none(getattr(event, "ask_price", None)),
+                        last=_float_or_none(getattr(event, "price", None)),
+                    )
+    except Exception as exc:
+        print(f"DXLink quotes unavailable: {type(exc).__name__}: {exc}")
     return quotes
 
 
