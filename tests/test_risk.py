@@ -9,10 +9,13 @@ from tasty_checklist import (
     StrategyCandidate,
     StrategyType,
     AUTO_WIDTH_BLOCK_REASON,
+    calculate_defined_risk_max_loss,
     build_candidates,
     check_risk,
+    classify_portfolio_health,
     entry_quality,
     minimum_account_size_for,
+    PositionLeg,
     select_auto_width_candidates,
     smallest_available_candidate,
     validate_candidate_structure,
@@ -275,3 +278,57 @@ def test_verdict_line_marks_entry_ok_when_credit_meets_preferred():
 
     assert "VALID - trade fits risk and quality rules" in line
     assert "ENTRY: OK - credit meets preferred" in line
+
+
+def test_defined_risk_max_loss_uses_one_side_for_iron_condor():
+    exp = date(2026, 5, 29)
+    legs = [
+        PositionLeg(symbol="SPY  260529P00710000", underlying="SPY", expiration=exp, option_type="put", strike=710, quantity=-1),
+        PositionLeg(symbol="SPY  260529P00705000", underlying="SPY", expiration=exp, option_type="put", strike=705, quantity=1),
+        PositionLeg(symbol="SPY  260529C00750000", underlying="SPY", expiration=exp, option_type="call", strike=750, quantity=-1),
+        PositionLeg(symbol="SPY  260529C00755000", underlying="SPY", expiration=exp, option_type="call", strike=755, quantity=1),
+    ]
+
+    assert calculate_defined_risk_max_loss(legs) == 500
+
+
+def test_portfolio_health_blocks_when_open_risk_exceeds_max():
+    settings = Settings(max_portfolio_risk_pct=0.20)
+    state = PortfolioState(net_liq=3_000, open_positions=1, open_risk=700)
+
+    classified = classify_portfolio_health(state, settings)
+
+    assert classified.health_status == "BLOCK NEW RISK"
+    assert "open risk exceeds configured portfolio max risk" in classified.health_warnings
+
+
+def test_portfolio_health_warns_for_position_count_and_negative_theta():
+    settings = Settings(max_open_positions=2)
+    state = PortfolioState(net_liq=10_000, open_positions=3, open_risk=100, portfolio_theta=-1.25)
+
+    classified = classify_portfolio_health(state, settings)
+
+    assert classified.health_status == "CAUTION"
+    assert "position count exceeds configured max" in classified.health_warnings
+    assert "theta is low or negative for premium selling" in classified.health_warnings
+
+
+def test_risk_decision_warns_when_trade_increases_concentrated_delta():
+    exp = date(2026, 5, 29)
+    settings = Settings(max_abs_delta_exposure=100)
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0, portfolio_delta=80)
+    candidate = StrategyCandidate(
+        strategy=StrategyType.CALL_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_call", occ_symbol="SPY  260529C00710000", streamer_symbol=".C710", option_type="call", strike=710, expiration=exp, quantity=-1, delta=-0.4, quote=QuotePoint(symbol=".C710", bid=1.10, ask=1.20)),
+            OptionLeg(role="long_call", occ_symbol="SPY  260529C00715000", streamer_symbol=".C715", option_type="call", strike=715, expiration=exp, quantity=1, delta=0.1, quote=QuotePoint(symbol=".C715", bid=0.20, ask=0.30)),
+        ],
+    )
+
+    decision = check_risk(candidate, state, settings)
+
+    assert decision.allowed
+    assert "new trade increases concentrated directional delta" in decision.warnings

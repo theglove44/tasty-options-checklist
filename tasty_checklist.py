@@ -189,11 +189,18 @@ class PortfolioState(BaseModel):
     net_liq: float
     open_positions: int
     open_risk: float
+    portfolio_delta: float = 0.0
+    portfolio_theta: float = 0.0
+    buying_power_used: float | None = None
+    short_premium_exposure: float = 0.0
+    health_status: str = "HEALTHY"
+    health_warnings: list[str] = Field(default_factory=list)
 
 
 class RiskDecision(BaseModel):
     allowed: bool
     reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class EntryQuality(BaseModel):
@@ -208,6 +215,22 @@ class ChainOption:
     option_type: str
     strike: float
     expiration: date
+
+
+class PositionLeg(BaseModel):
+    symbol: str
+    streamer_symbol: str | None = None
+    underlying: str
+    expiration: date
+    option_type: str
+    strike: float
+    quantity: int
+    average_open_price: float | None = None
+
+
+class GreekPoint(BaseModel):
+    delta: float = 0.0
+    theta: float = 0.0
 
 
 def init_db(path: Path = DB_PATH) -> None:
@@ -243,6 +266,9 @@ def open_portfolio_state(net_liq: float, path: Path = DB_PATH) -> PortfolioState
 
 def check_risk(candidate: StrategyCandidate, state: PortfolioState, settings: Settings) -> RiskDecision:
     reasons: list[str] = []
+    warnings: list[str] = []
+    if state.health_status == "BLOCK NEW RISK":
+        reasons.append("portfolio health blocks new risk")
     if candidate.quantity > settings.max_contracts:
         reasons.append(f"size {candidate.quantity} > max contracts {settings.max_contracts}")
     max_trade_risk = state.net_liq * settings.max_trade_risk_pct
@@ -257,17 +283,24 @@ def check_risk(candidate: StrategyCandidate, state: PortfolioState, settings: Se
         reasons.append(
             f"delta exposure {candidate.delta_exposure:+.0f} > +/-{settings.max_abs_delta_exposure:.0f}"
         )
+    projected_delta = state.portfolio_delta + candidate.delta_exposure
+    if (
+        abs(state.portfolio_delta) >= settings.max_abs_delta_exposure * 0.75
+        and abs(projected_delta) > abs(state.portfolio_delta)
+        and state.portfolio_delta * candidate.delta_exposure > 0
+    ):
+        warnings.append("new trade increases concentrated directional delta")
     if state.open_positions + 1 > settings.max_open_positions:
         reasons.append(f"position count {state.open_positions + 1} > {settings.max_open_positions}")
     if candidate.credit_mid <= 0:
         reasons.append("no positive live mid credit")
     if candidate.credit_natural <= 0:
         reasons.append("no positive natural credit")
-    return RiskDecision(allowed=not reasons, reasons=reasons)
+    return RiskDecision(allowed=not reasons, reasons=reasons, warnings=warnings)
 
 
 def entry_quality(candidate: StrategyCandidate, risk_decision: RiskDecision) -> EntryQuality:
-    warnings: list[str] = []
+    warnings: list[str] = list(risk_decision.warnings)
     if candidate.bid_ask_spread_quality > 0.10:
         warnings.append("wide market")
     if not risk_decision.allowed or candidate.credit_to_width < 0.10:
@@ -312,28 +345,6 @@ async def unwrap_sdk(value: Any) -> Any:
     return value
 
 
-async def get_net_liq(session: Any, settings: Settings, account_number: str | None) -> float:
-    try:
-        from tastytrade import Account
-
-        accounts = await unwrap_sdk(Account.get(session))
-        target = account_number or settings.account_number
-        account = None
-        if target:
-            account = next((a for a in accounts if getattr(a, "account_number", None) == target), None)
-            if account is None:
-                available = ", ".join(getattr(a, "account_number", "?") for a in accounts)
-                raise RuntimeError(f"account {target} not found. Available: {available}")
-        elif len(accounts) == 1:
-            account = accounts[0]
-        if account:
-            balances = await unwrap_sdk(account.get_balances(session))
-            return float(balances.net_liquidating_value)
-    except Exception as exc:
-        print(f"Balance lookup skipped: {exc}")
-    return settings.fallback_net_liq
-
-
 def option_kind(option: Any) -> str:
     raw = getattr(option, "option_type", "")
     value = getattr(raw, "value", raw)
@@ -353,6 +364,209 @@ def parse_occ_option_type(symbol: str) -> str | None:
     if not match:
         return None
     return "call" if match.group(1) == "C" else "put"
+
+
+def parse_occ_details(symbol: str) -> dict[str, Any] | None:
+    match = re.match(r"^([A-Z/]+)\s+(\d{6})([CP])(\d{8})$", symbol.strip())
+    if not match:
+        return None
+    root, expiration_raw, type_raw, strike_raw = match.groups()
+    return {
+        "underlying": root,
+        "expiration": datetime.strptime(expiration_raw, "%y%m%d").date(),
+        "option_type": "call" if type_raw == "C" else "put",
+        "strike": float(strike_raw) / 1000,
+    }
+
+
+def signed_position_quantity(position: Any) -> int:
+    quantity = int(abs(_float_or_none(getattr(position, "quantity", 0)) or 0))
+    direction = str(getattr(getattr(position, "quantity_direction", ""), "value", getattr(position, "quantity_direction", ""))).lower()
+    if "short" in direction:
+        return -quantity
+    raw_quantity = _float_or_none(getattr(position, "quantity", None))
+    if raw_quantity is not None and raw_quantity < 0:
+        return -quantity
+    return quantity
+
+
+def is_option_position(position: Any) -> bool:
+    instrument_type = getattr(getattr(position, "instrument_type", ""), "value", getattr(position, "instrument_type", ""))
+    return "option" in str(instrument_type).lower() and parse_occ_details(str(getattr(position, "symbol", ""))) is not None
+
+
+def position_to_leg(position: Any, streamer_symbol: str | None = None) -> PositionLeg | None:
+    details = parse_occ_details(str(getattr(position, "symbol", "")))
+    if not details:
+        return None
+    return PositionLeg(
+        symbol=str(getattr(position, "symbol")),
+        streamer_symbol=streamer_symbol,
+        underlying=details["underlying"],
+        expiration=details["expiration"],
+        option_type=details["option_type"],
+        strike=details["strike"],
+        quantity=signed_position_quantity(position),
+        average_open_price=_float_or_none(getattr(position, "average_open_price", None)),
+    )
+
+
+async def get_account(session: Any, settings: Settings, account_number: str | None) -> Any | None:
+    from tastytrade import Account
+
+    accounts = await unwrap_sdk(Account.get(session))
+    target = account_number or settings.account_number
+    if target:
+        account = next((a for a in accounts if getattr(a, "account_number", None) == target), None)
+        if account is None:
+            available = ", ".join(getattr(a, "account_number", "?") for a in accounts)
+            raise RuntimeError(f"account {target} not found. Available: {available}")
+        return account
+    if len(accounts) == 1:
+        return accounts[0]
+    if accounts:
+        raise RuntimeError("Multiple accounts found. Set TASTY_ACCOUNT_NUMBER or pass --account.")
+    return None
+
+
+async def get_net_liq(session: Any, settings: Settings, account_number: str | None) -> float:
+    try:
+        account = await get_account(session, settings, account_number)
+        if account:
+            balances = await unwrap_sdk(account.get_balances(session))
+            return float(balances.net_liquidating_value)
+    except Exception as exc:
+        print(f"Balance lookup skipped: {exc}")
+    return settings.fallback_net_liq
+
+
+async def resolve_position_streamers(session: Any, positions: list[Any]) -> dict[str, str]:
+    from tastytrade.instruments import Option
+
+    resolved: dict[str, str] = {}
+    for position in positions:
+        symbol = str(getattr(position, "symbol", ""))
+        try:
+            option = await unwrap_sdk(Option.get(session, symbol))
+            streamer = getattr(option, "streamer_symbol", None)
+            if streamer:
+                resolved[symbol] = str(streamer)
+        except Exception:
+            continue
+    return resolved
+
+
+def calculate_defined_risk_max_loss(legs: list[PositionLeg]) -> float:
+    grouped: dict[tuple[str, date], list[PositionLeg]] = {}
+    for leg in legs:
+        grouped.setdefault((leg.underlying, leg.expiration), []).append(leg)
+
+    total_risk = 0.0
+    for group_legs in grouped.values():
+        side_risks: list[float] = []
+        for option_type in ("put", "call"):
+            side = [leg for leg in group_legs if leg.option_type == option_type]
+            shorts = [leg for leg in side if leg.quantity < 0]
+            longs = [leg for leg in side if leg.quantity > 0]
+            for short in shorts:
+                candidates = [
+                    long
+                    for long in longs
+                    if (option_type == "put" and long.strike < short.strike)
+                    or (option_type == "call" and long.strike > short.strike)
+                ]
+                if not candidates:
+                    continue
+                long = min(candidates, key=lambda item: abs(item.strike - short.strike))
+                paired_qty = min(abs(short.quantity), abs(long.quantity))
+                width = abs(short.strike - long.strike)
+                side_risks.append(width * CONTRACT_MULTIPLIER * paired_qty)
+        if len(side_risks) >= 2:
+            total_risk += max(side_risks)
+        else:
+            total_risk += sum(side_risks)
+    return round(total_risk, 2)
+
+
+def classify_portfolio_health(state: PortfolioState, settings: Settings) -> PortfolioState:
+    warnings: list[str] = []
+    max_portfolio_risk = state.net_liq * settings.max_portfolio_risk_pct
+    status = "HEALTHY"
+    if state.open_risk > max_portfolio_risk:
+        status = "BLOCK NEW RISK"
+        warnings.append("open risk exceeds configured portfolio max risk")
+    if state.open_positions > settings.max_open_positions:
+        status = "CAUTION" if status == "HEALTHY" else status
+        warnings.append("position count exceeds configured max")
+    if abs(state.portfolio_delta) >= settings.max_abs_delta_exposure * 0.75:
+        status = "CAUTION" if status == "HEALTHY" else status
+        warnings.append("directional delta is concentrated")
+    if state.portfolio_theta <= 0 and state.open_positions > 0:
+        status = "CAUTION" if status == "HEALTHY" else status
+        warnings.append("theta is low or negative for premium selling")
+    state.health_status = status
+    state.health_warnings = warnings
+    return state
+
+
+async def live_portfolio_state(
+    session: Any,
+    settings: Settings,
+    account_number: str | None,
+    quote_timeout: float,
+) -> PortfolioState:
+    try:
+        account = await get_account(session, settings, account_number)
+        if not account:
+            return open_portfolio_state(settings.fallback_net_liq)
+        balances = await unwrap_sdk(account.get_balances(session))
+        positions = await unwrap_sdk(account.get_positions(session))
+    except Exception as exc:
+        print(f"Portfolio lookup skipped: {exc}")
+        return classify_portfolio_health(open_portfolio_state(settings.fallback_net_liq), settings)
+
+    net_liq = float(balances.net_liquidating_value)
+    option_positions = [position for position in positions if is_option_position(position)]
+    streamers = await resolve_position_streamers(session, option_positions)
+    legs = [
+        leg
+        for leg in (position_to_leg(position, streamers.get(str(getattr(position, "symbol", "")))) for position in option_positions)
+        if leg is not None
+    ]
+    streamer_symbols = [leg.streamer_symbol for leg in legs if leg.streamer_symbol]
+    greeks = await collect_greek_points(session, streamer_symbols, min(quote_timeout, 4.0)) if streamer_symbols else {}
+    quotes = await collect_quotes(session, streamer_symbols, min(quote_timeout, 4.0)) if streamer_symbols else {}
+
+    portfolio_delta = 0.0
+    portfolio_theta = 0.0
+    short_premium = 0.0
+    for leg in legs:
+        point = greeks.get(leg.streamer_symbol or "")
+        if point:
+            portfolio_delta += leg.quantity * point.delta * CONTRACT_MULTIPLIER
+            portfolio_theta += leg.quantity * point.theta * CONTRACT_MULTIPLIER
+        if leg.quantity < 0:
+            quote = quotes.get(leg.streamer_symbol or "")
+            mark = quote.mid if quote else leg.average_open_price
+            if mark is not None:
+                short_premium += abs(leg.quantity) * mark * CONTRACT_MULTIPLIER
+
+    buying_power_used = _float_or_none(getattr(balances, "maintenance_requirement", None))
+    if buying_power_used is None:
+        equity_bp = _float_or_none(getattr(balances, "equity_buying_power", None))
+        if equity_bp is not None:
+            buying_power_used = max(net_liq - equity_bp, 0)
+
+    state = PortfolioState(
+        net_liq=net_liq,
+        open_positions=len(option_positions),
+        open_risk=calculate_defined_risk_max_loss(legs),
+        portfolio_delta=round(portfolio_delta, 1),
+        portfolio_theta=round(portfolio_theta, 2),
+        buying_power_used=buying_power_used,
+        short_premium_exposure=round(short_premium, 2),
+    )
+    return classify_portfolio_health(state, settings)
 
 
 def normalize_chain(chain: Any, expiration: date) -> list[ChainOption]:
@@ -381,10 +595,17 @@ def normalize_chain(chain: Any, expiration: date) -> list[ChainOption]:
 
 
 async def collect_greeks(session: Any, symbols: list[str], timeout: float) -> dict[str, float]:
+    points = await collect_greek_points(session, symbols, timeout)
+    return {symbol: point.delta for symbol, point in points.items()}
+
+
+async def collect_greek_points(session: Any, symbols: list[str], timeout: float) -> dict[str, GreekPoint]:
     from tastytrade import DXLinkStreamer
     from tastytrade.dxfeed import Greeks
 
-    greeks: dict[str, float] = {}
+    greeks: dict[str, GreekPoint] = {}
+    if not symbols:
+        return greeks
     async with DXLinkStreamer(session) as streamer:
         await streamer.subscribe(Greeks, symbols)
         end = asyncio.get_running_loop().time() + timeout
@@ -395,8 +616,11 @@ async def collect_greeks(session: Any, symbols: list[str], timeout: float) -> di
                 continue
             symbol = getattr(event, "event_symbol", None)
             delta = getattr(event, "delta", None)
-            if symbol and delta is not None:
-                greeks[str(symbol)] = float(delta)
+            if symbol:
+                greeks[str(symbol)] = GreekPoint(
+                    delta=_float_or_none(delta) or 0.0,
+                    theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
+                )
     return greeks
 
 
@@ -643,6 +867,21 @@ def minimum_account_size_for(candidate: StrategyCandidate, settings: Settings) -
     return candidate.max_risk / settings.max_trade_risk_pct
 
 
+def print_portfolio_snapshot(state: PortfolioState, settings: Settings) -> None:
+    max_portfolio_risk = state.net_liq * settings.max_portfolio_risk_pct
+    bp_used = f"${state.buying_power_used:,.0f}" if state.buying_power_used is not None else "n/a"
+    print("\nPortfolio health snapshot")
+    print(
+        f"{state.health_status} | net liq ${state.net_liq:,.0f} | "
+        f"open risk ${state.open_risk:,.0f}/${max_portfolio_risk:,.0f} | "
+        f"option pos {state.open_positions}/{settings.max_open_positions} | "
+        f"delta {state.portfolio_delta:+.0f} | theta {state.portfolio_theta:+.2f} | "
+        f"BP used {bp_used} | short premium ${state.short_premium_exposure:,.0f}"
+    )
+    if state.health_warnings:
+        print(f"Warnings: {', '.join(state.health_warnings)}")
+
+
 async def scan(args: argparse.Namespace) -> None:
     from tastytrade.instruments import get_option_chain
 
@@ -682,8 +921,10 @@ async def scan(args: argparse.Namespace) -> None:
     quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
     print(f"Collecting DXLink quotes for {len(quote_symbols)} candidate legs...")
     quotes = await collect_quotes(session, quote_symbols, args.quote_timeout)
-    net_liq = args.net_liq or await get_net_liq(session, settings, args.account)
-    state = open_portfolio_state(net_liq)
+    state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
+    if args.net_liq:
+        state.net_liq = args.net_liq
+        state = classify_portfolio_health(state, settings)
     candidates = []
     for width in widths:
         candidates.extend(
@@ -692,9 +933,10 @@ async def scan(args: argparse.Namespace) -> None:
     smallest_candidate = smallest_available_candidate(candidates)
     if auto_width:
         candidates = select_auto_width_candidates(candidates, state, settings)
-    print(f"\nAccount checklist: net liq ${net_liq:,.0f}, open risk ${state.open_risk:,.0f}, open positions {state.open_positions}")
+    print_portfolio_snapshot(state, settings)
+    print(f"\nAccount checklist: net liq ${state.net_liq:,.0f}, open risk ${state.open_risk:,.0f}, open positions {state.open_positions}")
     if auto_width:
-        max_trade_risk = net_liq * settings.max_trade_risk_pct
+        max_trade_risk = state.net_liq * settings.max_trade_risk_pct
         print(f"Width mode: auto ({', '.join(f'{w:g}' for w in widths)}) | per-trade risk limit ${max_trade_risk:,.0f}")
     print("-" * 96)
     for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
