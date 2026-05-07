@@ -16,6 +16,11 @@ from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, computed_field
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
 
 
 DB_PATH = Path("trades.sqlite3")
@@ -23,6 +28,7 @@ CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
 DTE_BUCKET_LABELS = ["0DTE", "1-7 DTE", "8-30 DTE", "31+ DTE"]
+console = Console()
 
 
 class StrategyType(str, Enum):
@@ -1082,28 +1088,109 @@ def minimum_account_size_for(candidate: StrategyCandidate, settings: Settings) -
 def print_portfolio_snapshot(state: PortfolioState, settings: Settings) -> None:
     max_portfolio_risk = state.net_liq * settings.max_portfolio_risk_pct
     bp_used = f"${state.buying_power_used:,.0f}" if state.buying_power_used is not None else "n/a"
-    print("\nPortfolio health snapshot")
-    print(
-        f"{state.health_status} | net liq ${state.net_liq:,.0f} | "
-        f"open risk ${state.open_risk:,.0f}/${max_portfolio_risk:,.0f} | "
-        f"grouped strategies {state.grouped_strategies}/{settings.max_open_positions} | "
-        f"delta {state.portfolio_delta:+.0f} | theta {state.portfolio_theta:+.2f} | "
-        f"BP used {bp_used} | short premium ${state.short_premium_exposure:,.0f}"
-    )
-    print(
-        f"raw option legs: {state.raw_option_legs} | grouped strategies: {state.grouped_strategies} | "
-        f"defined-risk open risk: ${state.open_risk:,.0f} | "
-        f"undefined-risk: {state.undefined_risk_count} | review required: {state.review_required_count}"
-    )
+    status_style = {
+        "HEALTHY": "bold green",
+        "CAUTION": "bold yellow",
+        "BLOCK NEW RISK": "bold red",
+    }.get(state.health_status, "bold")
+    summary = Table.grid(expand=True)
+    summary.add_column()
+    summary.add_column(justify="right")
+    summary.add_row("Status", Text(state.health_status, style=status_style))
+    summary.add_row("Net liq", f"${state.net_liq:,.0f}")
+    summary.add_row("Open risk", f"${state.open_risk:,.0f} / ${max_portfolio_risk:,.0f}")
+    summary.add_row("Grouped strategies", f"{state.grouped_strategies} / {settings.max_open_positions}")
+    summary.add_row("Raw option legs", str(state.raw_option_legs))
+    summary.add_row("Delta / theta", f"{state.portfolio_delta:+.0f} / {state.portfolio_theta:+.2f}")
+    summary.add_row("BP used", bp_used)
+    summary.add_row("Short premium", f"${state.short_premium_exposure:,.0f}")
+    summary.add_row("Undefined / review", f"{state.undefined_risk_count} / {state.review_required_count}")
+    console.print(Panel(summary, title="Portfolio Health", border_style=status_style, box=box.ROUNDED))
+
     if state.expiry_buckets:
+        buckets = Table(title="Expiry Buckets", box=box.SIMPLE_HEAVY, show_lines=False)
+        buckets.add_column("Bucket", style="bold")
+        buckets.add_column("Strategies", justify="right")
+        buckets.add_column("Risk", justify="right")
+        buckets.add_column("Delta", justify="right")
+        buckets.add_column("Theta", justify="right")
+        buckets.add_column("Short premium", justify="right")
         for bucket in state.expiry_buckets:
-            print(
-                f"{bucket.label}: strategies {bucket.grouped_strategies} | "
-                f"risk ${bucket.defined_risk:,.0f} | delta {bucket.delta:+.0f} | "
-                f"theta {bucket.theta:+.2f} | short premium ${bucket.short_premium:,.0f}"
+            theta_style = "red" if bucket.theta < 0 else "green" if bucket.theta > 0 else "dim"
+            buckets.add_row(
+                bucket.label,
+                str(bucket.grouped_strategies),
+                f"${bucket.defined_risk:,.0f}",
+                f"{bucket.delta:+.0f}",
+                Text(f"{bucket.theta:+.2f}", style=theta_style),
+                f"${bucket.short_premium:,.0f}",
             )
+        console.print(buckets)
     if state.health_warnings:
-        print(f"Warnings: {', '.join(state.health_warnings)}")
+        console.print(
+            Panel(
+                "\n".join(f"- {warning}" for warning in state.health_warnings),
+                title="Warnings",
+                border_style="yellow",
+                box=box.ROUNDED,
+            )
+        )
+
+
+def status_style(status: str) -> str:
+    return {
+        "PASS": "bold green",
+        "PASS-BUT-SKINNY": "bold yellow",
+        "BLOCK": "bold red",
+    }.get(status, "bold")
+
+
+def print_candidate_panels(
+    candidates: list[StrategyCandidate],
+    state: PortfolioState,
+    settings: Settings,
+) -> None:
+    console.print(Text("Candidates", style="bold"))
+    for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
+        decision = check_risk(candidate, state, settings)
+        quality = entry_quality(candidate, decision)
+        shorts = ", ".join(f"{l.role} {l.strike:g} {l.option_type[0].upper()}" for l in candidate.legs if l.quantity < 0)
+        short_delta = candidate.short_strike_delta if candidate.short_strike_delta is not None else 0.0
+        lines = [
+            (
+                f"credit ${candidate.credit_mid:.2f} | risk ${candidate.max_risk:,.0f} | "
+                f"cr/w {candidate.credit_to_width:.1%} | cr/risk {candidate.credit_to_max_risk:.1%} | "
+                f"ba {candidate.bid_ask_spread_quality:.0%} | short delta {short_delta:.2f} | DTE {candidate.dte}"
+            ),
+            f"shorts: {shorts}",
+        ]
+        if quality.warnings:
+            lines.append("WARNING: " + ", ".join(quality.warnings))
+        if decision.reasons:
+            lines.append("BLOCK: " + ", ".join(decision.reasons))
+        lines.append(verdict_line(candidate, quality).strip())
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title=f"{quality.status} | {candidate.strategy.value}",
+                border_style=status_style(quality.status).replace("bold ", ""),
+                box=box.ROUNDED,
+            )
+        )
+
+
+def print_no_trade(auto_width: bool, max_trade_risk: float, smallest_candidate: StrategyCandidate | None, settings: Settings) -> None:
+    if auto_width:
+        lines = [AUTO_WIDTH_BLOCK_REASON, f"Account risk limit: ${max_trade_risk:,.2f}"]
+        if smallest_candidate:
+            lines.append(f"Smallest spread risk: ${smallest_candidate.max_risk:,.2f}")
+            lines.append(f"Minimum account size required: ${minimum_account_size_for(smallest_candidate, settings):,.2f}")
+        else:
+            lines.append("Smallest spread risk: unavailable - no complete quoted spreads")
+            lines.append("Minimum account size required: unavailable")
+        console.print(Panel("\n".join(lines), title="No Trade", border_style="red", box=box.ROUNDED))
+    else:
+        console.print(Panel("No mechanically valid candidates had complete live quotes.", title="No Candidates", border_style="yellow"))
 
 
 async def scan(args: argparse.Namespace) -> None:
@@ -1117,21 +1204,21 @@ async def scan(args: argparse.Namespace) -> None:
         exp for exp in chain.keys() if args.dte_min <= (exp - today).days <= args.dte_max
     )
     if not expirations:
-        print("No expirations match the requested DTE window.")
+        console.print(Panel("No expirations match the requested DTE window.", border_style="yellow"))
         return
 
     expiration = expirations[0]
     dte = (expiration - today).days
     options = normalize_chain(chain, expiration)
     if not options:
-        print("No option contracts returned for that expiration.")
+        console.print(Panel("No option contracts returned for that expiration.", border_style="yellow"))
         return
 
-    print(f"Checklist scan: {args.symbol.upper()} {expiration.isoformat()} ({dte} DTE)")
-    print(f"Collecting DXLink greeks for {len(options)} contracts...")
+    console.print(Panel(f"{args.symbol.upper()} {expiration.isoformat()} ({dte} DTE)", title="Checklist Scan", border_style="cyan"))
+    console.print(f"[dim]Collecting DXLink greeks for {len(options)} contracts...[/dim]")
     greeks = await collect_greeks(session, [o.streamer_symbol for o in options], args.greeks_timeout)
     if not greeks:
-        print("No greeks received from DXLink.")
+        console.print(Panel("No greeks received from DXLink.", border_style="red"))
         return
 
     auto_width, widths = parse_widths(args.width)
@@ -1143,7 +1230,7 @@ async def scan(args: argparse.Namespace) -> None:
             )
         )
     quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
-    print(f"Collecting DXLink quotes for {len(quote_symbols)} candidate legs...")
+    console.print(f"[dim]Collecting DXLink quotes for {len(quote_symbols)} candidate legs...[/dim]")
     quotes = await collect_quotes(session, quote_symbols, args.quote_timeout)
     state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
     if args.net_liq:
@@ -1158,41 +1245,17 @@ async def scan(args: argparse.Namespace) -> None:
     if auto_width:
         candidates = select_auto_width_candidates(candidates, state, settings)
     print_portfolio_snapshot(state, settings)
-    print(f"\nAccount checklist: net liq ${state.net_liq:,.0f}, open risk ${state.open_risk:,.0f}, open positions {state.open_positions}")
+    account_line = f"net liq ${state.net_liq:,.0f} | open risk ${state.open_risk:,.0f} | open positions {state.open_positions}"
     if auto_width:
         max_trade_risk = state.net_liq * settings.max_trade_risk_pct
-        print(f"Width mode: auto ({', '.join(f'{w:g}' for w in widths)}) | per-trade risk limit ${max_trade_risk:,.0f}")
-    print("-" * 96)
-    for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
-        decision = check_risk(candidate, state, settings)
-        quality = entry_quality(candidate, decision)
-        shorts = ", ".join(f"{l.role} {l.strike:g} {l.option_type[0].upper()}" for l in candidate.legs if l.quantity < 0)
-        warning_text = f" WARNING:{','.join(quality.warnings)}" if quality.warnings else ""
-        short_delta = candidate.short_strike_delta if candidate.short_strike_delta is not None else 0.0
-        print(
-            f"{quality.status:<15} {candidate.strategy.value:<18} "
-            f"cr/w {candidate.credit_to_width:>5.1%} cr/risk {candidate.credit_to_max_risk:>5.1%} "
-            f"ba {candidate.bid_ask_spread_quality:>4.0%} sd {short_delta:.2f} "
-            f"dte {candidate.dte:<3} risk ${candidate.max_risk:>5.0f} | {shorts}{warning_text}"
-        )
-        if decision.reasons:
-            print(f"      {', '.join(decision.reasons)}")
-        print(verdict_line(candidate, quality))
+        account_line += f"\nwidth mode auto ({', '.join(f'{w:g}' for w in widths)}) | per-trade risk limit ${max_trade_risk:,.0f}"
+    else:
+        max_trade_risk = state.net_liq * settings.max_trade_risk_pct
+    console.print(Panel(account_line, title="Account Checklist", border_style="blue", box=box.ROUNDED))
+    if candidates:
+        print_candidate_panels(candidates, state, settings)
     if not candidates:
-        if auto_width:
-            print(AUTO_WIDTH_BLOCK_REASON)
-            print(f"Account risk limit: ${max_trade_risk:,.2f}")
-            if smallest_candidate:
-                print(f"Smallest spread risk: ${smallest_candidate.max_risk:,.2f}")
-                print(
-                    "Minimum account size required: "
-                    f"${minimum_account_size_for(smallest_candidate, settings):,.2f}"
-                )
-            else:
-                print("Smallest spread risk: unavailable - no complete quoted spreads")
-                print("Minimum account size required: unavailable")
-        else:
-            print("No mechanically valid candidates had complete live quotes.")
+        print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
 
 
 def add_trade(args: argparse.Namespace) -> None:
