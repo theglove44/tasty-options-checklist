@@ -286,10 +286,15 @@ def verdict_line(candidate: StrategyCandidate, quality: EntryQuality) -> str:
     minimum_credit = candidate.max_width * 0.10
     preferred_credit = candidate.max_width * 0.15
     max_risk_at_minimum = max(candidate.max_width - minimum_credit, 0) * CONTRACT_MULTIPLIER * candidate.quantity
+    entry = (
+        "ENTRY: OK - credit meets preferred"
+        if candidate.credit_mid >= preferred_credit
+        else "ENTRY: WAIT - current credit below preferred"
+    )
     return (
         f"      {verdicts.get(quality.status, verdicts['BLOCK'])} | "
         f"min credit ${minimum_credit:.2f}, preferred ${preferred_credit:.2f}, "
-        f"risk at min ${max_risk_at_minimum:.0f}"
+        f"risk at min ${max_risk_at_minimum:.0f} | {entry}"
     )
 
 

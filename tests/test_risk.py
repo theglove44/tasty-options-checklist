@@ -262,3 +262,16 @@ def test_verdict_line_maps_status_and_credit_thresholds():
     assert "min credit $0.50" in line
     assert "preferred $0.75" in line
     assert "risk at min $450" in line
+    assert "ENTRY: WAIT - current credit below preferred" in line
+
+
+def test_verdict_line_marks_entry_ok_when_credit_meets_preferred():
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    settings = Settings()
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    quality = entry_quality(candidate, check_risk(candidate, state, settings))
+
+    line = verdict_line(candidate, quality)
+
+    assert "VALID - trade fits risk and quality rules" in line
+    assert "ENTRY: OK - credit meets preferred" in line
