@@ -1,0 +1,903 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import os
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, computed_field
+
+
+DB_PATH = Path("trades.sqlite3")
+CONTRACT_MULTIPLIER = 100
+AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
+AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
+
+
+class StrategyType(str, Enum):
+    IRON_CONDOR = "iron-condor"
+    PUT_CREDIT_SPREAD = "put-credit-spread"
+    CALL_CREDIT_SPREAD = "call-credit-spread"
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    client_secret: str = ""
+    refresh_token: str = ""
+    is_test: bool = False
+    account_number: str | None = None
+    fallback_net_liq: float = 25_000
+    max_portfolio_risk_pct: float = 0.20
+    max_trade_risk_pct: float = 0.02
+    max_abs_delta_exposure: float = 250
+    max_open_positions: int = 8
+    max_contracts: int = 1
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        load_dotenv()
+        return cls(
+            client_secret=os.getenv("TASTYTRADE_CLIENT_SECRET", ""),
+            refresh_token=os.getenv("TASTYTRADE_REFRESH_TOKEN", ""),
+            is_test=os.getenv("TASTYTRADE_IS_TEST", "false").lower() in {"1", "true", "yes"},
+            account_number=os.getenv("TASTY_ACCOUNT_NUMBER") or None,
+            fallback_net_liq=float(os.getenv("TRADING_NET_LIQ", "25000")),
+            max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.20")),
+            max_trade_risk_pct=float(os.getenv("MAX_TRADE_RISK_PCT", "0.02")),
+            max_abs_delta_exposure=float(os.getenv("MAX_ABS_DELTA_EXPOSURE", "250")),
+            max_open_positions=int(os.getenv("MAX_OPEN_POSITIONS", "8")),
+            max_contracts=int(os.getenv("MAX_CONTRACTS", "1")),
+        )
+
+
+class QuotePoint(BaseModel):
+    symbol: str
+    bid: float | None = None
+    ask: float | None = None
+    last: float | None = None
+
+    @computed_field
+    @property
+    def mid(self) -> float | None:
+        if self.bid is not None and self.ask is not None and self.bid >= 0 and self.ask >= 0:
+            return round((self.bid + self.ask) / 2, 4)
+        return self.last
+
+
+class OptionLeg(BaseModel):
+    role: str
+    occ_symbol: str
+    streamer_symbol: str
+    option_type: str
+    strike: float
+    expiration: date
+    quantity: int
+    delta: float | None = None
+    quote: QuotePoint | None = None
+
+    @computed_field
+    @property
+    def action(self) -> str:
+        return "short" if self.quantity < 0 else "long"
+
+
+class StrategyCandidate(BaseModel):
+    strategy: StrategyType
+    underlying: str
+    expiration: date
+    dte: int
+    quantity: int = 1
+    legs: list[OptionLeg]
+
+    @computed_field
+    @property
+    def credit_mid(self) -> float:
+        total = 0.0
+        for leg in self.legs:
+            mid = leg.quote.mid if leg.quote else None
+            if mid is None:
+                return 0.0
+            total += -leg.quantity * mid
+        return round(total, 2)
+
+    @computed_field
+    @property
+    def credit_natural(self) -> float:
+        total = 0.0
+        for leg in self.legs:
+            if not leg.quote:
+                return 0.0
+            if leg.quantity < 0:
+                price = leg.quote.bid
+            else:
+                price = leg.quote.ask
+            if price is None:
+                return 0.0
+            total += -leg.quantity * price
+        return round(total, 2)
+
+    @computed_field
+    @property
+    def max_width(self) -> float:
+        calls = sorted([l.strike for l in self.legs if l.option_type == "call"])
+        puts = sorted([l.strike for l in self.legs if l.option_type == "put"])
+        widths = []
+        if len(calls) == 2:
+            widths.append(abs(calls[1] - calls[0]))
+        if len(puts) == 2:
+            widths.append(abs(puts[1] - puts[0]))
+        return max(widths) if widths else 0.0
+
+    @computed_field
+    @property
+    def max_risk(self) -> float:
+        risk = max(self.max_width - self.credit_mid, 0) * CONTRACT_MULTIPLIER * self.quantity
+        return round(risk, 2)
+
+    @computed_field
+    @property
+    def delta_exposure(self) -> float:
+        exposure = 0.0
+        for leg in self.legs:
+            if leg.delta is not None:
+                exposure += leg.quantity * leg.delta * CONTRACT_MULTIPLIER * self.quantity
+        return round(exposure, 1)
+
+    @computed_field
+    @property
+    def credit_to_width(self) -> float:
+        if self.max_width <= 0:
+            return 0.0
+        return round(self.credit_mid / self.max_width, 4)
+
+    @computed_field
+    @property
+    def credit_to_max_risk(self) -> float:
+        if self.max_risk <= 0:
+            return 0.0
+        return round((self.credit_mid * CONTRACT_MULTIPLIER * self.quantity) / self.max_risk, 4)
+
+    @computed_field
+    @property
+    def bid_ask_spread_quality(self) -> float:
+        if self.credit_mid <= 0:
+            return 0.0
+        spread = max(self.credit_mid - self.credit_natural, 0)
+        return round(spread / self.credit_mid, 4)
+
+    @computed_field
+    @property
+    def short_strike_delta(self) -> float | None:
+        short_deltas = [abs(leg.delta) for leg in self.legs if leg.quantity < 0 and leg.delta is not None]
+        if not short_deltas:
+            return None
+        return round(max(short_deltas), 4)
+
+
+class PortfolioState(BaseModel):
+    net_liq: float
+    open_positions: int
+    open_risk: float
+
+
+class RiskDecision(BaseModel):
+    allowed: bool
+    reasons: list[str] = Field(default_factory=list)
+
+
+class EntryQuality(BaseModel):
+    status: str
+    warnings: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ChainOption:
+    occ_symbol: str
+    streamer_symbol: str
+    option_type: str
+    strike: float
+    expiration: date
+
+
+def init_db(path: Path = DB_PATH) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                expiration TEXT NOT NULL,
+                opened_at TEXT NOT NULL,
+                closed_at TEXT,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                entry_credit REAL NOT NULL,
+                exit_debit REAL,
+                max_risk REAL NOT NULL,
+                legs_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+
+def open_portfolio_state(net_liq: float, path: Path = DB_PATH) -> PortfolioState:
+    init_db(path)
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(max_risk), 0) FROM trades WHERE closed_at IS NULL"
+        ).fetchone()
+    return PortfolioState(net_liq=net_liq, open_positions=int(row[0]), open_risk=float(row[1]))
+
+
+def check_risk(candidate: StrategyCandidate, state: PortfolioState, settings: Settings) -> RiskDecision:
+    reasons: list[str] = []
+    if candidate.quantity > settings.max_contracts:
+        reasons.append(f"size {candidate.quantity} > max contracts {settings.max_contracts}")
+    max_trade_risk = state.net_liq * settings.max_trade_risk_pct
+    if candidate.max_risk > max_trade_risk:
+        reasons.append(f"trade risk ${candidate.max_risk:.0f} > ${max_trade_risk:.0f} limit")
+    max_portfolio_risk = state.net_liq * settings.max_portfolio_risk_pct
+    if state.open_risk + candidate.max_risk > max_portfolio_risk:
+        reasons.append(
+            f"portfolio risk ${state.open_risk + candidate.max_risk:.0f} > ${max_portfolio_risk:.0f} limit"
+        )
+    if abs(candidate.delta_exposure) > settings.max_abs_delta_exposure:
+        reasons.append(
+            f"delta exposure {candidate.delta_exposure:+.0f} > +/-{settings.max_abs_delta_exposure:.0f}"
+        )
+    if state.open_positions + 1 > settings.max_open_positions:
+        reasons.append(f"position count {state.open_positions + 1} > {settings.max_open_positions}")
+    if candidate.credit_mid <= 0:
+        reasons.append("no positive live mid credit")
+    if candidate.credit_natural <= 0:
+        reasons.append("no positive natural credit")
+    return RiskDecision(allowed=not reasons, reasons=reasons)
+
+
+def entry_quality(candidate: StrategyCandidate, risk_decision: RiskDecision) -> EntryQuality:
+    warnings: list[str] = []
+    if candidate.bid_ask_spread_quality > 0.10:
+        warnings.append("wide market")
+    if not risk_decision.allowed or candidate.credit_to_width < 0.10:
+        return EntryQuality(status="BLOCK", warnings=warnings)
+    if candidate.credit_to_width < 0.15:
+        return EntryQuality(status="PASS-BUT-SKINNY", warnings=warnings)
+    return EntryQuality(status="PASS", warnings=warnings)
+
+
+def make_session(settings: Settings) -> Any:
+    if not settings.client_secret or not settings.refresh_token:
+        raise SystemExit("Missing TASTYTRADE_CLIENT_SECRET or TASTYTRADE_REFRESH_TOKEN.")
+    from tastytrade import Session
+
+    return Session(settings.client_secret, settings.refresh_token, is_test=settings.is_test)
+
+
+async def unwrap_sdk(value: Any) -> Any:
+    while inspect.isawaitable(value):
+        value = await value
+    return value
+
+
+async def get_net_liq(session: Any, settings: Settings, account_number: str | None) -> float:
+    try:
+        from tastytrade import Account
+
+        accounts = await unwrap_sdk(Account.get(session))
+        target = account_number or settings.account_number
+        account = None
+        if target:
+            account = next((a for a in accounts if getattr(a, "account_number", None) == target), None)
+            if account is None:
+                available = ", ".join(getattr(a, "account_number", "?") for a in accounts)
+                raise RuntimeError(f"account {target} not found. Available: {available}")
+        elif len(accounts) == 1:
+            account = accounts[0]
+        if account:
+            balances = await unwrap_sdk(account.get_balances(session))
+            return float(balances.net_liquidating_value)
+    except Exception as exc:
+        print(f"Balance lookup skipped: {exc}")
+    return settings.fallback_net_liq
+
+
+def option_kind(option: Any) -> str:
+    raw = getattr(option, "option_type", "")
+    value = getattr(raw, "value", raw)
+    text = str(value).lower()
+    if "call" in text:
+        return "call"
+    if "put" in text:
+        return "put"
+    parsed = parse_occ_option_type(str(getattr(option, "symbol", "")))
+    if parsed:
+        return parsed
+    raise ValueError(f"Cannot determine option type for {getattr(option, 'symbol', '<unknown>')}")
+
+
+def parse_occ_option_type(symbol: str) -> str | None:
+    match = re.search(r"\d{6}([CP])\d{8}$", symbol.strip())
+    if not match:
+        return None
+    return "call" if match.group(1) == "C" else "put"
+
+
+def normalize_chain(chain: Any, expiration: date) -> list[ChainOption]:
+    options = chain.get(expiration, []) if isinstance(chain, dict) else []
+    normalized = []
+    for opt in options:
+        streamer_symbol = getattr(opt, "streamer_symbol", None)
+        occ_symbol = getattr(opt, "symbol", None)
+        strike = getattr(opt, "strike_price", None)
+        if streamer_symbol and occ_symbol and strike is not None:
+            try:
+                kind = option_kind(opt)
+            except ValueError:
+                continue
+            parsed_kind = parse_occ_option_type(str(occ_symbol))
+            normalized.append(
+                ChainOption(
+                    occ_symbol=str(occ_symbol),
+                    streamer_symbol=str(streamer_symbol),
+                    option_type=parsed_kind or kind,
+                    strike=float(strike),
+                    expiration=expiration,
+                )
+            )
+    return normalized
+
+
+async def collect_greeks(session: Any, symbols: list[str], timeout: float) -> dict[str, float]:
+    from tastytrade import DXLinkStreamer
+    from tastytrade.dxfeed import Greeks
+
+    greeks: dict[str, float] = {}
+    async with DXLinkStreamer(session) as streamer:
+        await streamer.subscribe(Greeks, symbols)
+        end = asyncio.get_running_loop().time() + timeout
+        while len(greeks) < len(symbols) and asyncio.get_running_loop().time() < end:
+            try:
+                event = await asyncio.wait_for(streamer.get_event(Greeks), timeout=0.75)
+            except asyncio.TimeoutError:
+                continue
+            symbol = getattr(event, "event_symbol", None)
+            delta = getattr(event, "delta", None)
+            if symbol and delta is not None:
+                greeks[str(symbol)] = float(delta)
+    return greeks
+
+
+async def collect_quotes(session: Any, symbols: list[str], timeout: float) -> dict[str, QuotePoint]:
+    from tastytrade import DXLinkStreamer
+    from tastytrade.dxfeed import Quote
+
+    quotes: dict[str, QuotePoint] = {}
+    async with DXLinkStreamer(session) as streamer:
+        await streamer.subscribe(Quote, symbols)
+        end = asyncio.get_running_loop().time() + timeout
+        while len(quotes) < len(symbols) and asyncio.get_running_loop().time() < end:
+            try:
+                event = await asyncio.wait_for(streamer.get_event(Quote), timeout=0.75)
+            except asyncio.TimeoutError:
+                continue
+            symbol = getattr(event, "event_symbol", None)
+            if symbol:
+                quotes[str(symbol)] = QuotePoint(
+                    symbol=str(symbol),
+                    bid=_float_or_none(getattr(event, "bid_price", None)),
+                    ask=_float_or_none(getattr(event, "ask_price", None)),
+                    last=_float_or_none(getattr(event, "price", None)),
+                )
+    return quotes
+
+
+async def collect_underlying_mark(session: Any, symbol: str, timeout: float) -> float | None:
+    quotes = await collect_quotes(session, [symbol], timeout)
+    quote = quotes.get(symbol)
+    return quote.mid if quote else None
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, Decimal):
+            value = float(value)
+        result = float(value)
+        if result != result:
+            return None
+        return result
+    except (TypeError, ValueError):
+        return None
+
+
+def nearest(options: list[ChainOption], target: float, greeks: dict[str, float]) -> ChainOption | None:
+    with_delta = [o for o in options if o.streamer_symbol in greeks]
+    if not with_delta:
+        return None
+    return min(with_delta, key=lambda o: abs(greeks[o.streamer_symbol] - target))
+
+
+def find_exact_by_strike(options: list[ChainOption], strike: float) -> ChainOption | None:
+    for option in options:
+        if abs(option.strike - strike) < 0.0001:
+            return option
+    return None
+
+
+def build_leg(role: str, option: ChainOption, quantity: int, greeks: dict[str, float], quotes: dict[str, QuotePoint]) -> OptionLeg:
+    return OptionLeg(
+        role=role,
+        occ_symbol=option.occ_symbol,
+        streamer_symbol=option.streamer_symbol,
+        option_type=option.option_type,
+        strike=option.strike,
+        expiration=option.expiration,
+        quantity=quantity,
+        delta=greeks.get(option.streamer_symbol),
+        quote=quotes.get(option.streamer_symbol),
+    )
+
+
+def validate_candidate_structure(candidate: StrategyCandidate, requested_width: float) -> tuple[bool, str]:
+    by_role = {leg.role: leg for leg in candidate.legs}
+
+    for leg in candidate.legs:
+        parsed_type = parse_occ_option_type(leg.occ_symbol)
+        if parsed_type and parsed_type != leg.option_type:
+            return False, f"{leg.role} OCC symbol is {parsed_type}, leg says {leg.option_type}"
+
+    def require(role: str, expected_type: str, expected_qty: int) -> OptionLeg | None:
+        leg = by_role.get(role)
+        if leg is None:
+            return None
+        if leg.option_type != expected_type:
+            return None
+        if leg.quantity != expected_qty:
+            return None
+        return leg
+
+    def width_ok(short: OptionLeg, long: OptionLeg) -> bool:
+        return abs(abs(short.strike - long.strike) - requested_width) < 0.0001
+
+    if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD:
+        short = require("short_put", "put", -1)
+        long = require("long_put", "put", 1)
+        if not short or not long:
+            return False, "put credit spread requires one short put and one long put"
+        if not long.strike < short.strike:
+            return False, "long put strike must be below short put strike"
+        if not width_ok(short, long):
+            return False, "put spread width does not match requested width"
+
+    elif candidate.strategy == StrategyType.CALL_CREDIT_SPREAD:
+        short = require("short_call", "call", -1)
+        long = require("long_call", "call", 1)
+        if not short or not long:
+            return False, "call credit spread requires one short call and one long call"
+        if not long.strike > short.strike:
+            return False, "long call strike must be above short call strike"
+        if not width_ok(short, long):
+            return False, "call spread width does not match requested width"
+
+    elif candidate.strategy == StrategyType.IRON_CONDOR:
+        short_put = require("short_put", "put", -1)
+        long_put = require("long_put", "put", 1)
+        short_call = require("short_call", "call", -1)
+        long_call = require("long_call", "call", 1)
+        if not short_put or not long_put or not short_call or not long_call:
+            return False, "iron condor requires put spread and call spread legs"
+        if not long_put.strike < short_put.strike:
+            return False, "long put strike must be below short put strike"
+        if not long_call.strike > short_call.strike:
+            return False, "long call strike must be above short call strike"
+        if not width_ok(short_put, long_put) or not width_ok(short_call, long_call):
+            return False, "iron condor wing width does not match requested width"
+        if not short_put.strike < short_call.strike:
+            return False, "short put strike must be below short call strike"
+
+    return True, "OK"
+
+
+def build_candidates(
+    underlying: str,
+    expiration: date,
+    dte: int,
+    options: list[ChainOption],
+    greeks: dict[str, float],
+    quotes: dict[str, QuotePoint],
+    width: float,
+    target_delta: float,
+    require_quotes: bool = True,
+) -> list[StrategyCandidate]:
+    calls = sorted([o for o in options if o.option_type == "call"], key=lambda o: o.strike)
+    puts = sorted([o for o in options if o.option_type == "put"], key=lambda o: o.strike)
+    short_call = nearest(calls, target_delta, greeks)
+    short_put = nearest(puts, -target_delta, greeks)
+    candidates: list[StrategyCandidate] = []
+
+    if short_put:
+        long_put = find_exact_by_strike([p for p in puts if p.strike < short_put.strike], short_put.strike - width)
+        if long_put:
+            candidate = StrategyCandidate(
+                strategy=StrategyType.PUT_CREDIT_SPREAD,
+                underlying=underlying,
+                expiration=expiration,
+                dte=dte,
+                legs=[
+                    build_leg("short_put", short_put, -1, greeks, quotes),
+                    build_leg("long_put", long_put, 1, greeks, quotes),
+                ],
+            )
+            if validate_candidate_structure(candidate, width)[0]:
+                candidates.append(candidate)
+
+    if short_call:
+        long_call = find_exact_by_strike([c for c in calls if c.strike > short_call.strike], short_call.strike + width)
+        if long_call:
+            candidate = StrategyCandidate(
+                strategy=StrategyType.CALL_CREDIT_SPREAD,
+                underlying=underlying,
+                expiration=expiration,
+                dte=dte,
+                legs=[
+                    build_leg("short_call", short_call, -1, greeks, quotes),
+                    build_leg("long_call", long_call, 1, greeks, quotes),
+                ],
+            )
+            if validate_candidate_structure(candidate, width)[0]:
+                candidates.append(candidate)
+
+    if short_put and short_call:
+        long_put = find_exact_by_strike([p for p in puts if p.strike < short_put.strike], short_put.strike - width)
+        long_call = find_exact_by_strike([c for c in calls if c.strike > short_call.strike], short_call.strike + width)
+        if long_put and long_call and short_put.strike < short_call.strike:
+            candidate = StrategyCandidate(
+                strategy=StrategyType.IRON_CONDOR,
+                underlying=underlying,
+                expiration=expiration,
+                dte=dte,
+                legs=[
+                    build_leg("short_put", short_put, -1, greeks, quotes),
+                    build_leg("long_put", long_put, 1, greeks, quotes),
+                    build_leg("short_call", short_call, -1, greeks, quotes),
+                    build_leg("long_call", long_call, 1, greeks, quotes),
+                ],
+            )
+            if validate_candidate_structure(candidate, width)[0]:
+                candidates.append(candidate)
+    if not require_quotes:
+        return candidates
+    return [c for c in candidates if all(l.quote and l.quote.mid is not None for l in c.legs)]
+
+
+def parse_widths(width_arg: str) -> tuple[bool, list[float]]:
+    if width_arg.lower() == "auto":
+        return True, AUTO_WIDTHS
+    try:
+        width = float(width_arg)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--width must be a number or auto") from exc
+    if width <= 0:
+        raise argparse.ArgumentTypeError("--width must be greater than zero")
+    return False, [width]
+
+
+def select_auto_width_candidates(
+    candidates: list[StrategyCandidate],
+    state: PortfolioState,
+    settings: Settings,
+) -> list[StrategyCandidate]:
+    per_trade_risk_limit = state.net_liq * settings.max_trade_risk_pct
+    passing_by_strategy: dict[StrategyType, StrategyCandidate] = {}
+    for candidate in sorted(candidates, key=lambda c: c.max_width):
+        if candidate.max_risk <= per_trade_risk_limit:
+            current = passing_by_strategy.get(candidate.strategy)
+            if current is None or candidate.max_width > current.max_width:
+                passing_by_strategy[candidate.strategy] = candidate
+    return list(passing_by_strategy.values())
+
+
+def smallest_available_candidate(candidates: list[StrategyCandidate]) -> StrategyCandidate | None:
+    if not candidates:
+        return None
+    return min(candidates, key=lambda c: (c.max_width, c.max_risk))
+
+
+def minimum_account_size_for(candidate: StrategyCandidate, settings: Settings) -> float:
+    if settings.max_trade_risk_pct <= 0:
+        return 0.0
+    return candidate.max_risk / settings.max_trade_risk_pct
+
+
+async def scan(args: argparse.Namespace) -> None:
+    from tastytrade.instruments import get_option_chain
+
+    settings = Settings.from_env()
+    session = make_session(settings)
+    chain = await unwrap_sdk(get_option_chain(session, args.symbol.upper()))
+    today = date.today()
+    expirations = sorted(
+        exp for exp in chain.keys() if args.dte_min <= (exp - today).days <= args.dte_max
+    )
+    if not expirations:
+        print("No expirations match the requested DTE window.")
+        return
+
+    expiration = expirations[0]
+    dte = (expiration - today).days
+    options = normalize_chain(chain, expiration)
+    if not options:
+        print("No option contracts returned for that expiration.")
+        return
+
+    print(f"Checklist scan: {args.symbol.upper()} {expiration.isoformat()} ({dte} DTE)")
+    print(f"Collecting DXLink greeks for {len(options)} contracts...")
+    greeks = await collect_greeks(session, [o.streamer_symbol for o in options], args.greeks_timeout)
+    if not greeks:
+        print("No greeks received from DXLink.")
+        return
+
+    auto_width, widths = parse_widths(args.width)
+    preview = []
+    for width in widths:
+        preview.extend(
+            build_candidates(
+                args.symbol.upper(), expiration, dte, options, greeks, {}, width, args.target_delta, require_quotes=False
+            )
+        )
+    quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
+    print(f"Collecting DXLink quotes for {len(quote_symbols)} candidate legs...")
+    quotes = await collect_quotes(session, quote_symbols, args.quote_timeout)
+    net_liq = args.net_liq or await get_net_liq(session, settings, args.account)
+    state = open_portfolio_state(net_liq)
+    candidates = []
+    for width in widths:
+        candidates.extend(
+            build_candidates(args.symbol.upper(), expiration, dte, options, greeks, quotes, width, args.target_delta)
+        )
+    smallest_candidate = smallest_available_candidate(candidates)
+    if auto_width:
+        candidates = select_auto_width_candidates(candidates, state, settings)
+    print(f"\nAccount checklist: net liq ${net_liq:,.0f}, open risk ${state.open_risk:,.0f}, open positions {state.open_positions}")
+    if auto_width:
+        max_trade_risk = net_liq * settings.max_trade_risk_pct
+        print(f"Width mode: auto ({', '.join(f'{w:g}' for w in widths)}) | per-trade risk limit ${max_trade_risk:,.0f}")
+    print("-" * 96)
+    for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
+        decision = check_risk(candidate, state, settings)
+        quality = entry_quality(candidate, decision)
+        shorts = ", ".join(f"{l.role} {l.strike:g} {l.option_type[0].upper()}" for l in candidate.legs if l.quantity < 0)
+        warning_text = f" WARNING:{','.join(quality.warnings)}" if quality.warnings else ""
+        short_delta = candidate.short_strike_delta if candidate.short_strike_delta is not None else 0.0
+        print(
+            f"{quality.status:<15} {candidate.strategy.value:<18} "
+            f"cr/w {candidate.credit_to_width:>5.1%} cr/risk {candidate.credit_to_max_risk:>5.1%} "
+            f"ba {candidate.bid_ask_spread_quality:>4.0%} sd {short_delta:.2f} "
+            f"dte {candidate.dte:<3} risk ${candidate.max_risk:>5.0f} | {shorts}{warning_text}"
+        )
+        if decision.reasons:
+            print(f"      {', '.join(decision.reasons)}")
+    if not candidates:
+        if auto_width:
+            print(AUTO_WIDTH_BLOCK_REASON)
+            print(f"Account risk limit: ${max_trade_risk:,.2f}")
+            if smallest_candidate:
+                print(f"Smallest spread risk: ${smallest_candidate.max_risk:,.2f}")
+                print(
+                    "Minimum account size required: "
+                    f"${minimum_account_size_for(smallest_candidate, settings):,.2f}"
+                )
+            else:
+                print("Smallest spread risk: unavailable - no complete quoted spreads")
+                print("Minimum account size required: unavailable")
+        else:
+            print("No mechanically valid candidates had complete live quotes.")
+
+
+def add_trade(args: argparse.Namespace) -> None:
+    init_db()
+    opened = args.opened_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO trades
+            (symbol, strategy, expiration, opened_at, quantity, entry_credit, max_risk, legs_json, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                args.symbol.upper(),
+                args.strategy,
+                args.expiration,
+                opened,
+                args.quantity,
+                args.credit,
+                args.risk,
+                args.legs_json,
+                args.notes or "",
+            ),
+        )
+    print("Trade journaled as open.")
+
+
+def close_trade(args: argparse.Namespace) -> None:
+    init_db()
+    closed = args.closed_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "UPDATE trades SET closed_at = ?, exit_debit = ? WHERE id = ? AND closed_at IS NULL",
+            (closed, args.debit, args.id),
+        )
+    print("Trade closed." if cur.rowcount else "No open trade matched that id.")
+
+
+def stats() -> None:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT strategy, entry_credit, exit_debit, max_risk, quantity FROM trades WHERE closed_at IS NOT NULL"
+        ).fetchall()
+    if not rows:
+        print("No closed trades.")
+        return
+    pnls = [((credit - debit) * CONTRACT_MULTIPLIER * qty) for _, credit, debit, _, qty in rows]
+    wins = [p for p in pnls if p > 0]
+    total_risk = sum(risk for _, _, _, risk, _ in rows)
+    print("Completed trade stats")
+    print(f"Trades:       {len(rows)}")
+    print(f"Win rate:     {len(wins) / len(rows) * 100:.1f}%")
+    print(f"Total P/L:    ${sum(pnls):,.2f}")
+    print(f"Avg P/L:      ${sum(pnls) / len(rows):,.2f}")
+    print(f"Return/risk:  {sum(pnls) / total_risk * 100:.2f}%" if total_risk else "Return/risk:  n/a")
+
+
+async def monitor(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, symbol, strategy, expiration, entry_credit, max_risk, legs_json FROM trades WHERE closed_at IS NULL"
+        ).fetchall()
+    if not rows:
+        print("No open journaled trades.")
+        return
+    all_symbols = []
+    underlyings = set()
+    parsed = []
+    for row in rows:
+        legs = json.loads(row[6] or "[]")
+        parsed.append((row, legs))
+        underlyings.add(row[1])
+        all_symbols.extend([leg["streamer_symbol"] for leg in legs if leg.get("streamer_symbol")])
+    all_symbols.extend(sorted(underlyings))
+    quotes = await collect_quotes(session, sorted(set(all_symbols)), args.quote_timeout) if all_symbols else {}
+    today = date.today()
+    print("Open position monitor")
+    for row, legs in parsed:
+        trade_id, symbol, strategy, expiration_raw, credit, max_risk, _ = row
+        exp = date.fromisoformat(expiration_raw)
+        dte = (exp - today).days
+        underlying_mark = quotes.get(symbol).mid if quotes.get(symbol) else None
+        debit = 0.0
+        complete = True
+        short_distances = []
+        alerts = []
+        for leg in legs:
+            quote = quotes.get(leg.get("streamer_symbol"))
+            qty = int(leg.get("quantity", 0))
+            strike = _float_or_none(leg.get("strike"))
+            if qty < 0 and underlying_mark is not None and strike is not None:
+                distance = abs(underlying_mark - strike)
+                short_distances.append(distance)
+                if distance <= underlying_mark * args.proximity_pct:
+                    alerts.append(
+                        f"short strike proximity: {strike:g} is {distance:.2f} away"
+                    )
+            if not quote:
+                complete = False
+                continue
+            if qty < 0:
+                price = quote.ask
+            else:
+                price = quote.bid
+            if price is None:
+                complete = False
+                continue
+            debit += -qty * price
+        target_debit = credit * (1 - args.profit_target)
+        if complete and debit <= target_debit:
+            alerts.append(f"profit target: debit ${debit:.2f} <= ${target_debit:.2f}")
+        if complete and debit >= credit * args.expansion_multiple:
+            alerts.append(f"spread expansion: debit ${debit:.2f} >= {args.expansion_multiple:.1f}x credit")
+        if dte <= args.dte_warning:
+            alerts.append(f"DTE warning: {dte} days")
+        print(f"#{trade_id} {symbol} {strategy} exp {exp} dte {dte} credit ${credit:.2f} risk ${max_risk:.0f}")
+        print(f"   close debit: {'$' + format(debit, '.2f') if complete else 'incomplete quotes'}")
+        if short_distances:
+            print(f"   nearest short strike: {min(short_distances):.2f} points away")
+        print(f"   alerts: {', '.join(alerts) if alerts else 'none'}")
+
+
+async def auth_check() -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    net_liq = await get_net_liq(session, settings, None)
+    print(f"Authenticated. Net liq source value: ${net_liq:,.0f}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Disciplined terminal checklist for defined-risk premium selling.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("auth-check")
+
+    scan_p = sub.add_parser("scan")
+    scan_p.add_argument("symbol")
+    scan_p.add_argument("--dte-min", type=int, default=20)
+    scan_p.add_argument("--dte-max", type=int, default=60)
+    scan_p.add_argument("--width", default="5", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
+    scan_p.add_argument("--target-delta", type=float, default=0.20)
+    scan_p.add_argument("--greeks-timeout", type=float, default=8)
+    scan_p.add_argument("--quote-timeout", type=float, default=5)
+    scan_p.add_argument("--net-liq", type=float)
+    scan_p.add_argument("--account")
+
+    monitor_p = sub.add_parser("monitor")
+    monitor_p.add_argument("--quote-timeout", type=float, default=6)
+    monitor_p.add_argument("--profit-target", type=float, default=0.50)
+    monitor_p.add_argument("--dte-warning", type=int, default=21)
+    monitor_p.add_argument("--expansion-multiple", type=float, default=2.0)
+    monitor_p.add_argument("--proximity-pct", type=float, default=0.02)
+
+    journal = sub.add_parser("journal")
+    journal_sub = journal.add_subparsers(dest="journal_command", required=True)
+    add = journal_sub.add_parser("add")
+    add.add_argument("--symbol", required=True)
+    add.add_argument("--strategy", choices=[s.value for s in StrategyType], required=True)
+    add.add_argument("--expiration", required=True)
+    add.add_argument("--credit", type=float, required=True)
+    add.add_argument("--risk", type=float, required=True)
+    add.add_argument("--quantity", type=int, default=1)
+    add.add_argument("--legs-json", default="[]")
+    add.add_argument("--opened-at")
+    add.add_argument("--notes")
+    close = journal_sub.add_parser("close")
+    close.add_argument("id", type=int)
+    close.add_argument("--debit", type=float, required=True)
+    close.add_argument("--closed-at")
+    journal_sub.add_parser("stats")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "auth-check":
+        asyncio.run(auth_check())
+    elif args.command == "scan":
+        asyncio.run(scan(args))
+    elif args.command == "monitor":
+        asyncio.run(monitor(args))
+    elif args.command == "journal" and args.journal_command == "add":
+        add_trade(args)
+    elif args.command == "journal" and args.journal_command == "close":
+        close_trade(args)
+    elif args.command == "journal" and args.journal_command == "stats":
+        stats()
+
+
+if __name__ == "__main__":
+    main()
