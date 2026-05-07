@@ -220,6 +220,17 @@ class EntryQuality(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class SymbolScanResult(BaseModel):
+    symbol: str
+    status: str
+    strategy: str = ""
+    credit_to_width: float = 0.0
+    max_risk: float | None = None
+    note: str = ""
+    candidate: StrategyCandidate | None = None
+    quality: EntryQuality | None = None
+
+
 @dataclass(frozen=True)
 class ChainOption:
     occ_symbol: str
@@ -1193,6 +1204,238 @@ def print_no_trade(auto_width: bool, max_trade_risk: float, smallest_candidate: 
         console.print(Panel("No mechanically valid candidates had complete live quotes.", title="No Candidates", border_style="yellow"))
 
 
+def result_rank(status: str) -> int:
+    return {"PASS": 0, "PASS-BUT-SKINNY": 1, "NO TRADE": 2, "BLOCK": 3}.get(status, 4)
+
+
+def sort_symbol_results(results: list[SymbolScanResult]) -> list[SymbolScanResult]:
+    return sorted(results, key=lambda item: (result_rank(item.status), -(item.credit_to_width or 0), item.symbol))
+
+
+def best_candidate_for_symbol(candidates: list[StrategyCandidate], state: PortfolioState, settings: Settings) -> tuple[StrategyCandidate, EntryQuality, RiskDecision] | None:
+    scored: list[tuple[StrategyCandidate, EntryQuality, RiskDecision]] = []
+    for candidate in candidates:
+        decision = check_risk(candidate, state, settings)
+        scored.append((candidate, entry_quality(candidate, decision), decision))
+    if not scored:
+        return None
+    return min(scored, key=lambda item: (result_rank(item[1].status), -item[0].credit_to_width, item[0].max_risk))
+
+
+async def evaluate_symbol_scan(
+    session: Any,
+    symbol: str,
+    state: PortfolioState,
+    settings: Settings,
+    dte_min: int,
+    dte_max: int,
+    width_arg: str,
+    target_delta: float,
+    greeks_timeout: float,
+    quote_timeout: float,
+) -> SymbolScanResult:
+    from tastytrade.instruments import get_option_chain
+
+    symbol = symbol.upper()
+    try:
+        chain = await unwrap_sdk(get_option_chain(session, symbol))
+    except Exception as exc:
+        return SymbolScanResult(symbol=symbol, status="NO TRADE", note=f"chain unavailable: {type(exc).__name__}")
+
+    today = date.today()
+    expirations = sorted(exp for exp in chain.keys() if dte_min <= (exp - today).days <= dte_max)
+    if not expirations:
+        return SymbolScanResult(symbol=symbol, status="NO TRADE", note="no expiration in DTE window")
+
+    expiration = expirations[0]
+    dte = (expiration - today).days
+    options = normalize_chain(chain, expiration)
+    if not options:
+        return SymbolScanResult(symbol=symbol, status="NO TRADE", note="no option contracts")
+
+    greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout)
+    if not greeks:
+        return SymbolScanResult(symbol=symbol, status="NO TRADE", note="no greeks")
+
+    auto_width, widths = parse_widths(width_arg)
+    preview: list[StrategyCandidate] = []
+    for width in widths:
+        preview.extend(build_candidates(symbol, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False))
+    quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
+    quotes = await collect_quotes(session, quote_symbols, quote_timeout)
+
+    all_candidates: list[StrategyCandidate] = []
+    for width in widths:
+        all_candidates.extend(build_candidates(symbol, expiration, dte, options, greeks, quotes, width, target_delta))
+
+    selected = select_auto_width_candidates(all_candidates, state, settings) if auto_width else all_candidates
+    best = best_candidate_for_symbol(selected, state, settings)
+    if best:
+        candidate, quality, decision = best
+        notes = []
+        if quality.warnings:
+            notes.extend(quality.warnings)
+        if decision.reasons:
+            notes.extend(decision.reasons)
+        return SymbolScanResult(
+            symbol=symbol,
+            status=quality.status,
+            strategy=candidate.strategy.value,
+            credit_to_width=candidate.credit_to_width,
+            max_risk=candidate.max_risk,
+            note=", ".join(notes),
+            candidate=candidate,
+            quality=quality,
+        )
+
+    smallest = smallest_available_candidate(all_candidates)
+    if smallest:
+        return SymbolScanResult(
+            symbol=symbol,
+            status="NO TRADE",
+            note=f"minimum account required ${minimum_account_size_for(smallest, settings):,.0f}",
+            max_risk=smallest.max_risk,
+        )
+    return SymbolScanResult(symbol=symbol, status="NO TRADE", note="smallest spread exceeds risk")
+
+
+def extract_watchlist_symbols(watchlist: Any) -> list[str]:
+    symbols: list[str] = []
+    for entry in getattr(watchlist, "watchlist_entries", None) or []:
+        symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
+        if not symbol:
+            continue
+        symbol = str(symbol).strip().upper()
+        if " " in symbol:
+            continue
+        if symbol not in symbols:
+            symbols.append(symbol)
+    return symbols
+
+
+async def available_watchlists(session: Any) -> list[tuple[str, str, int | None]]:
+    from tastytrade.watchlists import PrivateWatchlist, PublicWatchlist
+
+    items: list[tuple[str, str, int | None]] = []
+    try:
+        private = await unwrap_sdk(PrivateWatchlist.get(session))
+        for watchlist in private:
+            entries = getattr(watchlist, "watchlist_entries", None) or []
+            items.append(("private", watchlist.name, len(entries)))
+    except Exception as exc:
+        console.print(f"[yellow]Private watchlists unavailable: {type(exc).__name__}: {exc}[/yellow]")
+    try:
+        public = await unwrap_sdk(PublicWatchlist.get(session, counts_only=True))
+        for watchlist in public:
+            entries = getattr(watchlist, "watchlist_entries", None)
+            items.append(("public", watchlist.name, len(entries) if entries is not None else None))
+    except Exception as exc:
+        console.print(f"[yellow]Public watchlists unavailable: {type(exc).__name__}: {exc}[/yellow]")
+    return sorted(items, key=lambda item: (item[0], item[1].lower()))
+
+
+async def find_watchlist(session: Any, name: str) -> Any | None:
+    from tastytrade.watchlists import PrivateWatchlist, PublicWatchlist
+
+    target = name.strip().lower()
+    for cls in (PrivateWatchlist, PublicWatchlist):
+        try:
+            watchlists = await unwrap_sdk(cls.get(session))
+            for watchlist in watchlists:
+                if watchlist.name.lower() == target:
+                    return watchlist
+        except Exception:
+            continue
+    return None
+
+
+async def list_watchlists() -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    rows = await available_watchlists(session)
+    table = Table(title="Available Watchlists", box=box.SIMPLE_HEAVY)
+    table.add_column("Type")
+    table.add_column("Name")
+    table.add_column("Entries", justify="right")
+    for kind, name, count in rows:
+        table.add_row(kind, name, str(count) if count is not None else "")
+    console.print(table)
+
+
+def print_watchlist_results(title: str, state: PortfolioState, settings: Settings, results: list[SymbolScanResult], hide_blocked: bool) -> None:
+    console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
+    console.print(
+        Panel(
+            f"{state.health_status} | risk ${state.open_risk:,.0f}/${state.net_liq * settings.max_portfolio_risk_pct:,.0f} | "
+            f"strategies {state.grouped_strategies}/{settings.max_open_positions}",
+            title="Portfolio",
+            border_style="red" if state.health_status == "BLOCK NEW RISK" else "yellow" if state.health_status == "CAUTION" else "green",
+            box=box.ROUNDED,
+        )
+    )
+    filtered = [result for result in sort_symbol_results(results) if not (hide_blocked and result.status == "BLOCK")]
+    table = Table(title="Results", box=box.SIMPLE_HEAVY)
+    table.add_column("Symbol", style="bold")
+    table.add_column("Status")
+    table.add_column("Strategy")
+    table.add_column("Cr/W", justify="right")
+    table.add_column("Risk", justify="right")
+    table.add_column("Note")
+    for result in filtered:
+        table.add_row(
+            result.symbol,
+            Text(result.status, style=status_style(result.status) if result.status != "NO TRADE" else "dim"),
+            result.strategy,
+            f"{result.credit_to_width:.0%}" if result.credit_to_width else "",
+            f"${result.max_risk:,.0f}" if result.max_risk is not None else "",
+            result.note,
+        )
+    console.print(table)
+    if not filtered:
+        console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
+    actionable = next((result for result in filtered if result.status in {"PASS", "PASS-BUT-SKINNY"}), None)
+    next_line = f"Best actionable setup: {actionable.symbol}" if actionable else "Best actionable setup: none"
+    console.print(Panel(next_line, title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
+
+
+async def scan_watchlist(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    title = "Manual symbols"
+    if args.watchlist:
+        watchlist = await find_watchlist(session, args.watchlist)
+        if not watchlist:
+            console.print(Panel(f"Watchlist not found: {args.watchlist}", border_style="red"))
+            return
+        symbols = extract_watchlist_symbols(watchlist)
+        title = args.watchlist
+    else:
+        symbols = [symbol.upper() for symbol in args.symbols]
+    if not symbols:
+        console.print(Panel("No symbols supplied or found.", border_style="yellow"))
+        return
+    symbols = symbols[: args.max_symbols]
+    state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
+    results: list[SymbolScanResult] = []
+    for index, symbol in enumerate(symbols, start=1):
+        console.print(f"[dim]Scanning {index}/{len(symbols)} {symbol}...[/dim]")
+        results.append(
+            await evaluate_symbol_scan(
+                session,
+                symbol,
+                state,
+                settings,
+                args.dte_min,
+                args.dte_max,
+                args.width,
+                args.target_delta,
+                args.greeks_timeout,
+                args.quote_timeout,
+            )
+        )
+    print_watchlist_results(title, state, settings, results, args.hide_blocked and not args.include_blocked)
+
+
 async def scan(args: argparse.Namespace) -> None:
     from tastytrade.instruments import get_option_chain
 
@@ -1394,6 +1637,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("auth-check")
+    sub.add_parser("watchlists")
 
     scan_p = sub.add_parser("scan")
     scan_p.add_argument("symbol")
@@ -1405,6 +1649,20 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--quote-timeout", type=float, default=5)
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
+
+    watch_scan = sub.add_parser("scan-watchlist")
+    watch_scan.add_argument("symbols", nargs="*")
+    watch_scan.add_argument("--watchlist")
+    watch_scan.add_argument("--max-symbols", type=int, default=25)
+    watch_scan.add_argument("--include-blocked", action="store_true")
+    watch_scan.add_argument("--hide-blocked", action="store_true")
+    watch_scan.add_argument("--dte-min", type=int, default=20)
+    watch_scan.add_argument("--dte-max", type=int, default=60)
+    watch_scan.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
+    watch_scan.add_argument("--target-delta", type=float, default=0.20)
+    watch_scan.add_argument("--greeks-timeout", type=float, default=6)
+    watch_scan.add_argument("--quote-timeout", type=float, default=4)
+    watch_scan.add_argument("--account")
 
     monitor_p = sub.add_parser("monitor")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)
@@ -1438,8 +1696,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "auth-check":
         asyncio.run(auth_check())
+    elif args.command == "watchlists":
+        asyncio.run(list_watchlists())
     elif args.command == "scan":
         asyncio.run(scan(args))
+    elif args.command == "scan-watchlist":
+        asyncio.run(scan_watchlist(args))
     elif args.command == "monitor":
         asyncio.run(monitor(args))
     elif args.command == "journal" and args.journal_command == "add":

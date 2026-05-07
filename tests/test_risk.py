@@ -16,6 +16,7 @@ from tasty_checklist import (
     classify_portfolio_health,
     dte_bucket_label,
     entry_quality,
+    extract_watchlist_symbols,
     GreekPoint,
     group_open_strategies,
     minimum_account_size_for,
@@ -23,6 +24,8 @@ from tasty_checklist import (
     PortfolioBucket,
     select_auto_width_candidates,
     smallest_available_candidate,
+    sort_symbol_results,
+    SymbolScanResult,
     validate_candidate_structure,
     verdict_line,
 )
@@ -476,3 +479,26 @@ def test_risk_decision_warns_when_trade_increases_concentrated_delta():
 
     assert decision.allowed
     assert "new trade increases concentrated directional delta" in decision.warnings
+
+
+def test_watchlist_symbol_extraction_dedupes_and_skips_option_symbols():
+    class Watchlist:
+        watchlist_entries = [
+            {"symbol": "SPY"},
+            {"symbol": "spy"},
+            {"symbol": "SPY  260529P00710000"},
+            {"symbol": "QQQ"},
+        ]
+
+    assert extract_watchlist_symbols(Watchlist()) == ["SPY", "QQQ"]
+
+
+def test_symbol_results_rank_pass_skinny_no_trade_block():
+    results = [
+        SymbolScanResult(symbol="D", status="BLOCK"),
+        SymbolScanResult(symbol="B", status="PASS-BUT-SKINNY", credit_to_width=0.13),
+        SymbolScanResult(symbol="A", status="PASS", credit_to_width=0.18),
+        SymbolScanResult(symbol="C", status="NO TRADE"),
+    ]
+
+    assert [result.symbol for result in sort_symbol_results(results)] == ["A", "B", "C", "D"]
