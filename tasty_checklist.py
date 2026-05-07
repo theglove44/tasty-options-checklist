@@ -277,6 +277,22 @@ def entry_quality(candidate: StrategyCandidate, risk_decision: RiskDecision) -> 
     return EntryQuality(status="PASS", warnings=warnings)
 
 
+def verdict_line(candidate: StrategyCandidate, quality: EntryQuality) -> str:
+    verdicts = {
+        "PASS": "VALID - trade fits risk and quality rules",
+        "PASS-BUT-SKINNY": "VALID BUT OPTIONAL - premium is thin for risk",
+        "BLOCK": "NO TRADE - violates risk or quality rules",
+    }
+    minimum_credit = candidate.max_width * 0.10
+    preferred_credit = candidate.max_width * 0.15
+    max_risk_at_minimum = max(candidate.max_width - minimum_credit, 0) * CONTRACT_MULTIPLIER * candidate.quantity
+    return (
+        f"      {verdicts.get(quality.status, verdicts['BLOCK'])} | "
+        f"min credit ${minimum_credit:.2f}, preferred ${preferred_credit:.2f}, "
+        f"risk at min ${max_risk_at_minimum:.0f}"
+    )
+
+
 def make_session(settings: Settings) -> Any:
     if not settings.client_secret or not settings.refresh_token:
         raise SystemExit("Missing TASTYTRADE_CLIENT_SECRET or TASTYTRADE_REFRESH_TOKEN.")
@@ -690,6 +706,7 @@ async def scan(args: argparse.Namespace) -> None:
         )
         if decision.reasons:
             print(f"      {', '.join(decision.reasons)}")
+        print(verdict_line(candidate, quality))
     if not candidates:
         if auto_width:
             print(AUTO_WIDTH_BLOCK_REASON)

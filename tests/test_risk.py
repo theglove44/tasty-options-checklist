@@ -16,6 +16,7 @@ from tasty_checklist import (
     select_auto_width_candidates,
     smallest_available_candidate,
     validate_candidate_structure,
+    verdict_line,
 )
 
 
@@ -247,3 +248,17 @@ def test_entry_quality_warns_when_market_width_exceeds_ten_percent_of_credit():
     assert candidate.bid_ask_spread_quality > 0.10
     assert quality.status == "PASS"
     assert quality.warnings == ["wide market"]
+
+
+def test_verdict_line_maps_status_and_credit_thresholds():
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    settings = Settings()
+    candidate = _put_spread_with_credit(0.75, 0.85, 0.10, 0.20)
+    quality = entry_quality(candidate, check_risk(candidate, state, settings))
+
+    line = verdict_line(candidate, quality)
+
+    assert "VALID BUT OPTIONAL - premium is thin for risk" in line
+    assert "min credit $0.50" in line
+    assert "preferred $0.75" in line
+    assert "risk at min $450" in line
