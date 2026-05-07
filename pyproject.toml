@@ -1,0 +1,20 @@
+[project]
+name = "tasty-options-checklist"
+version = "0.1.0"
+description = "Terminal-first checklist for defined-risk premium selling with tastytrade data."
+requires-python = ">=3.11,<3.15"
+dependencies = [
+  "pydantic>=2.7",
+  "python-dotenv>=1.0",
+  "tastytrade>=11.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
