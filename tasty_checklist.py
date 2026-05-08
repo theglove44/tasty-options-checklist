@@ -21,6 +21,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from tasty.watchlists import list_watchlists as fetch_watchlists
+from tasty.watchlists import resolve_symbols
 
 
 DB_PATH = Path("trades.sqlite3")
@@ -1299,60 +1301,10 @@ async def evaluate_symbol_scan(
     return SymbolScanResult(symbol=symbol, status="NO TRADE", note="smallest spread exceeds risk")
 
 
-def extract_watchlist_symbols(watchlist: Any) -> list[str]:
-    symbols: list[str] = []
-    for entry in getattr(watchlist, "watchlist_entries", None) or []:
-        symbol = entry.get("symbol") if isinstance(entry, dict) else getattr(entry, "symbol", None)
-        if not symbol:
-            continue
-        symbol = str(symbol).strip().upper()
-        if " " in symbol:
-            continue
-        if symbol not in symbols:
-            symbols.append(symbol)
-    return symbols
-
-
-async def available_watchlists(session: Any) -> list[tuple[str, str, int | None]]:
-    from tastytrade.watchlists import PrivateWatchlist, PublicWatchlist
-
-    items: list[tuple[str, str, int | None]] = []
-    try:
-        private = await unwrap_sdk(PrivateWatchlist.get(session))
-        for watchlist in private:
-            entries = getattr(watchlist, "watchlist_entries", None) or []
-            items.append(("private", watchlist.name, len(entries)))
-    except Exception as exc:
-        console.print(f"[yellow]Private watchlists unavailable: {type(exc).__name__}: {exc}[/yellow]")
-    try:
-        public = await unwrap_sdk(PublicWatchlist.get(session, counts_only=True))
-        for watchlist in public:
-            entries = getattr(watchlist, "watchlist_entries", None)
-            items.append(("public", watchlist.name, len(entries) if entries is not None else None))
-    except Exception as exc:
-        console.print(f"[yellow]Public watchlists unavailable: {type(exc).__name__}: {exc}[/yellow]")
-    return sorted(items, key=lambda item: (item[0], item[1].lower()))
-
-
-async def find_watchlist(session: Any, name: str) -> Any | None:
-    from tastytrade.watchlists import PrivateWatchlist, PublicWatchlist
-
-    target = name.strip().lower()
-    for cls in (PrivateWatchlist, PublicWatchlist):
-        try:
-            watchlists = await unwrap_sdk(cls.get(session))
-            for watchlist in watchlists:
-                if watchlist.name.lower() == target:
-                    return watchlist
-        except Exception:
-            continue
-    return None
-
-
-async def list_watchlists() -> None:
+async def list_watchlists_command() -> None:
     settings = Settings.from_env()
     session = make_session(settings)
-    rows = await available_watchlists(session)
+    rows = await fetch_watchlists(session=session)
     table = Table(title="Available Watchlists", box=box.SIMPLE_HEAVY)
     table.add_column("Type")
     table.add_column("Name")
@@ -1401,16 +1353,12 @@ def print_watchlist_results(title: str, state: PortfolioState, settings: Setting
 async def scan_watchlist(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
-    title = "Manual symbols"
-    if args.watchlist:
-        watchlist = await find_watchlist(session, args.watchlist)
-        if not watchlist:
-            console.print(Panel(f"Watchlist not found: {args.watchlist}", border_style="red"))
-            return
-        symbols = extract_watchlist_symbols(watchlist)
-        title = args.watchlist
-    else:
-        symbols = [symbol.upper() for symbol in args.symbols]
+    title = args.watchlist or "Manual symbols"
+    try:
+        symbols = await resolve_symbols(args.symbols, args.watchlist, session=session)
+    except ValueError as exc:
+        console.print(Panel(str(exc), border_style="red"))
+        return
     if not symbols:
         console.print(Panel("No symbols supplied or found.", border_style="yellow"))
         return
@@ -1697,7 +1645,7 @@ def main() -> None:
     if args.command == "auth-check":
         asyncio.run(auth_check())
     elif args.command == "watchlists":
-        asyncio.run(list_watchlists())
+        asyncio.run(list_watchlists_command())
     elif args.command == "scan":
         asyncio.run(scan(args))
     elif args.command == "scan-watchlist":

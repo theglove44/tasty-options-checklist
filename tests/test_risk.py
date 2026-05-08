@@ -1,4 +1,7 @@
+import asyncio
 from datetime import date
+
+from tasty.watchlists import resolve_symbols
 
 from tasty_checklist import (
     ChainOption,
@@ -16,7 +19,6 @@ from tasty_checklist import (
     classify_portfolio_health,
     dte_bucket_label,
     entry_quality,
-    extract_watchlist_symbols,
     GreekPoint,
     group_open_strategies,
     minimum_account_size_for,
@@ -481,16 +483,10 @@ def test_risk_decision_warns_when_trade_increases_concentrated_delta():
     assert "new trade increases concentrated directional delta" in decision.warnings
 
 
-def test_watchlist_symbol_extraction_dedupes_and_skips_option_symbols():
-    class Watchlist:
-        watchlist_entries = [
-            {"symbol": "SPY"},
-            {"symbol": "spy"},
-            {"symbol": "SPY  260529P00710000"},
-            {"symbol": "QQQ"},
-        ]
+def test_resolve_symbols_dedupes_manual_symbols_and_skips_option_symbols():
+    symbols = asyncio.run(resolve_symbols(["SPY", "spy", "SPY  260529P00710000", "QQQ"]))
 
-    assert extract_watchlist_symbols(Watchlist()) == ["SPY", "QQQ"]
+    assert symbols == ["SPY", "QQQ"]
 
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():
