@@ -265,6 +265,30 @@ class OpenStrategy(BaseModel):
     note: str = ""
 
 
+class MonitorRow(BaseModel):
+    symbol: str
+    strategy: str
+    expiration: date
+    dte: int
+    strikes: str
+    quantity: int
+    entry_credit: float | None = None
+    current_mark: float | None = None
+    pnl: float | None = None
+    pnl_pct: float | None = None
+    max_risk: float | None = None
+    underlying_price: float | None = None
+    threat: str = "n/a"
+    threat_detail: str = ""
+    delta: float = 0.0
+    theta: float = 0.0
+    status: str = "HOLD"
+    action: str = "Hold - no action"
+    tags: list[str] = Field(default_factory=list)
+    details: list[str] = Field(default_factory=list)
+    legs: list[PositionLeg] = Field(default_factory=list)
+
+
 class PortfolioBucket(BaseModel):
     label: str
     grouped_strategies: int = 0
@@ -641,6 +665,205 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
     return strategies
 
 
+def strategy_entry_credit(strategy: OpenStrategy) -> float | None:
+    # TODO: Integrate journaled opening credits for broker payloads that omit average open price.
+    if not strategy.legs or any(leg.average_open_price is None for leg in strategy.legs):
+        return None
+    credit = strategy_net_credit(strategy.legs)
+    return round(credit, 2) if credit > 0 else None
+
+
+def strategy_width_risk(strategy: OpenStrategy, entry_credit: float | None) -> float | None:
+    if strategy.strategy in {"short-strangle", "single-leg", "unknown-complex"} and strategy.max_loss is None:
+        return None
+    puts = [leg for leg in strategy.legs if leg.option_type == "put"]
+    calls = [leg for leg in strategy.legs if leg.option_type == "call"]
+    widths: list[float] = []
+    if len(puts) == 2:
+        widths.append(max(leg.strike for leg in puts) - min(leg.strike for leg in puts))
+    if len(calls) == 2:
+        widths.append(max(leg.strike for leg in calls) - min(leg.strike for leg in calls))
+    if not widths:
+        return strategy.max_loss
+    gross_width_risk = max(widths) * CONTRACT_MULTIPLIER * strategy.quantity
+    if entry_credit is None:
+        return round(gross_width_risk, 2)
+    return round(max(gross_width_risk - entry_credit, 0), 2)
+
+
+def strategy_strikes(strategy: OpenStrategy) -> str:
+    puts = sorted([leg for leg in strategy.legs if leg.option_type == "put"], key=lambda leg: leg.strike, reverse=True)
+    calls = sorted([leg for leg in strategy.legs if leg.option_type == "call"], key=lambda leg: leg.strike)
+    parts: list[str] = []
+    if puts:
+        parts.append("/".join(f"{leg.strike:g}" for leg in puts) + "P")
+    if calls:
+        parts.append("/".join(f"{leg.strike:g}" for leg in calls) + "C")
+    return " ".join(parts) if parts else "mixed"
+
+
+def closing_mark_value(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    total = 0.0
+    for leg in strategy.legs:
+        quote = quotes.get(leg.streamer_symbol or "")
+        if not quote:
+            return None
+        price = quote.ask if leg.quantity < 0 else quote.bid
+        if price is None:
+            return None
+        total += -leg.quantity * price * CONTRACT_MULTIPLIER
+    return round(total, 2)
+
+
+def strategy_greeks(strategy: OpenStrategy, greeks: dict[str, GreekPoint]) -> tuple[float, float]:
+    delta = 0.0
+    theta = 0.0
+    for leg in strategy.legs:
+        point = greeks.get(leg.streamer_symbol or "")
+        if point:
+            delta += leg.quantity * point.delta * CONTRACT_MULTIPLIER
+            theta += leg.quantity * point.theta * CONTRACT_MULTIPLIER
+    return round(delta, 1), round(theta, 2)
+
+
+def wing_width_for_short(strategy: OpenStrategy, short_leg: PositionLeg) -> float | None:
+    same_type_longs = [
+        leg for leg in strategy.legs if leg.option_type == short_leg.option_type and leg.quantity > 0
+    ]
+    if not same_type_longs:
+        return None
+    if short_leg.option_type == "put":
+        protected = [leg for leg in same_type_longs if leg.strike < short_leg.strike]
+    else:
+        protected = [leg for leg in same_type_longs if leg.strike > short_leg.strike]
+    if not protected:
+        return None
+    return min(abs(short_leg.strike - leg.strike) for leg in protected)
+
+
+def short_strike_threat(strategy: OpenStrategy, underlying_price: float | None, proximity_pct: float) -> tuple[str, str, list[str]]:
+    if underlying_price is None or underlying_price <= 0:
+        return "n/a", "", []
+    tags: list[str] = []
+    checks: list[tuple[str, PositionLeg, float, bool, bool]] = []
+    for leg in strategy.legs:
+        if leg.quantity >= 0:
+            continue
+        distance = abs(underlying_price - leg.strike)
+        width = wing_width_for_short(strategy, leg)
+        if width:
+            defend_zone = width * 0.30
+            watch_zone = width * 0.60
+        else:
+            defend_zone = underlying_price * proximity_pct
+            watch_zone = defend_zone * 2
+        if leg.option_type == "put":
+            defend = underlying_price <= leg.strike + defend_zone
+            watch = underlying_price <= leg.strike + watch_zone
+        else:
+            defend = underlying_price >= leg.strike - defend_zone
+            watch = underlying_price >= leg.strike - watch_zone
+        checks.append(("put side" if leg.option_type == "put" else "call side", leg, distance, defend, watch))
+    if not checks:
+        return "n/a", "", []
+    side, leg, distance, defend, watch = min(checks, key=lambda item: item[2])
+    suffix = "P" if leg.option_type == "put" else "C"
+    detail = f"{side}: short {leg.strike:g}{suffix} ${distance:.2f} away"
+    if defend:
+        tags.append("[DEFEND]")
+        return side, detail, tags
+    if watch:
+        return "watch", detail, tags
+    return "safe", detail, tags
+
+
+def monitor_status_and_action(
+    strategy: OpenStrategy,
+    dte: int,
+    entry_credit: float | None,
+    current_mark: float | None,
+    pnl: float | None,
+    pnl_pct: float | None,
+    threat: str,
+    threat_detail: str,
+) -> tuple[str, str, list[str], list[str]]:
+    tags: list[str] = []
+    details: list[str] = []
+    if strategy.strategy in {"unknown-complex", "short-strangle"} or strategy.note == "REVIEW REQUIRED":
+        return "REVIEW", "Review manually in tastytrade", ["[REVIEW]"], ["Strategy cannot be safely classified."]
+    if entry_credit is None:
+        tags.append("[UNKNOWN-CREDIT]")
+        details.append("Entry credit unknown; risk, proximity, and DTE checks still apply.")
+    if dte <= 0:
+        tags.append("[0DTE]")
+        return (
+            "EXPIRY RISK",
+            "Manage before close",
+            tags,
+            details + ["0DTE defined-risk position. Avoid letting max-risk spreads drift unmanaged into close."],
+        )
+    if threat in {"put side", "call side"}:
+        tags.append("[DEFEND]")
+        return "DEFEND", "Review threatened short strikes", tags, details + [f"Underlying within adjustment zone of {threat_detail}."]
+    if pnl is not None and entry_credit is not None and current_mark is not None and current_mark >= entry_credit * 2:
+        return "LOSS WARNING", "Review spread expansion", tags, details + ["Spread value is at least 2x original credit."]
+    if pnl_pct is not None and pnl_pct >= 0.50:
+        tags.append("[PROFIT]")
+        return "TAKE PROFIT", "Close or work order near target", tags, details + ["Close or work order near 50% max profit target."]
+    if pnl_pct is not None and pnl_pct >= 0.35:
+        tags.append("[PROFIT]")
+        return "WATCH", "Watch - nearing profit target", tags, details + ["Position is nearing the profit management zone."]
+    if dte <= 7:
+        tags.append("[0DTE]" if dte == 0 else "[DTE]")
+        return "DTE WARNING", "Watch expiration risk", tags, details + [f"{dte} DTE position needs closer monitoring."]
+    return "HOLD", "Hold - no action", tags, details
+
+
+def monitor_row(
+    strategy: OpenStrategy,
+    quotes: dict[str, QuotePoint],
+    greeks: dict[str, GreekPoint],
+    underlying_prices: dict[str, float],
+    today: date,
+    proximity_pct: float = 0.02,
+) -> MonitorRow:
+    dte = (strategy.expiration - today).days
+    entry_credit = strategy_entry_credit(strategy)
+    current_mark = closing_mark_value(strategy, quotes)
+    pnl = round(entry_credit - current_mark, 2) if entry_credit is not None and current_mark is not None else None
+    pnl_pct = round(pnl / entry_credit, 4) if pnl is not None and entry_credit and entry_credit > 0 else None
+    underlying_price = underlying_prices.get(strategy.underlying)
+    threat, threat_detail, threat_tags = short_strike_threat(strategy, underlying_price, proximity_pct)
+    status, action, tags, details = monitor_status_and_action(
+        strategy, dte, entry_credit, current_mark, pnl, pnl_pct, threat, threat_detail
+    )
+    delta, theta = strategy_greeks(strategy, greeks)
+    max_risk = strategy_width_risk(strategy, entry_credit)
+    return MonitorRow(
+        symbol=strategy.underlying,
+        strategy=strategy.strategy,
+        expiration=strategy.expiration,
+        dte=dte,
+        strikes=strategy_strikes(strategy),
+        quantity=strategy.quantity,
+        entry_credit=entry_credit,
+        current_mark=current_mark,
+        pnl=pnl,
+        pnl_pct=pnl_pct,
+        max_risk=max_risk,
+        underlying_price=underlying_price,
+        threat=threat,
+        threat_detail=threat_detail,
+        delta=delta,
+        theta=theta,
+        status=status,
+        action=action,
+        tags=list(dict.fromkeys(tags + threat_tags)),
+        details=details,
+        legs=strategy.legs,
+    )
+
+
 def dte_bucket_label(expiration: date, today: date) -> str:
     dte = (expiration - today).days
     if dte <= 0:
@@ -791,6 +1014,78 @@ async def live_portfolio_state(
         expiry_buckets=bucket_open_strategies(strategies, greeks, quotes, date.today()),
     )
     return classify_portfolio_health(state, settings)
+
+
+async def live_open_strategy_context(
+    session: Any,
+    settings: Settings,
+    account_number: str | None,
+    quote_timeout: float,
+) -> tuple[PortfolioState, list[OpenStrategy], dict[str, QuotePoint], dict[str, GreekPoint], dict[str, float]]:
+    account = await get_account(session, settings, account_number)
+    if not account:
+        state = classify_portfolio_health(open_portfolio_state(settings.fallback_net_liq), settings)
+        return state, [], {}, {}, {}
+    balances = await unwrap_sdk(account.get_balances(session))
+    positions = await unwrap_sdk(account.get_positions(session))
+    net_liq = float(balances.net_liquidating_value)
+    option_positions = [position for position in positions if is_option_position(position)]
+    streamers = await resolve_position_streamers(session, option_positions)
+    legs = [
+        leg
+        for leg in (position_to_leg(position, streamers.get(str(getattr(position, "symbol", "")))) for position in option_positions)
+        if leg is not None
+    ]
+    strategies = group_open_strategies(legs)
+    streamer_symbols = sorted({leg.streamer_symbol for leg in legs if leg.streamer_symbol})
+    underlying_symbols = sorted({strategy.underlying for strategy in strategies})
+    quote_symbols = sorted(set(streamer_symbols + underlying_symbols))
+    quotes = await collect_quotes(session, quote_symbols, min(quote_timeout, 6.0)) if quote_symbols else {}
+    greeks = await collect_greek_points(session, streamer_symbols, min(quote_timeout, 6.0)) if streamer_symbols else {}
+    underlying_prices = {
+        symbol: quote.mid
+        for symbol in underlying_symbols
+        if (quote := quotes.get(symbol)) and quote.mid is not None
+    }
+
+    portfolio_delta = 0.0
+    portfolio_theta = 0.0
+    short_premium = 0.0
+    for leg in legs:
+        point = greeks.get(leg.streamer_symbol or "")
+        if point:
+            portfolio_delta += leg.quantity * point.delta * CONTRACT_MULTIPLIER
+            portfolio_theta += leg.quantity * point.theta * CONTRACT_MULTIPLIER
+        if leg.quantity < 0:
+            quote = quotes.get(leg.streamer_symbol or "")
+            mark = quote.mid if quote else leg.average_open_price
+            if mark is not None:
+                short_premium += abs(leg.quantity) * mark * CONTRACT_MULTIPLIER
+
+    buying_power_used = _float_or_none(getattr(balances, "maintenance_requirement", None))
+    if buying_power_used is None:
+        equity_bp = _float_or_none(getattr(balances, "equity_buying_power", None))
+        if equity_bp is not None:
+            buying_power_used = max(net_liq - equity_bp, 0)
+
+    defined_risk = sum(strategy_width_risk(strategy, strategy_entry_credit(strategy)) or 0 for strategy in strategies)
+    undefined_count = sum(1 for strategy in strategies if strategy.note == "UNDEFINED RISK")
+    review_count = sum(1 for strategy in strategies if strategy.note == "REVIEW REQUIRED")
+    state = PortfolioState(
+        net_liq=net_liq,
+        open_positions=len(strategies),
+        open_risk=round(defined_risk, 2),
+        raw_option_legs=len(option_positions),
+        grouped_strategies=len(strategies),
+        undefined_risk_count=undefined_count,
+        review_required_count=review_count,
+        portfolio_delta=round(portfolio_delta, 1),
+        portfolio_theta=round(portfolio_theta, 2),
+        buying_power_used=buying_power_used,
+        short_premium_exposure=round(short_premium, 2),
+        expiry_buckets=bucket_open_strategies(strategies, greeks, quotes, date.today()),
+    )
+    return classify_portfolio_health(state, settings), strategies, quotes, greeks, underlying_prices
 
 
 def normalize_chain(chain: Any, expiration: date) -> list[ChainOption]:
@@ -1160,6 +1455,14 @@ def status_style(status: str) -> str:
         "NO-TRADE": "dim",
         "NO TRADE": "dim",
         "BLOCK": "bold red",
+        "TAKE PROFIT": "bold green",
+        "DEFEND": "bold red",
+        "WATCH": "bold yellow",
+        "DTE WARNING": "bold yellow",
+        "LOSS WARNING": "bold red",
+        "EXPIRY RISK": "bold red",
+        "REVIEW": "bold magenta",
+        "HOLD": "green",
     }.get(status, "bold")
 
 
@@ -1220,6 +1523,14 @@ def result_rank(status: str) -> int:
         "NO-TRADE": 4,
         "NO TRADE": 4,
         "BLOCK": 5,
+        "EXPIRY RISK": 0,
+        "TAKE PROFIT": 1,
+        "DEFEND": 2,
+        "WATCH": 3,
+        "DTE WARNING": 3,
+        "LOSS WARNING": 3,
+        "REVIEW": 4,
+        "HOLD": 5,
     }.get(status, 6)
 
 
@@ -1319,6 +1630,149 @@ def portfolio_scan_notes(state: PortfolioState, results: list[SymbolScanResult])
     if has_portfolio_result_block and not any("portfolio risk" in note for note in notes):
         notes.append("adding new risk would exceed portfolio limit")
     return notes
+
+
+def monitor_summary_counts(rows: list[MonitorRow]) -> dict[str, int]:
+    counts = {status: 0 for status in ["TAKE PROFIT", "DEFEND", "WATCH", "HOLD", "EXPIRY RISK", "REVIEW"]}
+    for row in rows:
+        key = "WATCH" if row.status in {"WATCH", "DTE WARNING", "LOSS WARNING"} else row.status
+        if key in counts:
+            counts[key] += 1
+    return counts
+
+
+def monitor_next_action(rows: list[MonitorRow], state: PortfolioState) -> str:
+    statuses = {row.status for row in rows}
+    if "EXPIRY RISK" in statuses:
+        return "Manage 0DTE/expiry-risk positions first."
+    if "TAKE PROFIT" in statuses:
+        return "Consider closing profit targets first."
+    if "DEFEND" in statuses:
+        return "Review threatened short strikes."
+    if state.health_status == "BLOCK NEW RISK":
+        return "Do not add new risk. Monitor existing positions."
+    return "No urgent action."
+
+
+def money_or_unknown(value: float | None) -> str:
+    return "unknown" if value is None else f"${value:,.0f}"
+
+
+def pnl_text(row: MonitorRow) -> str:
+    if row.pnl is None:
+        return "unknown"
+    pct = f" / {row.pnl_pct:.0%}" if row.pnl_pct is not None else ""
+    sign = "+" if row.pnl >= 0 else "-"
+    return f"{sign}${abs(row.pnl):,.0f}{pct}"
+
+
+def portfolio_monitor_line(state: PortfolioState, settings: Settings) -> str:
+    bp = f" | BP ${state.buying_power_used:,.0f}" if state.buying_power_used is not None else ""
+    return (
+        f"{state.health_status} | net liq ${state.net_liq:,.0f} | "
+        f"risk ${state.open_risk:,.0f}/${state.net_liq * settings.max_portfolio_risk_pct:,.0f} | "
+        f"strategies {state.grouped_strategies}/{settings.max_open_positions} | "
+        f"delta {state.portfolio_delta:+.0f} | theta {state.portfolio_theta:+.0f}{bp}"
+    )
+
+
+def print_monitor_plain(rows: list[MonitorRow], state: PortfolioState, settings: Settings, include_legs: bool, only_alerts: bool) -> None:
+    shown = [row for row in rows if not (only_alerts and row.status == "HOLD")]
+    counts = monitor_summary_counts(rows)
+    print("Position Monitor")
+    print()
+    print("Portfolio")
+    print(portfolio_monitor_line(state, settings))
+    if state.health_warnings:
+        print("warning: " + "; ".join(state.health_warnings))
+    print()
+    print("Monitor Summary")
+    print(
+        f"TAKE PROFIT {counts['TAKE PROFIT']} | DEFEND {counts['DEFEND']} | WATCH {counts['WATCH']} | "
+        f"HOLD {counts['HOLD']} | EXPIRY {counts['EXPIRY RISK']} | REVIEW {counts['REVIEW']}"
+    )
+    print()
+    print("Symbol | Strategy | Exp | DTE | Strikes | Status | P/L | Risk | Threat | Action")
+    for row in shown:
+        tags = " ".join(row.tags)
+        action = f"{row.action} {tags}".strip()
+        print(
+            f"{row.symbol} | {row.strategy} | {row.expiration.isoformat()} | {row.dte} | {row.strikes} | "
+            f"{row.status} | {pnl_text(row)} | {money_or_unknown(row.max_risk)} | {row.threat} | {action}"
+        )
+    details = [row for row in shown if row.status != "HOLD" or include_legs]
+    if details:
+        print()
+        for row in details:
+            for detail in row.details:
+                print(f"- {row.symbol} {row.status}: {detail}")
+            if include_legs:
+                for leg in row.legs:
+                    print(f"  leg: {leg.quantity:+d} {leg.strike:g}{leg.option_type[0].upper()} {leg.symbol}")
+    print()
+    print("Next")
+    print(monitor_next_action(rows, state))
+
+
+def print_monitor_rich(rows: list[MonitorRow], state: PortfolioState, settings: Settings, include_legs: bool, only_alerts: bool) -> None:
+    shown = [row for row in rows if not (only_alerts and row.status == "HOLD")]
+    console.print(Panel("Position Monitor", border_style="cyan", box=box.ROUNDED))
+    portfolio_lines = [portfolio_monitor_line(state, settings)]
+    if state.health_warnings:
+        portfolio_lines.append("warning: " + "; ".join(state.health_warnings))
+    console.print(
+        Panel(
+            "\n".join(portfolio_lines),
+            title="Portfolio",
+            border_style="red" if state.health_status == "BLOCK NEW RISK" else "yellow" if state.health_status == "CAUTION" else "green",
+            box=box.ROUNDED,
+        )
+    )
+    counts = monitor_summary_counts(rows)
+    summary = (
+        f"TAKE PROFIT {counts['TAKE PROFIT']} | DEFEND {counts['DEFEND']} | WATCH {counts['WATCH']} | "
+        f"HOLD {counts['HOLD']} | EXPIRY {counts['EXPIRY RISK']} | REVIEW {counts['REVIEW']}"
+    )
+    console.print(Panel(summary, title="Monitor Summary", border_style="cyan", box=box.ROUNDED))
+    table = Table(box=box.SIMPLE_HEAVY)
+    table.add_column("Symbol", style="bold")
+    table.add_column("Strategy")
+    table.add_column("Exp")
+    table.add_column("DTE", justify="right")
+    table.add_column("Strikes")
+    table.add_column("Status")
+    table.add_column("P/L", justify="right")
+    table.add_column("Risk", justify="right")
+    table.add_column("Threat")
+    table.add_column("Action")
+    for row in shown:
+        action = f"{row.action} {' '.join(row.tags)}".strip()
+        table.add_row(
+            row.symbol,
+            row.strategy,
+            row.expiration.isoformat(),
+            str(row.dte),
+            row.strikes,
+            Text(row.status, style=status_style(row.status)),
+            pnl_text(row),
+            money_or_unknown(row.max_risk) if row.max_risk is not None else "n/a",
+            row.threat,
+            action,
+        )
+    console.print(table)
+    if not shown:
+        console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
+    detail_rows = [row for row in shown if row.status != "HOLD" or include_legs]
+    if detail_rows:
+        detail_lines: list[str] = []
+        for row in detail_rows:
+            for detail in row.details:
+                detail_lines.append(f"- {row.symbol} {row.status}: {detail}")
+            if include_legs:
+                for leg in row.legs:
+                    detail_lines.append(f"  leg: {leg.quantity:+d} {leg.strike:g}{leg.option_type[0].upper()} {leg.symbol}")
+        console.print(Panel("\n".join(detail_lines), title="Details", border_style="blue", box=box.ROUNDED))
+    console.print(Panel(monitor_next_action(rows, state), title="Next", border_style="green", box=box.ROUNDED))
 
 
 async def evaluate_symbol_scan(
@@ -1640,69 +2094,26 @@ def stats() -> None:
 async def monitor(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT id, symbol, strategy, expiration, entry_credit, max_risk, legs_json FROM trades WHERE closed_at IS NULL"
-        ).fetchall()
-    if not rows:
-        print("No open journaled trades.")
+    try:
+        state, strategies, quotes, greeks, underlying_prices = await live_open_strategy_context(
+            session, settings, args.account, args.quote_timeout
+        )
+    except Exception as exc:
+        message = f"Position lookup failed: {type(exc).__name__}: {exc}" if args.debug else f"Position lookup failed: {type(exc).__name__}"
+        if args.no_rich:
+            print(message)
+        else:
+            console.print(Panel(message, border_style="red", box=box.ROUNDED))
         return
-    all_symbols = []
-    underlyings = set()
-    parsed = []
-    for row in rows:
-        legs = json.loads(row[6] or "[]")
-        parsed.append((row, legs))
-        underlyings.add(row[1])
-        all_symbols.extend([leg["streamer_symbol"] for leg in legs if leg.get("streamer_symbol")])
-    all_symbols.extend(sorted(underlyings))
-    quotes = await collect_quotes(session, sorted(set(all_symbols)), args.quote_timeout) if all_symbols else {}
-    today = date.today()
-    print("Open position monitor")
-    for row, legs in parsed:
-        trade_id, symbol, strategy, expiration_raw, credit, max_risk, _ = row
-        exp = date.fromisoformat(expiration_raw)
-        dte = (exp - today).days
-        underlying_mark = quotes.get(symbol).mid if quotes.get(symbol) else None
-        debit = 0.0
-        complete = True
-        short_distances = []
-        alerts = []
-        for leg in legs:
-            quote = quotes.get(leg.get("streamer_symbol"))
-            qty = int(leg.get("quantity", 0))
-            strike = _float_or_none(leg.get("strike"))
-            if qty < 0 and underlying_mark is not None and strike is not None:
-                distance = abs(underlying_mark - strike)
-                short_distances.append(distance)
-                if distance <= underlying_mark * args.proximity_pct:
-                    alerts.append(
-                        f"short strike proximity: {strike:g} is {distance:.2f} away"
-                    )
-            if not quote:
-                complete = False
-                continue
-            if qty < 0:
-                price = quote.ask
-            else:
-                price = quote.bid
-            if price is None:
-                complete = False
-                continue
-            debit += -qty * price
-        target_debit = credit * (1 - args.profit_target)
-        if complete and debit <= target_debit:
-            alerts.append(f"profit target: debit ${debit:.2f} <= ${target_debit:.2f}")
-        if complete and debit >= credit * args.expansion_multiple:
-            alerts.append(f"spread expansion: debit ${debit:.2f} >= {args.expansion_multiple:.1f}x credit")
-        if dte <= args.dte_warning:
-            alerts.append(f"DTE warning: {dte} days")
-        print(f"#{trade_id} {symbol} {strategy} exp {exp} dte {dte} credit ${credit:.2f} risk ${max_risk:.0f}")
-        print(f"   close debit: {'$' + format(debit, '.2f') if complete else 'incomplete quotes'}")
-        if short_distances:
-            print(f"   nearest short strike: {min(short_distances):.2f} points away")
-        print(f"   alerts: {', '.join(alerts) if alerts else 'none'}")
+    rows = [
+        monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
+        for strategy in strategies
+    ]
+    rows = sorted(rows, key=lambda row: (result_rank(row.status), row.expiration, row.symbol))
+    if args.no_rich:
+        print_monitor_plain(rows, state, settings, args.include_legs, args.only_alerts)
+    else:
+        print_monitor_rich(rows, state, settings, args.include_legs, args.only_alerts)
 
 
 async def auth_check() -> None:
@@ -1746,10 +2157,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     monitor_p = sub.add_parser("monitor")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)
-    monitor_p.add_argument("--profit-target", type=float, default=0.50)
-    monitor_p.add_argument("--dte-warning", type=int, default=21)
-    monitor_p.add_argument("--expansion-multiple", type=float, default=2.0)
     monitor_p.add_argument("--proximity-pct", type=float, default=0.02)
+    monitor_p.add_argument("--account")
+    monitor_p.add_argument("--no-rich", action="store_true")
+    monitor_p.add_argument("--include-legs", action="store_true")
+    monitor_p.add_argument("--only-alerts", action="store_true")
+    monitor_p.add_argument("--debug", action="store_true")
 
     journal = sub.add_parser("journal")
     journal_sub = journal.add_subparsers(dest="journal_command", required=True)

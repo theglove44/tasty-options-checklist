@@ -23,8 +23,10 @@ from tasty_checklist import (
     group_open_strategies,
     main_no_trade_reason,
     minimum_account_size_for,
+    monitor_row,
     PositionLeg,
     PortfolioBucket,
+    print_monitor_plain,
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
     RiskDecision,
@@ -551,3 +553,108 @@ def test_portfolio_scan_notes_adds_single_new_risk_reason():
     results = [SymbolScanResult(symbol="SPY", status="PORTFOLIO-BLOCK")]
 
     assert portfolio_scan_notes(state, results) == ["adding new risk would exceed portfolio limit"]
+
+
+def monitor_put_spread(expiration=date(2026, 6, 19), credit=1.00):
+    legs = [
+        PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=expiration, option_type="put", strike=500, quantity=-1, average_open_price=credit + 0.20),
+        PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=expiration, option_type="put", strike=495, quantity=1, average_open_price=0.20),
+    ]
+    return group_open_strategies(legs)[0]
+
+
+def monitor_quotes(short_bid=0.45, short_ask=0.50, long_bid=0.05, long_ask=0.10):
+    return {
+        ".SPY500P": QuotePoint(symbol=".SPY500P", bid=short_bid, ask=short_ask),
+        ".SPY495P": QuotePoint(symbol=".SPY495P", bid=long_bid, ask=long_ask),
+    }
+
+
+def test_grouped_put_credit_spread_monitor_status_hold():
+    row = monitor_row(
+        monitor_put_spread(),
+        monitor_quotes(short_bid=0.90, short_ask=0.95, long_bid=0.25, long_ask=0.30),
+        {},
+        {"SPY": 530},
+        date(2026, 5, 8),
+        proximity_pct=0.02,
+    )
+
+    assert row.status == "HOLD"
+    assert row.pnl_pct == 0.3
+
+
+def test_spread_at_half_max_profit_becomes_take_profit():
+    row = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+
+    assert row.status == "TAKE PROFIT"
+    assert "[PROFIT]" in row.tags
+
+
+def test_dte_zero_becomes_expiry_risk():
+    row = monitor_row(
+        monitor_put_spread(expiration=date(2026, 5, 8)),
+        monitor_quotes(),
+        {},
+        {"SPY": 530},
+        date(2026, 5, 8),
+    )
+
+    assert row.status == "EXPIRY RISK"
+    assert "[0DTE]" in row.tags
+
+
+def test_threatened_short_strike_becomes_defend():
+    row = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 501}, date(2026, 5, 8), proximity_pct=0.02)
+
+    assert row.status == "DEFEND"
+    assert row.threat == "put side"
+
+
+def test_unknown_complex_becomes_review():
+    exp = date(2026, 6, 19)
+    legs = [
+        PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".P500", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=1.0),
+        PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".P495", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.2),
+        PositionLeg(symbol="SPY  260619P00490000", streamer_symbol=".P490", underlying="SPY", expiration=exp, option_type="put", strike=490, quantity=1, average_open_price=0.1),
+    ]
+    row = monitor_row(group_open_strategies(legs)[0], {}, {}, {"SPY": 530}, date(2026, 5, 8))
+
+    assert row.status == "REVIEW"
+    assert row.pnl_pct is None
+
+
+def test_unknown_entry_credit_does_not_invent_pnl_percent():
+    exp = date(2026, 6, 19)
+    legs = [
+        PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1),
+        PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1),
+    ]
+    row = monitor_row(group_open_strategies(legs)[0], monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+
+    assert row.entry_credit is None
+    assert row.pnl is None
+    assert row.pnl_pct is None
+    assert "[UNKNOWN-CREDIT]" in row.tags
+
+
+def test_only_alerts_hides_hold_rows(capsys):
+    hold = monitor_row(
+        monitor_put_spread(),
+        monitor_quotes(short_bid=0.70, short_ask=0.75, long_bid=0.20, long_ask=0.25),
+        {},
+        {"SPY": 530},
+        date(2026, 5, 8),
+    )
+    alert = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    print_monitor_plain(
+        [hold, alert],
+        PortfolioState(net_liq=10_000, open_positions=2, open_risk=800, grouped_strategies=2),
+        Settings(),
+        include_legs=False,
+        only_alerts=True,
+    )
+
+    output = capsys.readouterr().out
+    assert "TAKE PROFIT" in output
+    assert "HOLD |" not in output
