@@ -27,6 +27,7 @@ from tasty_checklist import (
     journal_live_pnl_for_strategy,
     journal_live_pnl_text,
     journal_trade_from_strategy,
+    leg_live_pnl,
     limited_symbols,
     live_close_debit,
     main_no_trade_reason,
@@ -43,6 +44,7 @@ from tasty_checklist import (
     select_auto_width_candidates,
     smallest_available_candidate,
     sort_symbol_results,
+    strategy_live_pnl,
     SymbolScanResult,
     validate_candidate_structure,
     verdict_line,
@@ -595,7 +597,7 @@ def monitor_quotes(short_bid=0.45, short_ask=0.50, long_bid=0.05, long_ask=0.10)
 def test_grouped_put_credit_spread_monitor_status_hold():
     row = monitor_row(
         monitor_put_spread(),
-        monitor_quotes(short_bid=0.90, short_ask=0.95, long_bid=0.25, long_ask=0.30),
+        monitor_quotes(short_bid=0.88, short_ask=0.92, long_bid=0.18, long_ask=0.22),
         {},
         {"SPY": 530},
         date(2026, 5, 8),
@@ -791,7 +793,7 @@ def test_open_journal_trade_uses_live_monitor_pnl_display():
     trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
     row = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
 
-    assert journal_live_pnl_text(trade, {trade.trade_id: row}) == "+$55 (+55%) live"
+    assert journal_live_pnl_text(trade, {trade.trade_id: row}) == "+$60 (+60%) live"
 
 
 def test_open_journal_trade_without_entry_credit_shows_no_entry_credit():
@@ -823,8 +825,8 @@ def test_live_close_debit_short_put_spread_losing_three_dollars():
     exp = date(2026, 6, 19)
     strategy = group_open_strategies(
         [
-            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=0.20),
-            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.0),
+            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=0.20, current_mark=0.25),
+            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.0, current_mark=0.02),
         ]
     )[0]
     trade = JournalTrade(
@@ -855,12 +857,75 @@ def test_live_close_debit_short_put_spread_losing_three_dollars():
     assert row.pnl == -3.0
 
 
+def test_short_option_mark_down_gains_twenty_dollars():
+    exp = date(2026, 6, 19)
+    leg = PositionLeg(
+        symbol="SPY  260619P00500000",
+        streamer_symbol=".SPY500P",
+        underlying="SPY",
+        expiration=exp,
+        option_type="put",
+        strike=500,
+        quantity=-1,
+        average_open_price=1.00,
+        current_mark=0.80,
+    )
+
+    assert leg_live_pnl(leg, {}) == 20.0
+
+
+def test_short_option_mark_up_loses_twenty_dollars():
+    exp = date(2026, 6, 19)
+    leg = PositionLeg(
+        symbol="SPY  260619P00500000",
+        streamer_symbol=".SPY500P",
+        underlying="SPY",
+        expiration=exp,
+        option_type="put",
+        strike=500,
+        quantity=-1,
+        average_open_price=1.00,
+        current_mark=1.20,
+    )
+
+    assert leg_live_pnl(leg, {}) == -20.0
+
+
+def test_long_option_mark_up_gains_thirty_dollars():
+    exp = date(2026, 6, 19)
+    leg = PositionLeg(
+        symbol="SPY  260619P00495000",
+        streamer_symbol=".SPY495P",
+        underlying="SPY",
+        expiration=exp,
+        option_type="put",
+        strike=495,
+        quantity=1,
+        average_open_price=0.50,
+        current_mark=0.80,
+    )
+
+    assert leg_live_pnl(leg, {}) == 30.0
+
+
+def test_put_credit_spread_live_pnl_sums_leg_contributions():
+    exp = date(2026, 6, 19)
+    strategy = group_open_strategies(
+        [
+            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=1.00, current_mark=0.80),
+            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.40, current_mark=0.30),
+        ]
+    )[0]
+
+    assert strategy_live_pnl(strategy, {}) == 10.0
+
+
 def test_live_close_debit_short_put_spread_winning_twenty_five_dollars():
     exp = date(2026, 6, 19)
     strategy = group_open_strategies(
         [
-            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=0.60),
-            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.0),
+            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=0.60, current_mark=0.40),
+            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.0, current_mark=0.05),
         ]
     )[0]
     trade = JournalTrade(
@@ -896,8 +961,8 @@ def test_live_pnl_multiplier_applied_once_only():
     trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
     row = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
 
-    assert row.pnl == 55.0
-    assert row.pnl != 5500.0
+    assert row.pnl == 60.0
+    assert row.pnl != 6000.0
 
 
 def test_live_pnl_does_not_use_max_risk():
@@ -906,7 +971,16 @@ def test_live_pnl_does_not_use_max_risk():
     trade = JournalTrade(**{**trade.__dict__, "max_risk": 999999.0})
     row = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
 
-    assert row.pnl == 55.0
+    assert row.pnl == 60.0
+
+
+def test_monitor_and_journal_live_pnl_use_same_helper():
+    strategy = monitor_put_spread()
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+    monitor = monitor_row(strategy, monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    journal = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
+
+    assert monitor.pnl == journal.pnl == strategy_live_pnl(strategy, monitor_quotes())
 
 
 def test_live_pnl_uses_mid_when_natural_is_materially_wide():
@@ -919,4 +993,4 @@ def test_live_pnl_uses_mid_when_natural_is_materially_wide():
     row = journal_live_pnl_for_strategy(trade, strategy, quotes, "acct")
 
     assert row.close_debit == 1.8
-    assert row.pnl == -3.0
+    assert row.pnl == -80.0
