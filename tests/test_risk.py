@@ -18,10 +18,15 @@ from tasty_checklist import (
     bucket_open_strategies,
     calculate_defined_risk_max_loss,
     build_candidates,
+    candidate_breakevens,
+    candidate_entry_guidance,
+    candidate_management_guidance,
+    candidate_side_lines,
     check_risk,
     classify_portfolio_health,
     dte_bucket_label,
     entry_quality,
+    EntryQuality,
     GreekPoint,
     group_open_strategies,
     journal_live_pnl_for_strategy,
@@ -309,6 +314,16 @@ def test_verdict_line_marks_entry_ok_when_credit_meets_preferred():
 
     assert "VALID - trade fits risk and quality rules" in line
     assert "ENTRY: OK - credit meets preferred" in line
+
+
+def test_watchlist_detail_helpers_show_trade_setup_fields():
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    quality = EntryQuality(status="PASS")
+
+    assert candidate_side_lines(candidate) == ["put side: short 710P / long 705P"]
+    assert candidate_breakevens(candidate) == "put 709.10"
+    assert candidate_entry_guidance(candidate, quality).startswith("OK - credit $0.90")
+    assert "50% profit target" in candidate_management_guidance(candidate)
 
 
 def test_defined_risk_max_loss_uses_one_side_for_iron_condor():

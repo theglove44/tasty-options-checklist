@@ -2074,6 +2074,97 @@ def print_data_quality(data_status: MarketDataStatus) -> None:
     console.print(Panel("\n".join(lines), title="Data quality", border_style=border, box=box.ROUNDED))
 
 
+def candidate_side_lines(candidate: StrategyCandidate) -> list[str]:
+    lines: list[str] = []
+    puts = sorted([leg for leg in candidate.legs if leg.option_type == "put"], key=lambda leg: leg.strike, reverse=True)
+    calls = sorted([leg for leg in candidate.legs if leg.option_type == "call"], key=lambda leg: leg.strike)
+    if puts:
+        short_put = next((leg for leg in puts if leg.quantity < 0), None)
+        long_put = next((leg for leg in puts if leg.quantity > 0), None)
+        if short_put and long_put:
+            lines.append(f"put side: short {short_put.strike:g}P / long {long_put.strike:g}P")
+    if calls:
+        short_call = next((leg for leg in calls if leg.quantity < 0), None)
+        long_call = next((leg for leg in calls if leg.quantity > 0), None)
+        if short_call and long_call:
+            lines.append(f"call side: short {short_call.strike:g}C / long {long_call.strike:g}C")
+    return lines
+
+
+def candidate_breakevens(candidate: StrategyCandidate) -> str:
+    short_puts = [leg.strike for leg in candidate.legs if leg.option_type == "put" and leg.quantity < 0]
+    short_calls = [leg.strike for leg in candidate.legs if leg.option_type == "call" and leg.quantity < 0]
+    values: list[str] = []
+    if short_puts:
+        values.append(f"put {max(short_puts) - candidate.credit_mid:.2f}")
+    if short_calls:
+        values.append(f"call {min(short_calls) + candidate.credit_mid:.2f}")
+    return ", ".join(values) if values else "n/a"
+
+
+def candidate_management_guidance(candidate: StrategyCandidate) -> str:
+    if candidate.dte <= 7:
+        return "Manage actively; expiration risk is near."
+    target_debit = candidate.credit_mid * 0.50
+    return f"Watch 50% profit target near ${target_debit:.2f} debit; defend if underlying approaches short strike."
+
+
+def candidate_entry_guidance(candidate: StrategyCandidate, quality: EntryQuality | None) -> str:
+    preferred_credit = candidate.max_width * 0.15
+    minimum_credit = candidate.max_width * 0.10
+    if candidate.credit_mid >= preferred_credit:
+        return f"OK - credit ${candidate.credit_mid:.2f} meets preferred ${preferred_credit:.2f}"
+    if candidate.credit_mid >= minimum_credit:
+        return f"WAIT/OPTIONAL - credit ${candidate.credit_mid:.2f} below preferred ${preferred_credit:.2f}"
+    return f"NO ENTRY - credit ${candidate.credit_mid:.2f} below minimum ${minimum_credit:.2f}"
+
+
+def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
+    candidate = result.candidate
+    if not candidate:
+        return Panel(f"{result.symbol}: no candidate details available.", title=title, border_style="yellow", box=box.ROUNDED)
+    short_legs = ", ".join(
+        f"{leg.strike:g}{leg.option_type[0].upper()}" for leg in candidate.legs if leg.quantity < 0
+    )
+    long_legs = ", ".join(
+        f"{leg.strike:g}{leg.option_type[0].upper()}" for leg in candidate.legs if leg.quantity > 0
+    )
+    lines = [
+        f"{candidate.underlying} {candidate.strategy.value} exp {candidate.expiration.isoformat()} ({candidate.dte} DTE)",
+        f"short: {short_legs}",
+        f"long: {long_legs}",
+        *candidate_side_lines(candidate),
+        (
+            f"credit ${candidate.credit_mid:.2f} | max risk ${candidate.max_risk:,.0f} | "
+            f"credit/width {candidate.credit_to_width:.0%}"
+        ),
+        f"breakevens: {candidate_breakevens(candidate)}",
+        f"entry: {candidate_entry_guidance(candidate, result.quality)}",
+        f"management: {candidate_management_guidance(candidate)}",
+    ]
+    return Panel("\n".join(lines), title=title, border_style=status_style(result.status).replace("bold ", ""), box=box.ROUNDED)
+
+
+def print_watchlist_expansions(results: list[SymbolScanResult], expand_all: bool) -> None:
+    sorted_results = sort_symbol_results(results)
+    actionable = [result for result in sorted_results if result.status in {"PASS", "PASS-BUT-SKINNY"} and result.candidate]
+    if expand_all:
+        for result in actionable:
+            console.print(watchlist_detail_panel(result, f"Setup Details: {result.symbol}"))
+        if not actionable:
+            fallback = next((result for result in sorted_results if result.status == "PORTFOLIO-BLOCK" and result.candidate), None)
+            if fallback:
+                console.print(watchlist_detail_panel(fallback, f"Setup Details: {fallback.symbol}"))
+        return
+    selected = actionable[0] if actionable else next(
+        (result for result in sorted_results if result.status == "PORTFOLIO-BLOCK" and result.candidate),
+        None,
+    )
+    if selected:
+        title = "Best Actionable Setup" if selected in actionable else "Best Setup If Portfolio Risk Allowed"
+        console.print(watchlist_detail_panel(selected, title))
+
+
 def print_watchlist_results(
     title: str,
     state: PortfolioState,
@@ -2081,6 +2172,7 @@ def print_watchlist_results(
     results: list[SymbolScanResult],
     hide_blocked: bool,
     data_status: MarketDataStatus | None = None,
+    expand_all: bool = False,
 ) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
     counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
@@ -2131,6 +2223,7 @@ def print_watchlist_results(
     console.print(table)
     if not filtered:
         console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
+    print_watchlist_expansions(results, expand_all)
     sorted_results = sort_symbol_results(results)
     actionable = next((result for result in sorted_results if result.status in {"PASS", "PASS-BUT-SKINNY"}), None)
     portfolio_allowed = next(
@@ -2199,7 +2292,15 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                 data_status,
             )
         )
-    print_watchlist_results(title, state, settings, results, args.hide_blocked and not args.include_blocked, data_status)
+    print_watchlist_results(
+        title,
+        state,
+        settings,
+        results,
+        args.hide_blocked and not args.include_blocked,
+        data_status,
+        args.expand_all,
+    )
 
 
 async def scan(args: argparse.Namespace) -> None:
@@ -2635,6 +2736,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--quote-timeout", type=float, default=4)
     watch_scan.add_argument("--account")
     watch_scan.add_argument("--debug", action="store_true")
+    watch_scan.add_argument("--expand-all", action="store_true")
 
     monitor_p = sub.add_parser("monitor")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)
