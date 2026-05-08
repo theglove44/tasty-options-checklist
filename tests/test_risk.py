@@ -21,15 +21,20 @@ from tasty_checklist import (
     entry_quality,
     GreekPoint,
     group_open_strategies,
+    main_no_trade_reason,
     minimum_account_size_for,
     PositionLeg,
     PortfolioBucket,
+    portfolio_scan_notes,
+    quality_if_portfolio_risk_allowed,
+    RiskDecision,
     select_auto_width_candidates,
     smallest_available_candidate,
     sort_symbol_results,
     SymbolScanResult,
     validate_candidate_structure,
     verdict_line,
+    watchlist_status,
 )
 
 
@@ -491,10 +496,58 @@ def test_resolve_symbols_dedupes_manual_symbols_and_skips_option_symbols():
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():
     results = [
-        SymbolScanResult(symbol="D", status="BLOCK"),
+        SymbolScanResult(symbol="D", status="SETUP-BLOCK"),
         SymbolScanResult(symbol="B", status="PASS-BUT-SKINNY", credit_to_width=0.13),
         SymbolScanResult(symbol="A", status="PASS", credit_to_width=0.18),
-        SymbolScanResult(symbol="C", status="NO TRADE"),
+        SymbolScanResult(symbol="C", status="NO-TRADE"),
+        SymbolScanResult(symbol="E", status="PORTFOLIO-BLOCK"),
     ]
 
-    assert [result.symbol for result in sort_symbol_results(results)] == ["A", "B", "C", "D"]
+    assert [result.symbol for result in sort_symbol_results(results)] == ["A", "B", "E", "D", "C"]
+
+
+def test_watchlist_status_separates_portfolio_and_setup_blocks():
+    portfolio_decision = RiskDecision(allowed=False, reasons=["portfolio health blocks new risk"])
+    setup_decision = RiskDecision(allowed=False, reasons=["no positive natural credit"])
+
+    assert watchlist_status(None, None, portfolio_decision) == "PORTFOLIO-BLOCK"
+    assert watchlist_status(None, None, setup_decision) == "SETUP-BLOCK"
+
+
+def test_quality_if_portfolio_risk_allowed_ignores_only_portfolio_blockers():
+    exp = date(2026, 6, 19)
+    candidate = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=42,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY P1", streamer_symbol=".P1", option_type="put", strike=500, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P1", bid=1.1, ask=1.2)),
+            OptionLeg(role="long_put", occ_symbol="SPY P2", streamer_symbol=".P2", option_type="put", strike=495, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P2", bid=0.2, ask=0.3)),
+        ],
+    )
+    result = SymbolScanResult(
+        symbol="SPY",
+        status="PORTFOLIO-BLOCK",
+        candidate=candidate,
+        decision=RiskDecision(allowed=False, reasons=["portfolio risk $900 > $800 limit"]),
+    )
+
+    assert quality_if_portfolio_risk_allowed(result).status == "PASS"
+
+
+def test_main_no_trade_reason_uses_dominant_block_type():
+    results = [
+        SymbolScanResult(symbol="A", status="PORTFOLIO-BLOCK"),
+        SymbolScanResult(symbol="B", status="PORTFOLIO-BLOCK"),
+        SymbolScanResult(symbol="C", status="SETUP-BLOCK"),
+    ]
+
+    assert main_no_trade_reason(results) == "portfolio risk guardrails"
+
+
+def test_portfolio_scan_notes_adds_single_new_risk_reason():
+    state = PortfolioState(net_liq=10_000, open_positions=1, open_risk=900, health_status="HEALTHY")
+    results = [SymbolScanResult(symbol="SPY", status="PORTFOLIO-BLOCK")]
+
+    assert portfolio_scan_notes(state, results) == ["adding new risk would exceed portfolio limit"]

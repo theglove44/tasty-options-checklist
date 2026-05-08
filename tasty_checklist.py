@@ -231,6 +231,7 @@ class SymbolScanResult(BaseModel):
     note: str = ""
     candidate: StrategyCandidate | None = None
     quality: EntryQuality | None = None
+    decision: RiskDecision | None = None
 
 
 @dataclass(frozen=True)
@@ -1154,6 +1155,10 @@ def status_style(status: str) -> str:
     return {
         "PASS": "bold green",
         "PASS-BUT-SKINNY": "bold yellow",
+        "PORTFOLIO-BLOCK": "bold magenta",
+        "SETUP-BLOCK": "bold red",
+        "NO-TRADE": "dim",
+        "NO TRADE": "dim",
         "BLOCK": "bold red",
     }.get(status, "bold")
 
@@ -1207,7 +1212,15 @@ def print_no_trade(auto_width: bool, max_trade_risk: float, smallest_candidate: 
 
 
 def result_rank(status: str) -> int:
-    return {"PASS": 0, "PASS-BUT-SKINNY": 1, "NO TRADE": 2, "BLOCK": 3}.get(status, 4)
+    return {
+        "PASS": 0,
+        "PASS-BUT-SKINNY": 1,
+        "PORTFOLIO-BLOCK": 2,
+        "SETUP-BLOCK": 3,
+        "NO-TRADE": 4,
+        "NO TRADE": 4,
+        "BLOCK": 5,
+    }.get(status, 6)
 
 
 def sort_symbol_results(results: list[SymbolScanResult]) -> list[SymbolScanResult]:
@@ -1222,6 +1235,90 @@ def best_candidate_for_symbol(candidates: list[StrategyCandidate], state: Portfo
     if not scored:
         return None
     return min(scored, key=lambda item: (result_rank(item[1].status), -item[0].credit_to_width, item[0].max_risk))
+
+
+def is_portfolio_block_reason(reason: str) -> bool:
+    return (
+        reason == "portfolio health blocks new risk"
+        or reason.startswith("portfolio risk ")
+        or reason.startswith("position count ")
+    )
+
+
+def setup_reasons(decision: RiskDecision) -> list[str]:
+    return [reason for reason in decision.reasons if not is_portfolio_block_reason(reason)]
+
+
+def compact_tags(candidate: StrategyCandidate | None, quality: EntryQuality | None, decision: RiskDecision | None, note: str = "") -> list[str]:
+    tags: list[str] = []
+    warnings = quality.warnings if quality else []
+    reasons = decision.reasons if decision else []
+    if "wide market" in warnings:
+        tags.append("[WIDE]")
+    if "new trade increases concentrated directional delta" in warnings:
+        tags.append("[DELTA]")
+    if "no positive natural credit" in reasons:
+        tags.append("[NO-NAT]")
+    if "no positive live mid credit" in reasons:
+        tags.append("[NO-MID]")
+    if any(reason.startswith("trade risk ") for reason in reasons):
+        tags.append("[ACCT-SIZE]")
+    if any(reason.startswith("delta exposure ") for reason in reasons):
+        tags.append("[DELTA]")
+    if candidate and candidate.credit_to_width < 0.15:
+        tags.append("[LOW-CR]")
+    if "minimum account required" in note:
+        tags.append("[ACCT-SIZE]")
+    return tags
+
+
+def watchlist_status(candidate: StrategyCandidate | None, quality: EntryQuality | None, decision: RiskDecision | None) -> str:
+    if quality and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
+        return quality.status
+    if decision and decision.reasons:
+        return "PORTFOLIO-BLOCK" if not setup_reasons(decision) else "SETUP-BLOCK"
+    if candidate and quality and quality.status == "BLOCK":
+        return "SETUP-BLOCK"
+    return "NO-TRADE"
+
+
+def quality_if_portfolio_risk_allowed(result: SymbolScanResult) -> EntryQuality | None:
+    if not result.candidate or not result.decision:
+        return None
+    remaining_reasons = setup_reasons(result.decision)
+    adjusted = RiskDecision(
+        allowed=not remaining_reasons,
+        reasons=remaining_reasons,
+        warnings=result.decision.warnings,
+    )
+    return entry_quality(result.candidate, adjusted)
+
+
+def main_no_trade_reason(results: list[SymbolScanResult]) -> str:
+    if any(result.status == "PASS" for result in results):
+        return "trade passed"
+    if any(result.status == "PASS-BUT-SKINNY" for result in results):
+        return "only thin premium passed"
+    counts: dict[str, int] = {}
+    for result in results:
+        if result.status in {"PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"}:
+            counts[result.status] = counts.get(result.status, 0) + 1
+    if not counts:
+        return "none"
+    status = max(counts, key=counts.get)
+    return {
+        "PORTFOLIO-BLOCK": "portfolio risk guardrails",
+        "SETUP-BLOCK": "setup quality or trade risk",
+        "NO-TRADE": "no mechanically valid quoted setup",
+    }.get(status, status.lower())
+
+
+def portfolio_scan_notes(state: PortfolioState, results: list[SymbolScanResult]) -> list[str]:
+    notes = list(state.health_warnings)
+    has_portfolio_result_block = any(result.status == "PORTFOLIO-BLOCK" for result in results)
+    if has_portfolio_result_block and not any("portfolio risk" in note for note in notes):
+        notes.append("adding new risk would exceed portfolio limit")
+    return notes
 
 
 async def evaluate_symbol_scan(
@@ -1242,22 +1339,22 @@ async def evaluate_symbol_scan(
     try:
         chain = await unwrap_sdk(get_option_chain(session, symbol))
     except Exception as exc:
-        return SymbolScanResult(symbol=symbol, status="NO TRADE", note=f"chain unavailable: {type(exc).__name__}")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=f"chain unavailable: {type(exc).__name__}")
 
     today = date.today()
     expirations = sorted(exp for exp in chain.keys() if dte_min <= (exp - today).days <= dte_max)
     if not expirations:
-        return SymbolScanResult(symbol=symbol, status="NO TRADE", note="no expiration in DTE window")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no expiration in DTE window")
 
     expiration = expirations[0]
     dte = (expiration - today).days
     options = normalize_chain(chain, expiration)
     if not options:
-        return SymbolScanResult(symbol=symbol, status="NO TRADE", note="no option contracts")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts")
 
     greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout)
     if not greeks:
-        return SymbolScanResult(symbol=symbol, status="NO TRADE", note="no greeks")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no greeks")
 
     auto_width, widths = parse_widths(width_arg)
     preview: list[StrategyCandidate] = []
@@ -1274,31 +1371,29 @@ async def evaluate_symbol_scan(
     best = best_candidate_for_symbol(selected, state, settings)
     if best:
         candidate, quality, decision = best
-        notes = []
-        if quality.warnings:
-            notes.extend(quality.warnings)
-        if decision.reasons:
-            notes.extend(decision.reasons)
+        status = watchlist_status(candidate, quality, decision)
+        notes = compact_tags(candidate, quality, decision)
         return SymbolScanResult(
             symbol=symbol,
-            status=quality.status,
+            status=status,
             strategy=candidate.strategy.value,
             credit_to_width=candidate.credit_to_width,
             max_risk=candidate.max_risk,
-            note=", ".join(notes),
+            note=" ".join(notes),
             candidate=candidate,
             quality=quality,
+            decision=decision,
         )
 
     smallest = smallest_available_candidate(all_candidates)
     if smallest:
         return SymbolScanResult(
             symbol=symbol,
-            status="NO TRADE",
-            note=f"minimum account required ${minimum_account_size_for(smallest, settings):,.0f}",
+            status="NO-TRADE",
+            note=f"[ACCT-SIZE] min acct ${minimum_account_size_for(smallest, settings):,.0f}",
             max_risk=smallest.max_risk,
         )
-    return SymbolScanResult(symbol=symbol, status="NO TRADE", note="smallest spread exceeds risk")
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="smallest spread exceeds risk")
 
 
 async def list_watchlists_command() -> None:
@@ -1316,16 +1411,35 @@ async def list_watchlists_command() -> None:
 
 def print_watchlist_results(title: str, state: PortfolioState, settings: Settings, results: list[SymbolScanResult], hide_blocked: bool) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
+    counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
+    for result in results:
+        counts[result.status] = counts.get(result.status, 0) + 1
+    summary = (
+        f"PASS {counts['PASS']} | SKINNY {counts['PASS-BUT-SKINNY']} | "
+        f"PORT-BLOCK {counts['PORTFOLIO-BLOCK']} | SETUP-BLOCK {counts['SETUP-BLOCK']} | "
+        f"NO-TRADE {counts['NO-TRADE']}"
+    )
+    console.print(Panel(summary, title="Scan Summary", border_style="cyan", box=box.ROUNDED))
+    portfolio_lines = [
+        f"{state.health_status} | risk ${state.open_risk:,.0f}/${state.net_liq * settings.max_portfolio_risk_pct:,.0f} | "
+        f"strategies {state.grouped_strategies}/{settings.max_open_positions}"
+    ]
+    portfolio_notes = portfolio_scan_notes(state, results)
+    if portfolio_notes:
+        portfolio_lines.append("block/warn: " + "; ".join(portfolio_notes))
     console.print(
         Panel(
-            f"{state.health_status} | risk ${state.open_risk:,.0f}/${state.net_liq * settings.max_portfolio_risk_pct:,.0f} | "
-            f"strategies {state.grouped_strategies}/{settings.max_open_positions}",
+            "\n".join(portfolio_lines),
             title="Portfolio",
             border_style="red" if state.health_status == "BLOCK NEW RISK" else "yellow" if state.health_status == "CAUTION" else "green",
             box=box.ROUNDED,
         )
     )
-    filtered = [result for result in sort_symbol_results(results) if not (hide_blocked and result.status == "BLOCK")]
+    filtered = [
+        result
+        for result in sort_symbol_results(results)
+        if not (hide_blocked and result.status in {"PORTFOLIO-BLOCK", "SETUP-BLOCK", "BLOCK"})
+    ]
     table = Table(title="Results", box=box.SIMPLE_HEAVY)
     table.add_column("Symbol", style="bold")
     table.add_column("Status")
@@ -1336,7 +1450,7 @@ def print_watchlist_results(title: str, state: PortfolioState, settings: Setting
     for result in filtered:
         table.add_row(
             result.symbol,
-            Text(result.status, style=status_style(result.status) if result.status != "NO TRADE" else "dim"),
+            Text(result.status, style=status_style(result.status)),
             result.strategy,
             f"{result.credit_to_width:.0%}" if result.credit_to_width else "",
             f"${result.max_risk:,.0f}" if result.max_risk is not None else "",
@@ -1345,9 +1459,27 @@ def print_watchlist_results(title: str, state: PortfolioState, settings: Setting
     console.print(table)
     if not filtered:
         console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
-    actionable = next((result for result in filtered if result.status in {"PASS", "PASS-BUT-SKINNY"}), None)
-    next_line = f"Best actionable setup: {actionable.symbol}" if actionable else "Best actionable setup: none"
-    console.print(Panel(next_line, title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
+    sorted_results = sort_symbol_results(results)
+    actionable = next((result for result in sorted_results if result.status in {"PASS", "PASS-BUT-SKINNY"}), None)
+    portfolio_allowed = next(
+        (
+            result
+            for result in sorted_results
+            if (quality := quality_if_portfolio_risk_allowed(result))
+            and quality.status in {"PASS", "PASS-BUT-SKINNY"}
+        ),
+        None,
+    )
+    footer_lines = [
+        f"Best actionable setup: {actionable.symbol} {actionable.strategy}" if actionable else "Best actionable setup: none",
+        (
+            f"Best setup if portfolio risk allowed: {portfolio_allowed.symbol} {portfolio_allowed.strategy}"
+            if portfolio_allowed
+            else "Best setup if portfolio risk allowed: none"
+        ),
+        f"Main reason no trade passed: {main_no_trade_reason(results)}",
+    ]
+    console.print(Panel("\n".join(footer_lines), title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
 
 
 async def scan_watchlist(args: argparse.Namespace) -> None:
@@ -1365,8 +1497,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     symbols = symbols[: args.max_symbols]
     state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
     results: list[SymbolScanResult] = []
-    for index, symbol in enumerate(symbols, start=1):
-        console.print(f"[dim]Scanning {index}/{len(symbols)} {symbol}...[/dim]")
+    console.print(f"[dim]Scanning {len(symbols)} symbols...[/dim]")
+    for symbol in symbols:
         results.append(
             await evaluate_symbol_scan(
                 session,
