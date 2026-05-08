@@ -1,6 +1,9 @@
 import asyncio
 from datetime import date
 
+from journal import db as journal_db
+from journal.models import JournalTrade
+from journal.stats import group_stats, premium_capture, stat_block
 from tasty.watchlists import resolve_symbols
 
 from tasty_checklist import (
@@ -21,6 +24,7 @@ from tasty_checklist import (
     entry_quality,
     GreekPoint,
     group_open_strategies,
+    journal_trade_from_strategy,
     main_no_trade_reason,
     minimum_account_size_for,
     monitor_row,
@@ -668,3 +672,99 @@ def test_monitor_rows_rank_by_requested_urgency():
     statuses = ["HOLD", "TAKE PROFIT", "WATCH", "DEFEND", "EXPIRY RISK"]
 
     assert sorted(statuses, key=monitor_result_rank) == ["EXPIRY RISK", "DEFEND", "WATCH", "TAKE PROFIT", "HOLD"]
+
+
+def sample_journal_trade(trade_id="T1", symbol="SPY", strategy="put-credit-spread", pnl=50.0, status="CLOSED"):
+    return JournalTrade(
+        trade_id=trade_id,
+        opened_at="2026-05-01",
+        closed_at="2026-05-08" if status != "OPEN" else None,
+        symbol=symbol,
+        strategy_type=strategy,
+        expiration="2026-06-19",
+        dte_at_entry=49,
+        quantity=1,
+        strikes="500/495P",
+        entry_credit=1.0,
+        exit_debit=0.5 if pnl is not None else None,
+        max_risk=400.0,
+        realised_pnl=pnl,
+        pnl_pct_of_max=(pnl / 400.0) if pnl is not None else None,
+        winner=None if pnl is None else pnl > 0,
+        status=status,
+    )
+
+
+def test_grouped_trade_persistence(tmp_path):
+    strategy = monitor_put_spread()
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+
+    journal_db.upsert_trade(trade, tmp_path / "journal.sqlite3")
+    rows = journal_db.list_trades({"limit": 10}, tmp_path / "journal.sqlite3")
+
+    assert len(rows) == 1
+    assert rows[0].symbol == "SPY"
+    assert rows[0].strategy_type == "put-credit-spread"
+    assert rows[0].entry_credit == 100.0
+
+
+def test_duplicate_sync_protection(tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = sample_journal_trade(status="OPEN", pnl=None)
+
+    journal_db.upsert_trade(trade, db_path)
+    journal_db.upsert_trade(trade, db_path)
+
+    assert len(journal_db.list_trades({"limit": 10}, db_path)) == 1
+
+
+def test_expectancy_and_premium_capture_calculations():
+    trades = [
+        sample_journal_trade("W1", pnl=50.0),
+        sample_journal_trade("L1", pnl=-25.0),
+    ]
+    block = stat_block(trades)
+
+    assert block.expectancy == 12.5
+    assert premium_capture(trades[0]) == 0.5
+
+
+def test_stats_grouping_by_strategy_symbol_and_dte():
+    trades = [
+        sample_journal_trade("A", symbol="SPY", strategy="put-credit-spread", pnl=50.0),
+        sample_journal_trade("B", symbol="IWM", strategy="iron-condor", pnl=-20.0),
+    ]
+
+    assert group_stats(trades, "strategy")["put-credit-spread"].trades == 1
+    assert group_stats(trades, "symbol")["IWM"].total_realised_pnl == -20.0
+    assert group_stats(trades, "dte")["31+"].trades == 2
+
+
+def test_open_trade_marked_closed_when_missing(tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = sample_journal_trade(status="OPEN", pnl=None)
+    journal_db.upsert_trade(trade, db_path)
+
+    changed = journal_db.mark_missing_closed(set(), None, "2026-05-09T00:00:00+00:00", db_path)
+    rows = journal_db.list_trades({"limit": 10}, db_path)
+
+    assert changed == 1
+    assert rows[0].status == "CLOSED"
+    assert rows[0].realised_pnl is None
+
+
+def test_unknown_pricing_persists_without_inventing_values(tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    exp = date(2026, 6, 19)
+    legs = [
+        PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1),
+        PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1),
+    ]
+    trade = journal_trade_from_strategy(group_open_strategies(legs)[0], "acct", date(2026, 5, 8))
+
+    journal_db.upsert_trade(trade, db_path)
+    row = journal_db.list_trades({"limit": 10}, db_path)[0]
+
+    assert row.entry_credit is None
+    assert row.realised_pnl is None
+    assert row.tags == "[UNKNOWN-CREDIT]"

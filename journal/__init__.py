@@ -1,0 +1,2 @@
+"""Lightweight SQLite trade journal."""
+

@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
-import json
 import os
 import re
 import sqlite3
@@ -21,6 +20,9 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from journal import db as journal_db
+from journal.models import JournalTrade
+from journal.stats import best_worst_setup, group_stats, stat_block
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
 
@@ -304,32 +306,14 @@ class GreekPoint(BaseModel):
 
 
 def init_db(path: Path = DB_PATH) -> None:
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS trades (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                strategy TEXT NOT NULL,
-                expiration TEXT NOT NULL,
-                opened_at TEXT NOT NULL,
-                closed_at TEXT,
-                quantity INTEGER NOT NULL DEFAULT 1,
-                entry_credit REAL NOT NULL,
-                exit_debit REAL,
-                max_risk REAL NOT NULL,
-                legs_json TEXT NOT NULL DEFAULT '[]',
-                notes TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
+    journal_db.init_db(path)
 
 
 def open_portfolio_state(net_liq: float, path: Path = DB_PATH) -> PortfolioState:
     init_db(path)
     with sqlite3.connect(path) as conn:
         row = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(max_risk), 0) FROM trades WHERE closed_at IS NULL"
+            "SELECT COUNT(*), COALESCE(SUM(max_risk), 0) FROM trades WHERE status = 'OPEN'"
         ).fetchone()
     return PortfolioState(net_liq=net_liq, open_positions=int(row[0]), open_risk=float(row[1]))
 
@@ -2057,60 +2041,193 @@ async def scan(args: argparse.Namespace) -> None:
         print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
 
 
-def add_trade(args: argparse.Namespace) -> None:
-    init_db()
-    opened = args.opened_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO trades
-            (symbol, strategy, expiration, opened_at, quantity, entry_credit, max_risk, legs_json, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                args.symbol.upper(),
-                args.strategy,
-                args.expiration,
-                opened,
-                args.quantity,
-                args.credit,
-                args.risk,
-                args.legs_json,
-                args.notes or "",
-            ),
-        )
-    print("Trade journaled as open.")
+def journal_trade_id(strategy: OpenStrategy, source_account: str | None) -> str:
+    raw = "|".join(
+        [
+            source_account or "default",
+            strategy.underlying,
+            strategy.strategy,
+            strategy.expiration.isoformat(),
+            strategy_strikes(strategy),
+            str(strategy.quantity),
+        ]
+    )
+    return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)
 
 
-def close_trade(args: argparse.Namespace) -> None:
-    init_db()
-    closed = args.closed_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with sqlite3.connect(DB_PATH) as conn:
-        cur = conn.execute(
-            "UPDATE trades SET closed_at = ?, exit_debit = ? WHERE id = ? AND closed_at IS NULL",
-            (closed, args.debit, args.id),
-        )
-    print("Trade closed." if cur.rowcount else "No open trade matched that id.")
+def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | None, today: date) -> JournalTrade:
+    entry_credit = strategy_entry_credit(strategy)
+    max_risk = strategy_width_risk(strategy, entry_credit)
+    return JournalTrade(
+        trade_id=journal_trade_id(strategy, source_account),
+        opened_at=today.isoformat(),
+        closed_at=None,
+        symbol=strategy.underlying,
+        strategy_type=strategy.strategy,
+        expiration=strategy.expiration.isoformat(),
+        dte_at_entry=(strategy.expiration - today).days,
+        quantity=strategy.quantity,
+        strikes=strategy_strikes(strategy),
+        entry_credit=entry_credit,
+        exit_debit=None,
+        max_risk=max_risk,
+        realised_pnl=None,
+        pnl_pct_of_max=None,
+        winner=None,
+        status="OPEN",
+        notes="entry credit unknown" if entry_credit is None else "",
+        tags="[UNKNOWN-CREDIT]" if entry_credit is None else "",
+        source_account=source_account,
+    )
 
 
-def stats() -> None:
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT strategy, entry_credit, exit_debit, max_risk, quantity FROM trades WHERE closed_at IS NOT NULL"
-        ).fetchall()
-    if not rows:
-        print("No closed trades.")
+async def sync_journal(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    account = await get_account(session, settings, args.account)
+    source_account = getattr(account, "account_number", None) if account else settings.account_number
+    try:
+        state, strategies, _, _, _ = await live_open_strategy_context(session, settings, source_account, args.quote_timeout)
+    except Exception as exc:
+        message = f"Journal sync failed: {type(exc).__name__}: {exc}" if args.debug else f"Journal sync failed: {type(exc).__name__}"
+        console.print(Panel(message, border_style="red", box=box.ROUNDED))
         return
-    pnls = [((credit - debit) * CONTRACT_MULTIPLIER * qty) for _, credit, debit, _, qty in rows]
-    wins = [p for p in pnls if p > 0]
-    total_risk = sum(risk for _, _, _, risk, _ in rows)
-    print("Completed trade stats")
-    print(f"Trades:       {len(rows)}")
-    print(f"Win rate:     {len(wins) / len(rows) * 100:.1f}%")
-    print(f"Total P/L:    ${sum(pnls):,.2f}")
-    print(f"Avg P/L:      ${sum(pnls) / len(rows):,.2f}")
-    print(f"Return/risk:  {sum(pnls) / total_risk * 100:.2f}%" if total_risk else "Return/risk:  n/a")
+    today = date.today()
+    active_ids: set[str] = set()
+    imported = 0
+    for strategy in strategies:
+        trade = journal_trade_from_strategy(strategy, source_account, today)
+        active_ids.add(trade.trade_id)
+        if journal_db.upsert_trade(trade, DB_PATH):
+            imported += 1
+    closed = journal_db.mark_missing_closed(active_ids, source_account, datetime.now(timezone.utc).isoformat(timespec="seconds"), DB_PATH)
+    lines = [
+        f"open strategies synced {len(strategies)}",
+        f"rows created/updated {imported}",
+        f"missing open trades marked closed {closed}",
+        f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
+        "warning: closed order import is best-effort; unknown exits stay NULL",
+    ]
+    console.print(Panel("\n".join(lines), title="Journal Sync", border_style="cyan", box=box.ROUNDED))
+
+
+def format_money(value: float | None, unknown: str = "UNKNOWN") -> str:
+    if value is None:
+        return unknown
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}${abs(value):,.0f}"
+
+
+def format_percent(value: float | None) -> str:
+    return "UNKNOWN" if value is None else f"{value:.0%}"
+
+
+def journal_filters(args: argparse.Namespace) -> dict[str, Any]:
+    status = None
+    if args.open:
+        status = "OPEN"
+    if args.closed:
+        status = "CLOSED"
+    return {
+        "status": status,
+        "symbol": args.symbol,
+        "strategy": args.strategy,
+        "days": args.days,
+        "limit": args.limit,
+        "only_winners": args.only_winners,
+        "only_losers": args.only_losers,
+    }
+
+
+def show_journal(args: argparse.Namespace) -> None:
+    trades = journal_db.list_trades(journal_filters(args), DB_PATH)
+    all_trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    summary = stat_block(all_trades)
+    console.print(
+        Panel(
+            f"OPEN {summary.open_trades} | CLOSED {summary.closed_trades} | "
+            f"WIN RATE {format_percent(summary.win_rate)} | REALISED {format_money(summary.total_realised_pnl)}",
+            title="Journal",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    table = Table(title="Recent Trades", box=box.SIMPLE_HEAVY)
+    table.add_column("Symbol", style="bold")
+    table.add_column("Strategy")
+    table.add_column("Status")
+    table.add_column("P/L", justify="right")
+    table.add_column("DTE", justify="right")
+    table.add_column("Strikes")
+    table.add_column("Opened")
+    for trade in trades:
+        table.add_row(
+            trade.symbol,
+            trade.strategy_type,
+            Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
+            format_money(trade.realised_pnl),
+            "" if trade.dte_at_entry is None else str(trade.dte_at_entry),
+            trade.strikes,
+            trade.opened_at[:10] if trade.opened_at else "",
+        )
+    console.print(table)
+
+
+def add_stats_rows(table: Table, grouped: dict[str, Any]) -> None:
+    for label, block in grouped.items():
+        table.add_row(
+            label,
+            str(block.trades),
+            format_percent(block.win_rate),
+            format_money(block.expectancy),
+            f"{block.average_hold_days:.1f}d" if block.average_hold_days is not None else "UNKNOWN",
+            format_percent(block.average_premium_capture),
+        )
+
+
+def show_stats(args: argparse.Namespace) -> None:
+    trades = journal_db.list_trades(
+        {
+            "symbol": args.symbol,
+            "strategy": args.strategy,
+            "days": args.days,
+            "limit": 100000,
+        },
+        DB_PATH,
+    )
+    overall = stat_block(trades)
+    console.print(Panel("Statistics", border_style="cyan", box=box.ROUNDED))
+    overall_table = Table(title="Overall", box=box.SIMPLE_HEAVY)
+    overall_table.add_column("Metric")
+    overall_table.add_column("Value", justify="right")
+    overall_table.add_row("Trades", str(overall.trades))
+    overall_table.add_row("Open Trades", str(overall.open_trades))
+    overall_table.add_row("Closed Trades", str(overall.closed_trades))
+    overall_table.add_row("Win Rate", format_percent(overall.win_rate))
+    overall_table.add_row("Expectancy", f"{format_money(overall.expectancy)}/trade")
+    overall_table.add_row("Realised P/L", format_money(overall.total_realised_pnl))
+    overall_table.add_row("Avg P/L", format_money(overall.average_pnl))
+    overall_table.add_row("Avg Winner", format_money(overall.average_winner))
+    overall_table.add_row("Avg Loser", format_money(overall.average_loser))
+    overall_table.add_row("Largest Winner", format_money(overall.largest_winner))
+    overall_table.add_row("Largest Loser", format_money(overall.largest_loser))
+    overall_table.add_row("Avg Hold", f"{overall.average_hold_days:.1f}d" if overall.average_hold_days is not None else "UNKNOWN")
+    overall_table.add_row("Avg Premium Capture", format_percent(overall.average_premium_capture))
+    console.print(overall_table)
+
+    for title, key in [("By Strategy", "strategy"), ("By Symbol", "symbol"), ("By DTE", "dte")]:
+        table = Table(title=title, box=box.SIMPLE_HEAVY)
+        table.add_column("Group")
+        table.add_column("Trades", justify="right")
+        table.add_column("Win Rate", justify="right")
+        table.add_column("Expectancy", justify="right")
+        table.add_column("Avg Hold", justify="right")
+        table.add_column("Premium Capture", justify="right")
+        add_stats_rows(table, group_stats(trades, key))
+        console.print(table)
+
+    best, worst = best_worst_setup(trades)
+    console.print(Panel(f"Best performing setup:\n{best}\n\nWorst performing setup:\n{worst}", title="Review", border_style="blue", box=box.ROUNDED))
 
 
 async def monitor(args: argparse.Namespace) -> None:
@@ -2186,23 +2303,25 @@ def build_parser() -> argparse.ArgumentParser:
     monitor_p.add_argument("--only-alerts", action="store_true")
     monitor_p.add_argument("--debug", action="store_true")
 
+    sync_p = sub.add_parser("sync-journal")
+    sync_p.add_argument("--account")
+    sync_p.add_argument("--quote-timeout", type=float, default=6)
+    sync_p.add_argument("--debug", action="store_true")
+
     journal = sub.add_parser("journal")
-    journal_sub = journal.add_subparsers(dest="journal_command", required=True)
-    add = journal_sub.add_parser("add")
-    add.add_argument("--symbol", required=True)
-    add.add_argument("--strategy", choices=[s.value for s in StrategyType], required=True)
-    add.add_argument("--expiration", required=True)
-    add.add_argument("--credit", type=float, required=True)
-    add.add_argument("--risk", type=float, required=True)
-    add.add_argument("--quantity", type=int, default=1)
-    add.add_argument("--legs-json", default="[]")
-    add.add_argument("--opened-at")
-    add.add_argument("--notes")
-    close = journal_sub.add_parser("close")
-    close.add_argument("id", type=int)
-    close.add_argument("--debit", type=float, required=True)
-    close.add_argument("--closed-at")
-    journal_sub.add_parser("stats")
+    journal.add_argument("--open", action="store_true")
+    journal.add_argument("--closed", action="store_true")
+    journal.add_argument("--symbol")
+    journal.add_argument("--strategy")
+    journal.add_argument("--days", type=int)
+    journal.add_argument("--limit", type=int, default=20)
+    journal.add_argument("--only-winners", action="store_true")
+    journal.add_argument("--only-losers", action="store_true")
+
+    stats_p = sub.add_parser("stats")
+    stats_p.add_argument("--symbol")
+    stats_p.add_argument("--strategy")
+    stats_p.add_argument("--days", type=int)
     return parser
 
 
@@ -2219,12 +2338,12 @@ def main() -> None:
         asyncio.run(scan_watchlist(args))
     elif args.command == "monitor":
         asyncio.run(monitor(args))
-    elif args.command == "journal" and args.journal_command == "add":
-        add_trade(args)
-    elif args.command == "journal" and args.journal_command == "close":
-        close_trade(args)
-    elif args.command == "journal" and args.journal_command == "stats":
-        stats()
+    elif args.command == "sync-journal":
+        asyncio.run(sync_journal(args))
+    elif args.command == "journal":
+        show_journal(args)
+    elif args.command == "stats":
+        show_stats(args)
 
 
 if __name__ == "__main__":

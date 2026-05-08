@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class JournalTrade:
+    trade_id: str
+    opened_at: str
+    closed_at: str | None
+    symbol: str
+    strategy_type: str
+    expiration: str
+    dte_at_entry: int | None
+    quantity: int
+    strikes: str
+    entry_credit: float | None
+    exit_debit: float | None
+    max_risk: float | None
+    realised_pnl: float | None
+    pnl_pct_of_max: float | None
+    winner: bool | None
+    status: str
+    notes: str = ""
+    tags: str = ""
+    source_account: str | None = None
+    underlying_price_entry: float | None = None
+    underlying_price_exit: float | None = None
+    ivr_entry: float | None = None
+
+
+TRADE_COLUMNS = [
+    "trade_id",
+    "opened_at",
+    "closed_at",
+    "symbol",
+    "strategy_type",
+    "expiration",
+    "dte_at_entry",
+    "quantity",
+    "strikes",
+    "entry_credit",
+    "exit_debit",
+    "max_risk",
+    "realised_pnl",
+    "pnl_pct_of_max",
+    "winner",
+    "status",
+    "notes",
+    "tags",
+    "source_account",
+    "underlying_price_entry",
+    "underlying_price_exit",
+    "ivr_entry",
+]
+
