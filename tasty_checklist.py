@@ -6,6 +6,7 @@ import inspect
 import os
 import re
 import sqlite3
+import traceback
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -234,6 +235,33 @@ class SymbolScanResult(BaseModel):
     candidate: StrategyCandidate | None = None
     quality: EntryQuality | None = None
     decision: RiskDecision | None = None
+
+
+class MarketDataStatus(BaseModel):
+    dxlink_quotes_available: bool = True
+    dxlink_greeks_available: bool = True
+    fallback: str = "none"
+    warnings: list[str] = Field(default_factory=list)
+    debug: bool = False
+    debug_lines: list[str] = Field(default_factory=list)
+
+    def mark_quotes_unavailable(self, exc: Exception) -> None:
+        self.dxlink_quotes_available = False
+        self.fallback = "REST / cached / partial"
+        self.warnings.append("Market data: DXLink timeout; using REST fallback where available.")
+        if self.debug:
+            self.debug_lines.append(f"DXLink quotes unavailable: {type(exc).__name__}: {exc}")
+            if exc.__traceback__:
+                self.debug_lines.append(traceback.format_exc())
+
+    def mark_greeks_unavailable(self, exc: Exception) -> None:
+        self.dxlink_greeks_available = False
+        self.fallback = "REST / cached / partial"
+        self.warnings.append("Market data: DXLink timeout; using REST fallback where available.")
+        if self.debug:
+            self.debug_lines.append(f"DXLink greeks unavailable: {type(exc).__name__}: {exc}")
+            if exc.__traceback__:
+                self.debug_lines.append(traceback.format_exc())
 
 
 @dataclass(frozen=True)
@@ -1244,12 +1272,17 @@ def normalize_chain(chain: Any, expiration: date) -> list[ChainOption]:
     return normalized
 
 
-async def collect_greeks(session: Any, symbols: list[str], timeout: float) -> dict[str, float]:
-    points = await collect_greek_points(session, symbols, timeout)
+async def collect_greeks(session: Any, symbols: list[str], timeout: float, data_status: MarketDataStatus | None = None) -> dict[str, float]:
+    points = await collect_greek_points(session, symbols, timeout, data_status)
     return {symbol: point.delta for symbol, point in points.items()}
 
 
-async def collect_greek_points(session: Any, symbols: list[str], timeout: float) -> dict[str, GreekPoint]:
+async def collect_greek_points(
+    session: Any,
+    symbols: list[str],
+    timeout: float,
+    data_status: MarketDataStatus | None = None,
+) -> dict[str, GreekPoint]:
     from tastytrade import DXLinkStreamer
     from tastytrade.dxfeed import Greeks
 
@@ -1273,11 +1306,19 @@ async def collect_greek_points(session: Any, symbols: list[str], timeout: float)
                         theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
                     )
     except Exception as exc:
-        print(f"DXLink greeks unavailable: {type(exc).__name__}: {exc}")
+        if data_status:
+            data_status.mark_greeks_unavailable(exc)
+    if data_status and symbols and len(greeks) < len(symbols) and data_status.dxlink_greeks_available:
+        data_status.mark_greeks_unavailable(asyncio.TimeoutError("partial or missing DXLink greeks"))
     return greeks
 
 
-async def collect_quotes(session: Any, symbols: list[str], timeout: float) -> dict[str, QuotePoint]:
+async def collect_quotes(
+    session: Any,
+    symbols: list[str],
+    timeout: float,
+    data_status: MarketDataStatus | None = None,
+) -> dict[str, QuotePoint]:
     from tastytrade import DXLinkStreamer
     from tastytrade.dxfeed import Quote
 
@@ -1302,7 +1343,10 @@ async def collect_quotes(session: Any, symbols: list[str], timeout: float) -> di
                         last=_float_or_none(getattr(event, "price", None)),
                     )
     except Exception as exc:
-        print(f"DXLink quotes unavailable: {type(exc).__name__}: {exc}")
+        if data_status:
+            data_status.mark_quotes_unavailable(exc)
+    if data_status and symbols and len(quotes) < len(symbols) and data_status.dxlink_quotes_available:
+        data_status.mark_quotes_unavailable(asyncio.TimeoutError("partial or missing DXLink quotes"))
     return quotes
 
 
@@ -1930,6 +1974,7 @@ async def evaluate_symbol_scan(
     target_delta: float,
     greeks_timeout: float,
     quote_timeout: float,
+    data_status: MarketDataStatus | None = None,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -1950,16 +1995,16 @@ async def evaluate_symbol_scan(
     if not options:
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts")
 
-    greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout)
+    greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout, data_status)
     if not greeks:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no greeks")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks")
 
     auto_width, widths = parse_widths(width_arg)
     preview: list[StrategyCandidate] = []
     for width in widths:
         preview.extend(build_candidates(symbol, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False))
     quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
-    quotes = await collect_quotes(session, quote_symbols, quote_timeout)
+    quotes = await collect_quotes(session, quote_symbols, quote_timeout, data_status)
 
     all_candidates: list[StrategyCandidate] = []
     for width in widths:
@@ -1991,7 +2036,11 @@ async def evaluate_symbol_scan(
             note=f"[ACCT-SIZE] min acct ${minimum_account_size_for(smallest, settings):,.0f}",
             max_risk=smallest.max_risk,
         )
-    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="smallest spread exceeds risk")
+    no_market_data = data_status and (
+        not data_status.dxlink_quotes_available or not data_status.dxlink_greeks_available
+    )
+    note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note)
 
 
 async def list_watchlists_command() -> None:
@@ -2007,7 +2056,32 @@ async def list_watchlists_command() -> None:
     console.print(table)
 
 
-def print_watchlist_results(title: str, state: PortfolioState, settings: Settings, results: list[SymbolScanResult], hide_blocked: bool) -> None:
+def print_data_quality(data_status: MarketDataStatus) -> None:
+    lines = []
+    for warning in dict.fromkeys(data_status.warnings):
+        lines.append(warning)
+    if lines:
+        lines.append("")
+    lines.extend([
+        f"DXLink quotes: {'available' if data_status.dxlink_quotes_available else 'unavailable'}",
+        f"DXLink greeks: {'available' if data_status.dxlink_greeks_available else 'unavailable'}",
+        f"Fallback: {data_status.fallback}",
+    ])
+    if data_status.debug and data_status.debug_lines:
+        lines.append("")
+        lines.extend(data_status.debug_lines)
+    border = "yellow" if not (data_status.dxlink_quotes_available and data_status.dxlink_greeks_available) else "green"
+    console.print(Panel("\n".join(lines), title="Data quality", border_style=border, box=box.ROUNDED))
+
+
+def print_watchlist_results(
+    title: str,
+    state: PortfolioState,
+    settings: Settings,
+    results: list[SymbolScanResult],
+    hide_blocked: bool,
+    data_status: MarketDataStatus | None = None,
+) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
     counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
     for result in results:
@@ -2078,6 +2152,8 @@ def print_watchlist_results(title: str, state: PortfolioState, settings: Setting
         f"Main reason no trade passed: {main_no_trade_reason(results)}",
     ]
     console.print(Panel("\n".join(footer_lines), title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
+    if data_status:
+        print_data_quality(data_status)
 
 
 def limited_symbols(symbols: list[str], max_symbols: int) -> tuple[list[str], str]:
@@ -2103,6 +2179,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         console.print(Panel("No symbols supplied or found.", border_style="yellow"))
         return
     symbols, limit_message = limited_symbols(symbols, args.max_symbols)
+    data_status = MarketDataStatus(debug=args.debug)
     state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
     results: list[SymbolScanResult] = []
     console.print(f"[dim]{limit_message}[/dim]")
@@ -2119,9 +2196,10 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                 args.target_delta,
                 args.greeks_timeout,
                 args.quote_timeout,
+                data_status,
             )
         )
-    print_watchlist_results(title, state, settings, results, args.hide_blocked and not args.include_blocked)
+    print_watchlist_results(title, state, settings, results, args.hide_blocked and not args.include_blocked, data_status)
 
 
 async def scan(args: argparse.Namespace) -> None:
@@ -2556,6 +2634,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--greeks-timeout", type=float, default=6)
     watch_scan.add_argument("--quote-timeout", type=float, default=4)
     watch_scan.add_argument("--account")
+    watch_scan.add_argument("--debug", action="store_true")
 
     monitor_p = sub.add_parser("monitor")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)

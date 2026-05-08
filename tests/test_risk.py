@@ -31,12 +31,14 @@ from tasty_checklist import (
     limited_symbols,
     live_close_debit,
     main_no_trade_reason,
+    MarketDataStatus,
     minimum_account_size_for,
     monitor_row,
     monitor_result_rank,
     PositionLeg,
     PortfolioBucket,
     pnl_text,
+    print_data_quality,
     print_monitor_plain,
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
@@ -518,6 +520,27 @@ def test_limited_symbols_reports_truncation_and_zero_unlimited():
     assert message == "Watchlist has 30 symbols; scanning first 25 due to --max-symbols 25"
     assert len(unlimited) == 30
     assert unlimited_message == "Watchlist has 30 symbols; scanning all 30 (--max-symbols 0)"
+
+
+def test_market_data_status_prints_concise_warning_without_raw_exception(capsys):
+    status = MarketDataStatus()
+    status.mark_quotes_unavailable(TimeoutError("ReadTimeout"))
+    print_data_quality(status)
+
+    output = capsys.readouterr().out
+    assert "Market data: DXLink timeout; using REST fallback where available." in output
+    assert "DXLink quotes: unavailable" in output
+    assert "Fallback: REST / cached / partial" in output
+    assert "ReadTimeout" not in output
+
+
+def test_market_data_status_debug_includes_raw_exception(capsys):
+    status = MarketDataStatus(debug=True)
+    status.mark_greeks_unavailable(TimeoutError("ReadTimeout"))
+    print_data_quality(status)
+
+    output = capsys.readouterr().out
+    assert "DXLink greeks unavailable: TimeoutError: ReadTimeout" in output
 
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():
