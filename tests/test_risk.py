@@ -27,12 +27,17 @@ from tasty_checklist import (
     dte_bucket_label,
     entry_quality,
     EntryQuality,
+    fill_efficiency,
+    fill_quality,
     GreekPoint,
     group_open_strategies,
     journal_live_pnl_for_strategy,
     journal_live_pnl_text,
     journal_trade_from_strategy,
     leg_live_pnl,
+    leg_liquidity_grade,
+    leg_spread_pct,
+    liquidity_quality,
     limited_symbols,
     live_close_debit,
     main_no_trade_reason,
@@ -287,6 +292,42 @@ def test_entry_quality_warns_when_market_width_exceeds_ten_percent_of_credit():
     assert candidate.bid_ask_spread_quality > 0.10
     assert quality.status == "PASS"
     assert quality.warnings == ["wide market"]
+
+
+def test_liquidity_grades_leg_spread_and_fill_efficiency():
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+
+    assert round(leg_spread_pct(candidate.legs[0]), 4) == 0.087
+    assert leg_liquidity_grade(leg_spread_pct(candidate.legs[0])) == "GOOD"
+    assert round(fill_efficiency(candidate), 2) == 0.89
+    assert fill_quality(candidate) == "GOOD"
+
+
+def test_liquidity_blocks_illiquid_leg_and_bad_fill():
+    candidate = _put_spread_with_credit(1.00, 2.00, 0.10, 0.90)
+    quality = liquidity_quality(candidate, EntryQuality(status="PASS"))
+
+    assert quality.status == "BLOCK"
+    assert "[ILLIQUID]" in quality.liquidity_tags
+    assert "[BAD-FILL]" in quality.liquidity_tags
+    assert quality.fill_quality == "BAD"
+
+
+def test_liquidity_caution_forces_skinny_with_wide_tag():
+    candidate = _put_spread_with_credit(0.50, 0.56, 0.30, 0.36)
+    quality = liquidity_quality(candidate, EntryQuality(status="PASS"))
+
+    assert quality.status == "PASS-BUT-SKINNY"
+    assert quality.fill_quality == "CAUTION"
+    assert "[WIDE]" in quality.liquidity_tags
+
+
+def test_strict_liquidity_rejects_caution_fill():
+    candidate = _put_spread_with_credit(0.50, 0.56, 0.30, 0.36)
+    quality = liquidity_quality(candidate, EntryQuality(status="PASS"), strict=True)
+
+    assert quality.status == "BLOCK"
+    assert "[BAD-FILL]" in quality.liquidity_tags
 
 
 def test_verdict_line_maps_status_and_credit_thresholds():
@@ -587,7 +628,7 @@ def test_quality_if_portfolio_risk_allowed_ignores_only_portfolio_blockers():
         dte=42,
         legs=[
             OptionLeg(role="short_put", occ_symbol="SPY P1", streamer_symbol=".P1", option_type="put", strike=500, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P1", bid=1.1, ask=1.2)),
-            OptionLeg(role="long_put", occ_symbol="SPY P2", streamer_symbol=".P2", option_type="put", strike=495, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P2", bid=0.2, ask=0.3)),
+            OptionLeg(role="long_put", occ_symbol="SPY P2", streamer_symbol=".P2", option_type="put", strike=495, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P2", bid=0.24, ask=0.26)),
         ],
     )
     result = SymbolScanResult(

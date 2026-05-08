@@ -223,6 +223,9 @@ class RiskDecision(BaseModel):
 class EntryQuality(BaseModel):
     status: str
     warnings: list[str] = Field(default_factory=list)
+    fill_quality: str = "UNKNOWN"
+    fill_efficiency: float | None = None
+    liquidity_tags: list[str] = Field(default_factory=list)
 
 
 class SymbolScanResult(BaseModel):
@@ -231,6 +234,7 @@ class SymbolScanResult(BaseModel):
     strategy: str = ""
     credit_to_width: float = 0.0
     max_risk: float | None = None
+    fill_quality: str = ""
     note: str = ""
     candidate: StrategyCandidate | None = None
     quality: EntryQuality | None = None
@@ -404,6 +408,78 @@ def entry_quality(candidate: StrategyCandidate, risk_decision: RiskDecision) -> 
     if candidate.credit_to_width < 0.15:
         return EntryQuality(status="PASS-BUT-SKINNY", warnings=warnings)
     return EntryQuality(status="PASS", warnings=warnings)
+
+
+def leg_spread_pct(leg: OptionLeg) -> float | None:
+    if not leg.quote or leg.quote.bid is None or leg.quote.ask is None:
+        return None
+    mid = leg.quote.mid
+    if mid is None or mid <= 0:
+        return None
+    return (leg.quote.ask - leg.quote.bid) / mid
+
+
+def leg_liquidity_grade(spread_pct: float | None) -> str:
+    if spread_pct is None:
+        return "ILLIQUID"
+    if spread_pct <= 0.05:
+        return "EXCELLENT"
+    if spread_pct <= 0.10:
+        return "GOOD"
+    if spread_pct <= 0.20:
+        return "WIDE"
+    return "ILLIQUID"
+
+
+def fill_efficiency(candidate: StrategyCandidate) -> float | None:
+    if candidate.credit_mid <= 0:
+        return None
+    return max(candidate.credit_natural, 0) / candidate.credit_mid
+
+
+def fill_quality(candidate: StrategyCandidate) -> str:
+    efficiency = fill_efficiency(candidate)
+    if efficiency is None:
+        return "BAD"
+    if efficiency >= 0.90:
+        return "EXCELLENT"
+    if efficiency >= 0.80:
+        return "GOOD"
+    if efficiency >= 0.70:
+        return "CAUTION"
+    return "BAD"
+
+
+def liquidity_quality(candidate: StrategyCandidate, quality: EntryQuality, strict: bool = False) -> EntryQuality:
+    efficiency = fill_efficiency(candidate)
+    leg_spreads = [leg_spread_pct(leg) for leg in candidate.legs]
+    leg_grades = [leg_liquidity_grade(spread) for spread in leg_spreads]
+    tags: list[str] = []
+    warnings = list(quality.warnings)
+    status = quality.status
+    fill = fill_quality(candidate)
+
+    if "ILLIQUID" in leg_grades or (strict and any(spread is None or spread > 0.15 for spread in leg_spreads)):
+        status = "BLOCK"
+        tags.append("[ILLIQUID]")
+    if efficiency is None or efficiency < 0.70:
+        status = "BLOCK"
+        tags.append("[BAD-FILL]")
+    elif strict and efficiency < 0.80:
+        status = "BLOCK"
+        tags.append("[BAD-FILL]")
+    elif efficiency < 0.80 and status == "PASS":
+        status = "PASS-BUT-SKINNY"
+        tags.append("[WIDE]")
+    if fill == "CAUTION" and "[WIDE]" not in tags:
+        tags.append("[WIDE]")
+    return EntryQuality(
+        status=status,
+        warnings=warnings,
+        fill_quality=fill,
+        fill_efficiency=round(efficiency, 4) if efficiency is not None else None,
+        liquidity_tags=list(dict.fromkeys(tags)),
+    )
 
 
 def verdict_line(candidate: StrategyCandidate, quality: EntryQuality) -> str:
@@ -1645,23 +1721,26 @@ def print_candidate_panels(
     candidates: list[StrategyCandidate],
     state: PortfolioState,
     settings: Settings,
+    strict_liquidity: bool = False,
 ) -> None:
     console.print(Text("Candidates", style="bold"))
     for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
         decision = check_risk(candidate, state, settings)
-        quality = entry_quality(candidate, decision)
+        quality = scored_entry_quality(candidate, decision, strict_liquidity)
         shorts = ", ".join(f"{l.role} {l.strike:g} {l.option_type[0].upper()}" for l in candidate.legs if l.quantity < 0)
         short_delta = candidate.short_strike_delta if candidate.short_strike_delta is not None else 0.0
         lines = [
             (
                 f"credit ${candidate.credit_mid:.2f} | risk ${candidate.max_risk:,.0f} | "
                 f"cr/w {candidate.credit_to_width:.1%} | cr/risk {candidate.credit_to_max_risk:.1%} | "
-                f"ba {candidate.bid_ask_spread_quality:.0%} | short delta {short_delta:.2f} | DTE {candidate.dte}"
+                f"fill {quality.fill_quality} | ba {candidate.bid_ask_spread_quality:.0%} | short delta {short_delta:.2f} | DTE {candidate.dte}"
             ),
             f"shorts: {shorts}",
         ]
         if quality.warnings:
             lines.append("WARNING: " + ", ".join(quality.warnings))
+        if quality.liquidity_tags:
+            lines.append("LIQUIDITY: " + " ".join(quality.liquidity_tags))
         if decision.reasons:
             lines.append("BLOCK: " + ", ".join(decision.reasons))
         lines.append(verdict_line(candidate, quality).strip())
@@ -1726,11 +1805,20 @@ def sort_symbol_results(results: list[SymbolScanResult]) -> list[SymbolScanResul
     return sorted(results, key=lambda item: (result_rank(item.status), -(item.credit_to_width or 0), item.symbol))
 
 
-def best_candidate_for_symbol(candidates: list[StrategyCandidate], state: PortfolioState, settings: Settings) -> tuple[StrategyCandidate, EntryQuality, RiskDecision] | None:
+def scored_entry_quality(candidate: StrategyCandidate, decision: RiskDecision, strict_liquidity: bool = False) -> EntryQuality:
+    return liquidity_quality(candidate, entry_quality(candidate, decision), strict_liquidity)
+
+
+def best_candidate_for_symbol(
+    candidates: list[StrategyCandidate],
+    state: PortfolioState,
+    settings: Settings,
+    strict_liquidity: bool = False,
+) -> tuple[StrategyCandidate, EntryQuality, RiskDecision] | None:
     scored: list[tuple[StrategyCandidate, EntryQuality, RiskDecision]] = []
     for candidate in candidates:
         decision = check_risk(candidate, state, settings)
-        scored.append((candidate, entry_quality(candidate, decision), decision))
+        scored.append((candidate, scored_entry_quality(candidate, decision, strict_liquidity), decision))
     if not scored:
         return None
     return min(scored, key=lambda item: (result_rank(item[1].status), -item[0].credit_to_width, item[0].max_risk))
@@ -1752,6 +1840,8 @@ def compact_tags(candidate: StrategyCandidate | None, quality: EntryQuality | No
     tags: list[str] = []
     warnings = quality.warnings if quality else []
     reasons = decision.reasons if decision else []
+    if quality:
+        tags.extend(quality.liquidity_tags)
     if "wide market" in warnings:
         tags.append("[WIDE]")
     if "new trade increases concentrated directional delta" in warnings:
@@ -1781,7 +1871,7 @@ def watchlist_status(candidate: StrategyCandidate | None, quality: EntryQuality 
     return "NO-TRADE"
 
 
-def quality_if_portfolio_risk_allowed(result: SymbolScanResult) -> EntryQuality | None:
+def quality_if_portfolio_risk_allowed(result: SymbolScanResult, strict_liquidity: bool = False) -> EntryQuality | None:
     if not result.candidate or not result.decision:
         return None
     remaining_reasons = setup_reasons(result.decision)
@@ -1790,7 +1880,7 @@ def quality_if_portfolio_risk_allowed(result: SymbolScanResult) -> EntryQuality 
         reasons=remaining_reasons,
         warnings=result.decision.warnings,
     )
-    return entry_quality(result.candidate, adjusted)
+    return liquidity_quality(result.candidate, entry_quality(result.candidate, adjusted), strict_liquidity)
 
 
 def main_no_trade_reason(results: list[SymbolScanResult]) -> str:
@@ -1975,6 +2065,7 @@ async def evaluate_symbol_scan(
     greeks_timeout: float,
     quote_timeout: float,
     data_status: MarketDataStatus | None = None,
+    strict_liquidity: bool = False,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -2011,7 +2102,7 @@ async def evaluate_symbol_scan(
         all_candidates.extend(build_candidates(symbol, expiration, dte, options, greeks, quotes, width, target_delta))
 
     selected = select_auto_width_candidates(all_candidates, state, settings) if auto_width else all_candidates
-    best = best_candidate_for_symbol(selected, state, settings)
+    best = best_candidate_for_symbol(selected, state, settings, strict_liquidity)
     if best:
         candidate, quality, decision = best
         status = watchlist_status(candidate, quality, decision)
@@ -2022,6 +2113,7 @@ async def evaluate_symbol_scan(
             strategy=candidate.strategy.value,
             credit_to_width=candidate.credit_to_width,
             max_risk=candidate.max_risk,
+            fill_quality=quality.fill_quality,
             note=" ".join(notes),
             candidate=candidate,
             quality=quality,
@@ -2136,7 +2228,7 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
         *candidate_side_lines(candidate),
         (
             f"credit ${candidate.credit_mid:.2f} | max risk ${candidate.max_risk:,.0f} | "
-            f"credit/width {candidate.credit_to_width:.0%}"
+            f"credit/width {candidate.credit_to_width:.0%} | fill {result.fill_quality or (result.quality.fill_quality if result.quality else 'UNKNOWN')}"
         ),
         f"breakevens: {candidate_breakevens(candidate)}",
         f"entry: {candidate_entry_guidance(candidate, result.quality)}",
@@ -2173,6 +2265,7 @@ def print_watchlist_results(
     hide_blocked: bool,
     data_status: MarketDataStatus | None = None,
     expand_all: bool = False,
+    strict_liquidity: bool = False,
 ) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
     counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
@@ -2208,6 +2301,7 @@ def print_watchlist_results(
     table.add_column("Symbol", style="bold")
     table.add_column("Status")
     table.add_column("Strategy")
+    table.add_column("Fill")
     table.add_column("Cr/W", justify="right")
     table.add_column("Risk", justify="right")
     table.add_column("Note")
@@ -2216,6 +2310,7 @@ def print_watchlist_results(
             result.symbol,
             Text(result.status, style=status_style(result.status)),
             result.strategy,
+            result.fill_quality,
             f"{result.credit_to_width:.0%}" if result.credit_to_width else "",
             f"${result.max_risk:,.0f}" if result.max_risk is not None else "",
             result.note,
@@ -2230,10 +2325,16 @@ def print_watchlist_results(
         (
             result
             for result in sorted_results
-            if (quality := quality_if_portfolio_risk_allowed(result))
+            if (quality := quality_if_portfolio_risk_allowed(result, strict_liquidity))
             and quality.status in {"PASS", "PASS-BUT-SKINNY"}
         ),
         None,
+    )
+    skipped_liquidity = sum(
+        1
+        for result in results
+        if result.status == "SETUP-BLOCK"
+        and any(tag in result.note for tag in ["[ILLIQUID]", "[BAD-FILL]", "[WIDE]"])
     )
     footer_lines = [
         f"Best actionable setup: {actionable.symbol} {actionable.strategy}" if actionable else "Best actionable setup: none",
@@ -2243,6 +2344,7 @@ def print_watchlist_results(
             else "Best setup if portfolio risk allowed: none"
         ),
         f"Main reason no trade passed: {main_no_trade_reason(results)}",
+        f"Skipped due to liquidity: {skipped_liquidity}",
     ]
     console.print(Panel("\n".join(footer_lines), title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
     if data_status:
@@ -2290,6 +2392,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                 args.greeks_timeout,
                 args.quote_timeout,
                 data_status,
+                args.strict_liquidity,
             )
         )
     print_watchlist_results(
@@ -2300,6 +2403,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         args.hide_blocked and not args.include_blocked,
         data_status,
         args.expand_all,
+        args.strict_liquidity,
     )
 
 
@@ -2363,7 +2467,7 @@ async def scan(args: argparse.Namespace) -> None:
         max_trade_risk = state.net_liq * settings.max_trade_risk_pct
     console.print(Panel(account_line, title="Account Checklist", border_style="blue", box=box.ROUNDED))
     if candidates:
-        print_candidate_panels(candidates, state, settings)
+        print_candidate_panels(candidates, state, settings, args.strict_liquidity)
     if not candidates:
         print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
 
@@ -2721,6 +2825,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--quote-timeout", type=float, default=5)
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
+    scan_p.add_argument("--strict-liquidity", action="store_true")
 
     watch_scan = sub.add_parser("scan-watchlist")
     watch_scan.add_argument("symbols", nargs="*")
@@ -2737,6 +2842,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--account")
     watch_scan.add_argument("--debug", action="store_true")
     watch_scan.add_argument("--expand-all", action="store_true")
+    watch_scan.add_argument("--strict-liquidity", action="store_true")
 
     monitor_p = sub.add_parser("monitor")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)
