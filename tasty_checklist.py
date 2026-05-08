@@ -2081,6 +2081,33 @@ def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | No
     )
 
 
+def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, MonitorRow]) -> str:
+    if trade.status != "OPEN":
+        return format_money(trade.realised_pnl)
+    row = live_rows.get(trade.trade_id)
+    if trade.entry_credit is None:
+        return "UNKNOWN [NO ENTRY CREDIT]"
+    if row is None or row.current_mark is None:
+        return "UNKNOWN [NO LIVE MARK]"
+    return f"{pnl_text(row)} live" if row.pnl is not None else "UNKNOWN [NO LIVE MARK]"
+
+
+async def live_journal_rows(args: argparse.Namespace) -> dict[str, MonitorRow]:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    account = await get_account(session, settings, args.account)
+    source_account = getattr(account, "account_number", None) if account else settings.account_number
+    _, strategies, quotes, greeks, underlying_prices = await live_open_strategy_context(
+        session, settings, source_account, args.quote_timeout
+    )
+    return {
+        journal_trade_id(strategy, source_account): monitor_row(
+            strategy, quotes, greeks, underlying_prices, date.today()
+        )
+        for strategy in strategies
+    }
+
+
 async def sync_journal(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
@@ -2139,10 +2166,16 @@ def journal_filters(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def show_journal(args: argparse.Namespace) -> None:
+async def show_journal(args: argparse.Namespace) -> None:
     trades = journal_db.list_trades(journal_filters(args), DB_PATH)
     all_trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     summary = stat_block(all_trades)
+    live_rows: dict[str, MonitorRow] = {}
+    if any(trade.status == "OPEN" for trade in trades):
+        try:
+            live_rows = await live_journal_rows(args)
+        except Exception as exc:
+            console.print(Panel(f"Live P/L unavailable: {type(exc).__name__}", border_style="yellow", box=box.ROUNDED))
     console.print(
         Panel(
             f"OPEN {summary.open_trades} | CLOSED {summary.closed_trades} | "
@@ -2153,22 +2186,18 @@ def show_journal(args: argparse.Namespace) -> None:
         )
     )
     table = Table(title="Recent Trades", box=box.SIMPLE_HEAVY)
-    table.add_column("Symbol", style="bold")
-    table.add_column("Strategy")
-    table.add_column("Status")
-    table.add_column("P/L", justify="right")
-    table.add_column("DTE", justify="right")
-    table.add_column("Strikes")
-    table.add_column("Opened")
+    table.add_column("Symbol", style="bold", no_wrap=True)
+    table.add_column("Strategy", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("P/L", justify="right", no_wrap=True)
+    table.add_column("Strikes", no_wrap=True)
     for trade in trades:
         table.add_row(
             trade.symbol,
             trade.strategy_type,
             Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
-            format_money(trade.realised_pnl),
-            "" if trade.dte_at_entry is None else str(trade.dte_at_entry),
+            journal_live_pnl_text(trade, live_rows),
             trade.strikes,
-            trade.opened_at[:10] if trade.opened_at else "",
         )
     console.print(table)
 
@@ -2317,6 +2346,8 @@ def build_parser() -> argparse.ArgumentParser:
     journal.add_argument("--limit", type=int, default=20)
     journal.add_argument("--only-winners", action="store_true")
     journal.add_argument("--only-losers", action="store_true")
+    journal.add_argument("--account")
+    journal.add_argument("--quote-timeout", type=float, default=6)
 
     stats_p = sub.add_parser("stats")
     stats_p.add_argument("--symbol")
@@ -2341,7 +2372,7 @@ def main() -> None:
     elif args.command == "sync-journal":
         asyncio.run(sync_journal(args))
     elif args.command == "journal":
-        show_journal(args)
+        asyncio.run(show_journal(args))
     elif args.command == "stats":
         show_stats(args)
 

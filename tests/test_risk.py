@@ -24,6 +24,7 @@ from tasty_checklist import (
     entry_quality,
     GreekPoint,
     group_open_strategies,
+    journal_live_pnl_text,
     journal_trade_from_strategy,
     main_no_trade_reason,
     minimum_account_size_for,
@@ -768,3 +769,35 @@ def test_unknown_pricing_persists_without_inventing_values(tmp_path):
     assert row.entry_credit is None
     assert row.realised_pnl is None
     assert row.tags == "[UNKNOWN-CREDIT]"
+
+
+def test_open_journal_trade_uses_live_monitor_pnl_display():
+    strategy = monitor_put_spread()
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+    row = monitor_row(strategy, monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+
+    assert journal_live_pnl_text(trade, {trade.trade_id: row}) == "+$55 (+55%) live"
+
+
+def test_open_journal_trade_without_entry_credit_shows_no_entry_credit():
+    exp = date(2026, 6, 19)
+    legs = [
+        PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1),
+        PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1),
+    ]
+    trade = journal_trade_from_strategy(group_open_strategies(legs)[0], "acct", date(2026, 5, 8))
+
+    assert journal_live_pnl_text(trade, {}) == "UNKNOWN [NO ENTRY CREDIT]"
+
+
+def test_open_journal_trade_without_live_mark_shows_no_live_mark():
+    trade = journal_trade_from_strategy(monitor_put_spread(), "acct", date(2026, 5, 8))
+
+    assert journal_live_pnl_text(trade, {}) == "UNKNOWN [NO LIVE MARK]"
+
+
+def test_closed_journal_trade_uses_realised_pnl_not_live_value():
+    trade = sample_journal_trade(trade_id="CLOSED", pnl=42.0, status="CLOSED")
+    live = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+
+    assert journal_live_pnl_text(trade, {"CLOSED": live}) == "+$42"
