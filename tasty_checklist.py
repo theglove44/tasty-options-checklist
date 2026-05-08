@@ -291,6 +291,18 @@ class MonitorRow(BaseModel):
     legs: list[PositionLeg] = Field(default_factory=list)
 
 
+class JournalLivePnl(BaseModel):
+    trade_id: str
+    symbol: str
+    strategy: str
+    quantity: int
+    entry_credit: float | None
+    close_debit: float | None
+    pnl: float | None
+    pnl_pct: float | None
+    debug_lines: list[str] = Field(default_factory=list)
+
+
 class PortfolioBucket(BaseModel):
     label: str
     grouped_strategies: int = 0
@@ -697,6 +709,54 @@ def closing_mark_value(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) ->
             return None
         total += -leg.quantity * price * CONTRACT_MULTIPLIER
     return round(total, 2)
+
+
+def quote_price_for_close(leg: PositionLeg, quote: QuotePoint) -> float | None:
+    preferred = quote.ask if leg.quantity < 0 else quote.bid
+    return preferred if preferred is not None else quote.mid
+
+
+def live_close_debit(strategy: OpenStrategy, quotes: dict[str, QuotePoint], entry_credit: float | None = None) -> float | None:
+    if strategy.strategy not in {"put-credit-spread", "call-credit-spread", "iron-condor"}:
+        return None
+    natural_debit = 0.0
+    mid_debit = 0.0
+    has_mid = True
+    for leg in strategy.legs:
+        quote = quotes.get(leg.streamer_symbol or "")
+        if not quote:
+            return None
+        price = quote_price_for_close(leg, quote)
+        if price is None:
+            return None
+        signed_unit = -1 if leg.quantity > 0 else 1
+        natural_debit += signed_unit * price
+        if quote.mid is None:
+            has_mid = False
+        else:
+            mid_debit += signed_unit * quote.mid
+    if entry_credit and has_mid and abs(natural_debit - mid_debit) > entry_credit * 0.10:
+        return round(mid_debit, 2)
+    return round(natural_debit, 2)
+
+
+def live_pnl_dollars(entry_credit: float | None, close_debit: float | None, quantity: int) -> float | None:
+    if entry_credit is None or close_debit is None:
+        return None
+    return round((entry_credit - close_debit) * abs(quantity) * CONTRACT_MULTIPLIER, 2)
+
+
+def quote_debug(leg: PositionLeg, quote: QuotePoint | None) -> str:
+    side = "short" if leg.quantity < 0 else "long"
+    suffix = "P" if leg.option_type == "put" else "C"
+    if not quote:
+        return f"{side} {leg.strike:g}{suffix}: no quote"
+    return (
+        f"{side} {leg.strike:g}{suffix}: "
+        f"bid {quote.bid if quote.bid is not None else 'n/a'} "
+        f"ask {quote.ask if quote.ask is not None else 'n/a'} "
+        f"mid {quote.mid if quote.mid is not None else 'n/a'}"
+    )
 
 
 def strategy_greeks(strategy: OpenStrategy, greeks: dict[str, GreekPoint]) -> tuple[float, float]:
@@ -2056,8 +2116,13 @@ def journal_trade_id(strategy: OpenStrategy, source_account: str | None) -> str:
 
 
 def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | None, today: date) -> JournalTrade:
-    entry_credit = strategy_entry_credit(strategy)
-    max_risk = strategy_width_risk(strategy, entry_credit)
+    entry_credit_dollars = strategy_entry_credit(strategy)
+    max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+    entry_credit = (
+        round(entry_credit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
+        if entry_credit_dollars is not None
+        else None
+    )
     return JournalTrade(
         trade_id=journal_trade_id(strategy, source_account),
         opened_at=today.isoformat(),
@@ -2081,31 +2146,88 @@ def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | No
     )
 
 
-def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, MonitorRow]) -> str:
+def width_from_strikes(strikes: str) -> float | None:
+    widths: list[float] = []
+    for part in strikes.split():
+        values = [float(value) for value in re.findall(r"\d+(?:\.\d+)?", part)]
+        if len(values) >= 2:
+            widths.append(max(values) - min(values))
+    return max(widths) if widths else None
+
+
+def journal_entry_credit_per_share(trade: JournalTrade) -> float | None:
+    if trade.entry_credit is None:
+        return None
+    quantity = max(abs(trade.quantity), 1)
+    width = width_from_strikes(trade.strikes)
+    if width is not None and trade.entry_credit > width:
+        return round(trade.entry_credit / (quantity * CONTRACT_MULTIPLIER), 4)
+    return trade.entry_credit
+
+
+def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLivePnl]) -> str:
     if trade.status != "OPEN":
         return format_money(trade.realised_pnl)
     row = live_rows.get(trade.trade_id)
-    if trade.entry_credit is None:
+    if journal_entry_credit_per_share(trade) is None:
         return "UNKNOWN [NO ENTRY CREDIT]"
-    if row is None or row.current_mark is None:
+    if row is None or row.close_debit is None:
         return "UNKNOWN [NO LIVE MARK]"
-    return f"{pnl_text(row)} live" if row.pnl is not None else "UNKNOWN [NO LIVE MARK]"
+    if row.pnl is None:
+        return "UNKNOWN [NO LIVE MARK]"
+    sign = "+" if row.pnl >= 0 else "-"
+    pct = f" ({row.pnl_pct:+.0%})" if row.pnl_pct is not None else ""
+    return f"{sign}${abs(row.pnl):,.0f}{pct} live"
 
 
-async def live_journal_rows(args: argparse.Namespace) -> dict[str, MonitorRow]:
+def journal_live_pnl_for_strategy(
+    trade: JournalTrade,
+    strategy: OpenStrategy,
+    quotes: dict[str, QuotePoint],
+    source_account: str | None,
+) -> JournalLivePnl:
+    entry_credit = journal_entry_credit_per_share(trade)
+    close_debit = live_close_debit(strategy, quotes, entry_credit)
+    pnl = live_pnl_dollars(entry_credit, close_debit, strategy.quantity)
+    pnl_pct = round(pnl / (entry_credit * abs(strategy.quantity) * CONTRACT_MULTIPLIER), 4) if pnl is not None and entry_credit else None
+    debug_lines = [
+        f"{strategy.underlying} {strategy.strategy} qty {abs(strategy.quantity)}",
+        f"entry_credit {entry_credit if entry_credit is not None else 'UNKNOWN'}",
+    ]
+    for leg in sorted(strategy.legs, key=lambda item: (item.option_type, item.strike, item.quantity)):
+        debug_lines.append(quote_debug(leg, quotes.get(leg.streamer_symbol or "")))
+    debug_lines.append(f"close_debit {close_debit if close_debit is not None else 'UNKNOWN'}")
+    debug_lines.append(f"pnl {format_money(pnl)}")
+    debug_lines.append(f"journal_trade_id {journal_trade_id(strategy, source_account)} stored_entry {trade.entry_credit}")
+    return JournalLivePnl(
+        trade_id=trade.trade_id,
+        symbol=strategy.underlying,
+        strategy=strategy.strategy,
+        quantity=abs(strategy.quantity),
+        entry_credit=entry_credit,
+        close_debit=close_debit,
+        pnl=pnl,
+        pnl_pct=pnl_pct,
+        debug_lines=debug_lines,
+    )
+
+
+async def live_journal_rows(args: argparse.Namespace, trades: list[JournalTrade]) -> dict[str, JournalLivePnl]:
     settings = Settings.from_env()
     session = make_session(settings)
     account = await get_account(session, settings, args.account)
     source_account = getattr(account, "account_number", None) if account else settings.account_number
-    _, strategies, quotes, greeks, underlying_prices = await live_open_strategy_context(
+    _, strategies, quotes, _, _ = await live_open_strategy_context(
         session, settings, source_account, args.quote_timeout
     )
-    return {
-        journal_trade_id(strategy, source_account): monitor_row(
-            strategy, quotes, greeks, underlying_prices, date.today()
-        )
-        for strategy in strategies
-    }
+    open_trades = {trade.trade_id: trade for trade in trades if trade.status == "OPEN"}
+    live_rows: dict[str, JournalLivePnl] = {}
+    for strategy in strategies:
+        trade_id = journal_trade_id(strategy, source_account)
+        trade = open_trades.get(trade_id)
+        if trade:
+            live_rows[trade_id] = journal_live_pnl_for_strategy(trade, strategy, quotes, source_account)
+    return live_rows
 
 
 async def sync_journal(args: argparse.Namespace) -> None:
@@ -2170,10 +2292,10 @@ async def show_journal(args: argparse.Namespace) -> None:
     trades = journal_db.list_trades(journal_filters(args), DB_PATH)
     all_trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     summary = stat_block(all_trades)
-    live_rows: dict[str, MonitorRow] = {}
+    live_rows: dict[str, JournalLivePnl] = {}
     if any(trade.status == "OPEN" for trade in trades):
         try:
-            live_rows = await live_journal_rows(args)
+            live_rows = await live_journal_rows(args, trades)
         except Exception as exc:
             console.print(Panel(f"Live P/L unavailable: {type(exc).__name__}", border_style="yellow", box=box.ROUNDED))
     console.print(
@@ -2200,6 +2322,12 @@ async def show_journal(args: argparse.Namespace) -> None:
             trade.strikes,
         )
     console.print(table)
+    if args.debug_live_pnl and live_rows:
+        lines: list[str] = []
+        for row in live_rows.values():
+            lines.extend(row.debug_lines)
+            lines.append("")
+        console.print(Panel("\n".join(lines).strip(), title="Live P/L Debug", border_style="blue", box=box.ROUNDED))
 
 
 def add_stats_rows(table: Table, grouped: dict[str, Any]) -> None:
@@ -2348,6 +2476,7 @@ def build_parser() -> argparse.ArgumentParser:
     journal.add_argument("--only-losers", action="store_true")
     journal.add_argument("--account")
     journal.add_argument("--quote-timeout", type=float, default=6)
+    journal.add_argument("--debug-live-pnl", action="store_true")
 
     stats_p = sub.add_parser("stats")
     stats_p.add_argument("--symbol")

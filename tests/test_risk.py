@@ -24,8 +24,10 @@ from tasty_checklist import (
     entry_quality,
     GreekPoint,
     group_open_strategies,
+    journal_live_pnl_for_strategy,
     journal_live_pnl_text,
     journal_trade_from_strategy,
+    live_close_debit,
     main_no_trade_reason,
     minimum_account_size_for,
     monitor_row,
@@ -706,7 +708,7 @@ def test_grouped_trade_persistence(tmp_path):
     assert len(rows) == 1
     assert rows[0].symbol == "SPY"
     assert rows[0].strategy_type == "put-credit-spread"
-    assert rows[0].entry_credit == 100.0
+    assert rows[0].entry_credit == 1.0
 
 
 def test_duplicate_sync_protection(tmp_path):
@@ -774,7 +776,7 @@ def test_unknown_pricing_persists_without_inventing_values(tmp_path):
 def test_open_journal_trade_uses_live_monitor_pnl_display():
     strategy = monitor_put_spread()
     trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
-    row = monitor_row(strategy, monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
 
     assert journal_live_pnl_text(trade, {trade.trade_id: row}) == "+$55 (+55%) live"
 
@@ -798,6 +800,110 @@ def test_open_journal_trade_without_live_mark_shows_no_live_mark():
 
 def test_closed_journal_trade_uses_realised_pnl_not_live_value():
     trade = sample_journal_trade(trade_id="CLOSED", pnl=42.0, status="CLOSED")
-    live = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    strategy = monitor_put_spread()
+    live = journal_live_pnl_for_strategy(journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8)), strategy, monitor_quotes(), "acct")
 
     assert journal_live_pnl_text(trade, {"CLOSED": live}) == "+$42"
+
+
+def test_live_close_debit_short_put_spread_losing_three_dollars():
+    exp = date(2026, 6, 19)
+    strategy = group_open_strategies(
+        [
+            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=0.20),
+            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.0),
+        ]
+    )[0]
+    trade = JournalTrade(
+        trade_id="T",
+        opened_at="2026-05-08",
+        closed_at=None,
+        symbol="SPY",
+        strategy_type="put-credit-spread",
+        expiration="2026-06-19",
+        dte_at_entry=42,
+        quantity=1,
+        strikes="500/495P",
+        entry_credit=0.20,
+        exit_debit=None,
+        max_risk=480,
+        realised_pnl=None,
+        pnl_pct_of_max=None,
+        winner=None,
+        status="OPEN",
+    )
+    quotes = {
+        ".SPY500P": QuotePoint(symbol=".SPY500P", bid=0.24, ask=0.25),
+        ".SPY495P": QuotePoint(symbol=".SPY495P", bid=0.02, ask=0.03),
+    }
+    row = journal_live_pnl_for_strategy(trade, strategy, quotes, "acct")
+
+    assert live_close_debit(strategy, quotes) == 0.23
+    assert row.pnl == -3.0
+
+
+def test_live_close_debit_short_put_spread_winning_twenty_five_dollars():
+    exp = date(2026, 6, 19)
+    strategy = group_open_strategies(
+        [
+            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=exp, option_type="put", strike=500, quantity=-1, average_open_price=0.60),
+            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=exp, option_type="put", strike=495, quantity=1, average_open_price=0.0),
+        ]
+    )[0]
+    trade = JournalTrade(
+        trade_id="T",
+        opened_at="2026-05-08",
+        closed_at=None,
+        symbol="SPY",
+        strategy_type="put-credit-spread",
+        expiration="2026-06-19",
+        dte_at_entry=42,
+        quantity=1,
+        strikes="500/495P",
+        entry_credit=0.60,
+        exit_debit=None,
+        max_risk=440,
+        realised_pnl=None,
+        pnl_pct_of_max=None,
+        winner=None,
+        status="OPEN",
+    )
+    quotes = {
+        ".SPY500P": QuotePoint(symbol=".SPY500P", bid=0.39, ask=0.40),
+        ".SPY495P": QuotePoint(symbol=".SPY495P", bid=0.05, ask=0.06),
+    }
+    row = journal_live_pnl_for_strategy(trade, strategy, quotes, "acct")
+
+    assert live_close_debit(strategy, quotes) == 0.35
+    assert row.pnl == 25.0
+
+
+def test_live_pnl_multiplier_applied_once_only():
+    strategy = monitor_put_spread()
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+    row = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
+
+    assert row.pnl == 55.0
+    assert row.pnl != 5500.0
+
+
+def test_live_pnl_does_not_use_max_risk():
+    strategy = monitor_put_spread()
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+    trade = JournalTrade(**{**trade.__dict__, "max_risk": 999999.0})
+    row = journal_live_pnl_for_strategy(trade, strategy, monitor_quotes(), "acct")
+
+    assert row.pnl == 55.0
+
+
+def test_live_pnl_uses_mid_when_natural_is_materially_wide():
+    strategy = monitor_put_spread()
+    trade = JournalTrade(**{**journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8)).__dict__, "entry_credit": 1.77})
+    quotes = {
+        ".SPY500P": QuotePoint(symbol=".SPY500P", bid=9.45, ask=10.20),
+        ".SPY495P": QuotePoint(symbol=".SPY495P", bid=7.70, ask=8.35),
+    }
+    row = journal_live_pnl_for_strategy(trade, strategy, quotes, "acct")
+
+    assert row.close_debit == 1.8
+    assert row.pnl == -3.0
