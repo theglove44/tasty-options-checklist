@@ -24,8 +24,10 @@ from tasty_checklist import (
     main_no_trade_reason,
     minimum_account_size_for,
     monitor_row,
+    monitor_result_rank,
     PositionLeg,
     PortfolioBucket,
+    pnl_text,
     print_monitor_plain,
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
@@ -582,6 +584,8 @@ def test_grouped_put_credit_spread_monitor_status_hold():
 
     assert row.status == "HOLD"
     assert row.pnl_pct == 0.3
+    assert row.threat.startswith("put-side safe")
+    assert pnl_text(row) == "+$30 (+30%)"
 
 
 def test_spread_at_half_max_profit_becomes_take_profit():
@@ -608,7 +612,7 @@ def test_threatened_short_strike_becomes_defend():
     row = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 501}, date(2026, 5, 8), proximity_pct=0.02)
 
     assert row.status == "DEFEND"
-    assert row.threat == "put side"
+    assert row.threat.startswith("lower-side threatened")
 
 
 def test_unknown_complex_becomes_review():
@@ -658,3 +662,9 @@ def test_only_alerts_hides_hold_rows(capsys):
     output = capsys.readouterr().out
     assert "TAKE PROFIT" in output
     assert "HOLD |" not in output
+
+
+def test_monitor_rows_rank_by_requested_urgency():
+    statuses = ["HOLD", "TAKE PROFIT", "WATCH", "DEFEND", "EXPIRY RISK"]
+
+    assert sorted(statuses, key=monitor_result_rank) == ["EXPIRY RISK", "DEFEND", "WATCH", "TAKE PROFIT", "HOLD"]

@@ -741,6 +741,15 @@ def wing_width_for_short(strategy: OpenStrategy, short_leg: PositionLeg) -> floa
     return min(abs(short_leg.strike - leg.strike) for leg in protected)
 
 
+def side_threat_label(option_type: str, state: str, distance: float, underlying_price: float) -> str:
+    proximity = distance / underlying_price if underlying_price > 0 else 0.0
+    if state == "defend":
+        side = "lower-side" if option_type == "put" else "upper-side"
+        return f"{side} threatened ({proximity:.0%})"
+    side = "put-side" if option_type == "put" else "call-side"
+    return f"{side} {state} ({proximity:.0%})"
+
+
 def short_strike_threat(strategy: OpenStrategy, underlying_price: float | None, proximity_pct: float) -> tuple[str, str, list[str]]:
     if underlying_price is None or underlying_price <= 0:
         return "n/a", "", []
@@ -771,10 +780,10 @@ def short_strike_threat(strategy: OpenStrategy, underlying_price: float | None, 
     detail = f"{side}: short {leg.strike:g}{suffix} ${distance:.2f} away"
     if defend:
         tags.append("[DEFEND]")
-        return side, detail, tags
+        return side_threat_label(leg.option_type, "defend", distance, underlying_price), detail, tags
     if watch:
-        return "watch", detail, tags
-    return "safe", detail, tags
+        return side_threat_label(leg.option_type, "watch", distance, underlying_price), detail, tags
+    return side_threat_label(leg.option_type, "safe", distance, underlying_price), detail, tags
 
 
 def monitor_status_and_action(
@@ -802,7 +811,7 @@ def monitor_status_and_action(
             tags,
             details + ["0DTE defined-risk position. Avoid letting max-risk spreads drift unmanaged into close."],
         )
-    if threat in {"put side", "call side"}:
+    if "threatened" in threat:
         tags.append("[DEFEND]")
         return "DEFEND", "Review threatened short strikes", tags, details + [f"Underlying within adjustment zone of {threat_detail}."]
     if pnl is not None and entry_credit is not None and current_mark is not None and current_mark >= entry_credit * 2:
@@ -1455,14 +1464,14 @@ def status_style(status: str) -> str:
         "NO-TRADE": "dim",
         "NO TRADE": "dim",
         "BLOCK": "bold red",
-        "TAKE PROFIT": "bold green",
+        "TAKE PROFIT": "bold cyan",
         "DEFEND": "bold red",
         "WATCH": "bold yellow",
         "DTE WARNING": "bold yellow",
         "LOSS WARNING": "bold red",
-        "EXPIRY RISK": "bold red",
+        "EXPIRY RISK": "bold magenta",
         "REVIEW": "bold magenta",
-        "HOLD": "green",
+        "HOLD": "dim",
     }.get(status, "bold")
 
 
@@ -1529,6 +1538,19 @@ def result_rank(status: str) -> int:
         "WATCH": 3,
         "DTE WARNING": 3,
         "LOSS WARNING": 3,
+        "REVIEW": 4,
+        "HOLD": 5,
+    }.get(status, 6)
+
+
+def monitor_result_rank(status: str) -> int:
+    return {
+        "EXPIRY RISK": 0,
+        "DEFEND": 1,
+        "WATCH": 2,
+        "DTE WARNING": 2,
+        "LOSS WARNING": 2,
+        "TAKE PROFIT": 3,
         "REVIEW": 4,
         "HOLD": 5,
     }.get(status, 6)
@@ -1661,7 +1683,7 @@ def money_or_unknown(value: float | None) -> str:
 def pnl_text(row: MonitorRow) -> str:
     if row.pnl is None:
         return "unknown"
-    pct = f" / {row.pnl_pct:.0%}" if row.pnl_pct is not None else ""
+    pct = f" ({row.pnl_pct:+.0%})" if row.pnl_pct is not None else ""
     sign = "+" if row.pnl >= 0 else "-"
     return f"{sign}${abs(row.pnl):,.0f}{pct}"
 
@@ -2109,7 +2131,7 @@ async def monitor(args: argparse.Namespace) -> None:
         monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
         for strategy in strategies
     ]
-    rows = sorted(rows, key=lambda row: (result_rank(row.status), row.expiration, row.symbol))
+    rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
     if args.no_rich:
         print_monitor_plain(rows, state, settings, args.include_legs, args.only_alerts)
     else:
