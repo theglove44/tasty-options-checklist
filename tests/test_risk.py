@@ -27,6 +27,7 @@ from tasty_checklist import (
     journal_live_pnl_for_strategy,
     journal_live_pnl_text,
     journal_trade_from_strategy,
+    limited_symbols,
     live_close_debit,
     main_no_trade_reason,
     minimum_account_size_for,
@@ -503,6 +504,18 @@ def test_resolve_symbols_dedupes_manual_symbols_and_skips_option_symbols():
     symbols = asyncio.run(resolve_symbols(["SPY", "spy", "SPY  260529P00710000", "QQQ"]))
 
     assert symbols == ["SPY", "QQQ"]
+
+
+def test_limited_symbols_reports_truncation_and_zero_unlimited():
+    symbols = [f"S{i}" for i in range(30)]
+
+    limited, message = limited_symbols(symbols, 25)
+    unlimited, unlimited_message = limited_symbols(symbols, 0)
+
+    assert len(limited) == 25
+    assert message == "Watchlist has 30 symbols; scanning first 25 due to --max-symbols 25"
+    assert len(unlimited) == 30
+    assert unlimited_message == "Watchlist has 30 symbols; scanning all 30 (--max-symbols 0)"
 
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():

@@ -2002,6 +2002,16 @@ def print_watchlist_results(title: str, state: PortfolioState, settings: Setting
     console.print(Panel("\n".join(footer_lines), title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
 
 
+def limited_symbols(symbols: list[str], max_symbols: int) -> tuple[list[str], str]:
+    total = len(symbols)
+    if max_symbols == 0:
+        return symbols, f"Watchlist has {total} symbols; scanning all {total} (--max-symbols 0)"
+    limited = symbols[:max_symbols]
+    if total > max_symbols:
+        return limited, f"Watchlist has {total} symbols; scanning first {len(limited)} due to --max-symbols {max_symbols}"
+    return limited, f"Watchlist has {total} symbols; scanning {len(limited)} due to --max-symbols {max_symbols}"
+
+
 async def scan_watchlist(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
@@ -2014,10 +2024,10 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     if not symbols:
         console.print(Panel("No symbols supplied or found.", border_style="yellow"))
         return
-    symbols = symbols[: args.max_symbols]
+    symbols, limit_message = limited_symbols(symbols, args.max_symbols)
     state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
     results: list[SymbolScanResult] = []
-    console.print(f"[dim]Scanning {len(symbols)} symbols...[/dim]")
+    console.print(f"[dim]{limit_message}[/dim]")
     for symbol in symbols:
         results.append(
             await evaluate_symbol_scan(
