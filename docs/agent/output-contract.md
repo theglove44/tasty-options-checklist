@@ -1,0 +1,56 @@
+# Output Contract
+
+## Read this when
+
+- Changing scanner, watchlist, monitor, journal, or stats output.
+- Changing candidate display fields, status labels, summaries, panels, or plain output.
+- Reviewing whether a displayed trade has enough actionable detail.
+
+## Documentation Boundary
+
+Only document behavior confirmed in code, tests, or current CLI help.
+If behavior is uncertain, mark it as `verify in code`.
+Do not describe planned or desired behavior as current behavior.
+
+## Confirmed Scan Output
+
+- `scan` prints a `Checklist Scan` panel with symbol, expiration, and DTE.
+- It prints a `Portfolio Health` panel before candidate panels.
+- Candidate panels include:
+  - status and strategy
+  - credit
+  - max risk
+  - credit/width
+  - credit/risk
+  - fill quality
+  - bid/ask spread quality
+  - short delta
+  - DTE
+  - short legs
+  - warnings, liquidity tags, and block reasons when present
+  - verdict with minimum/preferred credit and entry guidance
+
+## Confirmed Watchlist Output
+
+- `scan-watchlist` prints:
+  - watchlist/manual symbol title
+  - summary counts for PASS, SKINNY, PORT-BLOCK, SETUP-BLOCK, and NO-TRADE
+  - portfolio risk summary
+  - results table with symbol, status, strategy, fill, credit/width, risk, and note
+  - best actionable setup / best setup if portfolio risk allowed
+  - main no-trade reason and skipped-liquidity count
+  - data-quality panel when `MarketDataStatus` is passed
+
+## Confirmed Monitor and Journal Output
+
+- `monitor` reports portfolio state, position rows, P/L, risk, threat, action, and next action.
+- `monitor --include-legs` includes leg detail.
+- `monitor --debug-live-pnl` prints live P/L debug details.
+- `journal` lists recent trades and live P/L for open trades when available.
+- `stats` prints overall stats and group stats by strategy, symbol, and DTE.
+
+## Do Not
+
+- Do not emit recommended trades without strikes, expiration, credit, and risk.
+- Do not claim single-symbol `scan` prints the watchlist data-quality panel; `verify in code`.
+- Do not hide degraded or missing market data in output changes.
