@@ -16,6 +16,8 @@ from tasty_checklist import (
     StrategyCandidate,
     StrategyType,
     AUTO_WIDTH_BLOCK_REASON,
+    best_actionable_setup,
+    best_existing_position_blocked_setup,
     bucket_open_strategies,
     calculate_defined_risk_max_loss,
     build_candidates,
@@ -25,6 +27,7 @@ from tasty_checklist import (
     candidate_side_lines,
     check_risk,
     classify_portfolio_health,
+    compact_tags,
     dte_bucket_label,
     entry_quality,
     EntryQuality,
@@ -51,6 +54,8 @@ from tasty_checklist import (
     PortfolioBucket,
     pnl_text,
     print_data_quality,
+    print_candidate_panels,
+    print_watchlist_results,
     print_monitor_plain,
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
@@ -325,6 +330,111 @@ def _put_spread_with_credit(short_bid: float, short_ask: float, long_bid: float,
             OptionLeg(role="long_put", occ_symbol="SPY  260529P00705000", streamer_symbol=".P705", option_type="put", strike=705, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P705", bid=long_bid, ask=long_ask)),
         ],
     )
+
+
+def _result_for_candidate(candidate: StrategyCandidate, state: PortfolioState, settings: Settings) -> SymbolScanResult:
+    decision = check_risk(candidate, state, settings)
+    quality = entry_quality(candidate, decision)
+    return SymbolScanResult(
+        symbol=candidate.underlying,
+        status=watchlist_status(candidate, quality, decision),
+        strategy=candidate.strategy.value,
+        credit_to_width=candidate.credit_to_width,
+        max_risk=candidate.max_risk,
+        fill_quality=quality.fill_quality,
+        note=" ".join(compact_tags(candidate, quality, decision)),
+        candidate=candidate,
+        quality=quality,
+        decision=decision,
+    )
+
+
+def test_existing_symbol_open_strategy_blocks_candidate():
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    state = PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["SPY"])
+    decision = check_risk(candidate, state, Settings())
+    quality = entry_quality(candidate, decision)
+
+    assert not decision.allowed
+    assert "existing open grouped strategy in symbol" in decision.reasons
+    assert quality.status == "BLOCK"
+    assert watchlist_status(candidate, quality, decision) == "SETUP-BLOCK"
+    assert "[EXISTING-POSITION]" in compact_tags(candidate, quality, decision)
+
+
+def test_existing_symbol_guardrail_does_not_block_unheld_symbol():
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    state = PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["IWM"])
+    decision = check_risk(candidate, state, Settings())
+
+    assert decision.allowed
+    assert "existing open grouped strategy in symbol" not in decision.reasons
+
+
+def test_existing_position_block_is_excluded_from_best_actionable_setup():
+    settings = Settings()
+    blocked_candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    pass_candidate = _put_spread_with_credit(0.80, 0.85, 0.30, 0.35)
+    pass_candidate.underlying = "QQQ"
+    blocked = _result_for_candidate(
+        blocked_candidate,
+        PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["SPY"]),
+        settings,
+    )
+    passed = _result_for_candidate(
+        pass_candidate,
+        PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["SPY"]),
+        settings,
+    )
+
+    assert blocked.status == "SETUP-BLOCK"
+    assert best_existing_position_blocked_setup([blocked, passed]) == blocked
+    assert best_actionable_setup([blocked, passed]) == passed
+
+
+def test_watchlist_footer_moves_to_next_candidate_when_top_setup_has_existing_position(capsys):
+    settings = Settings()
+    blocked_candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    next_candidate = _put_spread_with_credit(0.80, 0.85, 0.30, 0.35)
+    next_candidate.underlying = "QQQ"
+    blocked = _result_for_candidate(
+        blocked_candidate,
+        PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["SPY"]),
+        settings,
+    )
+    passed = _result_for_candidate(
+        next_candidate,
+        PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["SPY"]),
+        settings,
+    )
+
+    print_watchlist_results(
+        "Manual symbols",
+        PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, grouped_strategies=1, open_strategy_symbols=["SPY"]),
+        settings,
+        [blocked, passed],
+        hide_blocked=False,
+    )
+
+    output = capsys.readouterr().out
+    assert "[EXISTING-POSITION]" in blocked.note
+    assert "SPY" in output
+    assert "Best setup blocked by existing position: SPY put-credit-spread" in output
+    assert "Best actionable setup: QQQ put-credit-spread" in output
+
+
+def test_single_symbol_scan_candidate_reports_existing_position_block(capsys):
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+
+    print_candidate_panels(
+        [candidate],
+        PortfolioState(net_liq=50_000, open_positions=1, open_risk=0, open_strategy_symbols=["SPY"]),
+        Settings(),
+    )
+
+    output = capsys.readouterr().out
+    assert "SETUP-BLOCK | put-credit-spread" in output
+    assert "[EXISTING-POSITION]" in output
 
 
 def test_entry_quality_pass_skinny_and_block_thresholds():

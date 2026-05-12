@@ -205,6 +205,7 @@ class PortfolioState(BaseModel):
     net_liq: float
     open_positions: int
     open_risk: float
+    open_strategy_symbols: list[str] = Field(default_factory=list)
     raw_option_legs: int = 0
     grouped_strategies: int = 0
     undefined_risk_count: int = 0
@@ -385,9 +386,20 @@ def open_portfolio_state(net_liq: float, path: Path = DB_PATH) -> PortfolioState
     return PortfolioState(net_liq=net_liq, open_positions=int(row[0]), open_risk=float(row[1]))
 
 
+def existing_position_reason(reason: str) -> bool:
+    return reason == "existing open grouped strategy in symbol"
+
+
+def risk_decision_without_existing_position(decision: RiskDecision) -> RiskDecision:
+    reasons = [reason for reason in decision.reasons if not existing_position_reason(reason)]
+    return RiskDecision(allowed=not reasons, reasons=reasons, warnings=decision.warnings)
+
+
 def check_risk(candidate: StrategyCandidate, state: PortfolioState, settings: Settings) -> RiskDecision:
     reasons: list[str] = []
     warnings: list[str] = []
+    if candidate.underlying.upper() in {symbol.upper() for symbol in state.open_strategy_symbols}:
+        reasons.append("existing open grouped strategy in symbol")
     if state.health_status == "BLOCK NEW RISK":
         reasons.append("portfolio health blocks new risk")
     if candidate.quantity > settings.max_contracts:
@@ -1261,6 +1273,7 @@ async def live_portfolio_state(
         open_risk=round(defined_risk, 2),
         raw_option_legs=len(option_positions),
         grouped_strategies=len(strategies),
+        open_strategy_symbols=sorted({strategy.underlying.upper() for strategy in strategies}),
         undefined_risk_count=undefined_count,
         review_required_count=review_count,
         portfolio_delta=round(portfolio_delta, 1),
@@ -1333,6 +1346,7 @@ async def live_open_strategy_context(
         open_risk=round(defined_risk, 2),
         raw_option_legs=len(option_positions),
         grouped_strategies=len(strategies),
+        open_strategy_symbols=sorted({strategy.underlying.upper() for strategy in strategies}),
         undefined_risk_count=undefined_count,
         review_required_count=review_count,
         portfolio_delta=round(portfolio_delta, 1),
@@ -1768,7 +1782,7 @@ def select_auto_width_candidates(
     passing_by_strategy: dict[StrategyType, StrategyCandidate] = {}
     for candidate in sorted(candidates, key=lambda c: c.max_width):
         risk_decision = check_risk(candidate, state, settings)
-        quality = entry_quality(candidate, risk_decision)
+        quality = entry_quality(candidate, risk_decision_without_existing_position(risk_decision))
         if candidate.max_risk <= per_trade_risk_limit and quality.status != "BLOCK":
             current = passing_by_strategy.get(candidate.strategy)
             if current is None or candidate.max_width > current.max_width:
@@ -1872,6 +1886,9 @@ def print_candidate_panels(
     for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
         decision = check_risk(candidate, state, settings)
         quality = scored_entry_quality(candidate, decision, strict_liquidity)
+        status = watchlist_status(candidate, quality, decision)
+        if status == "SETUP-BLOCK" and any(existing_position_reason(reason) for reason in decision.reasons):
+            quality.liquidity_tags.append("[EXISTING-POSITION]")
         shorts = ", ".join(f"{l.role} {l.strike:g} {l.option_type[0].upper()}" for l in candidate.legs if l.quantity < 0)
         short_delta = candidate.short_strike_delta if candidate.short_strike_delta is not None else 0.0
         lines = [
@@ -1897,8 +1914,8 @@ def print_candidate_panels(
         console.print(
             Panel(
                 "\n".join(lines),
-                title=f"{quality.status} | {candidate.strategy.value}",
-                border_style=status_style(quality.status).replace("bold ", ""),
+                title=f"{status} | {candidate.strategy.value}",
+                border_style=status_style(status).replace("bold ", ""),
                 box=box.ROUNDED,
             )
         )
@@ -1955,6 +1972,25 @@ def sort_symbol_results(results: list[SymbolScanResult]) -> list[SymbolScanResul
     return sorted(results, key=lambda item: (result_rank(item.status), -(item.credit_to_width or 0), item.symbol))
 
 
+def existing_position_blocked(result: SymbolScanResult) -> bool:
+    return result.status == "SETUP-BLOCK" and "[EXISTING-POSITION]" in result.note
+
+
+def best_existing_position_blocked_setup(results: list[SymbolScanResult]) -> SymbolScanResult | None:
+    raw_setups = [result for result in results if result.candidate]
+    if not raw_setups:
+        return None
+    best_raw = min(raw_setups, key=lambda item: (-(item.credit_to_width or 0), item.symbol))
+    return best_raw if existing_position_blocked(best_raw) else None
+
+
+def best_actionable_setup(results: list[SymbolScanResult]) -> SymbolScanResult | None:
+    return next(
+        (result for result in sort_symbol_results(results) if result.status in {"PASS", "PASS-BUT-SKINNY"} and result.candidate),
+        None,
+    )
+
+
 def scored_entry_quality(candidate: StrategyCandidate, decision: RiskDecision, strict_liquidity: bool = False) -> EntryQuality:
     return liquidity_quality(candidate, entry_quality(candidate, decision), strict_liquidity)
 
@@ -2004,6 +2040,8 @@ def compact_tags(candidate: StrategyCandidate | None, quality: EntryQuality | No
         tags.append("[ACCT-SIZE]")
     if any(reason.startswith("delta exposure ") for reason in reasons):
         tags.append("[DELTA]")
+    if any(existing_position_reason(reason) for reason in reasons):
+        tags.append("[EXISTING-POSITION]")
     if candidate and candidate.credit_to_width < 0.15:
         tags.append("[LOW-CR]")
     if "minimum account required" in note:
@@ -2012,6 +2050,8 @@ def compact_tags(candidate: StrategyCandidate | None, quality: EntryQuality | No
 
 
 def watchlist_status(candidate: StrategyCandidate | None, quality: EntryQuality | None, decision: RiskDecision | None) -> str:
+    if decision and any(existing_position_reason(reason) for reason in decision.reasons):
+        return "SETUP-BLOCK"
     if quality and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
         return quality.status
     if quality and any(tag in quality.liquidity_tags for tag in {"[ILLIQUID]", "[BAD-FILL]"}):
@@ -2420,12 +2460,12 @@ def print_watchlist_expansions(results: list[SymbolScanResult], expand_all: bool
             if fallback:
                 console.print(watchlist_detail_panel(fallback, f"Setup Details: {fallback.symbol}"))
         return
-    selected = actionable[0] if actionable else next(
+    selected = best_actionable_setup(results) or next(
         (result for result in sorted_results if result.status == "PORTFOLIO-BLOCK" and result.candidate),
         None,
     )
     if selected:
-        title = "Best Actionable Setup" if selected in actionable else "Best Setup If Portfolio Risk Allowed"
+        title = "Best Actionable Setup" if selected.status in {"PASS", "PASS-BUT-SKINNY"} else "Best Setup If Portfolio Risk Allowed"
         console.print(watchlist_detail_panel(selected, title))
 
 
@@ -2492,7 +2532,8 @@ def print_watchlist_results(
         console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
     print_watchlist_expansions(results, expand_all)
     sorted_results = sort_symbol_results(results)
-    actionable = next((result for result in sorted_results if result.status in {"PASS", "PASS-BUT-SKINNY"}), None)
+    actionable = best_actionable_setup(results)
+    existing_position_block = best_existing_position_blocked_setup(results)
     portfolio_allowed = next(
         (
             result
@@ -2509,6 +2550,11 @@ def print_watchlist_results(
         and any(tag in result.note for tag in ["[ILLIQUID]", "[BAD-FILL]"])
     )
     footer_lines = [
+        (
+            f"Best setup blocked by existing position: {existing_position_block.symbol} {existing_position_block.strategy}"
+            if existing_position_block
+            else ""
+        ),
         f"Best actionable setup: {actionable.symbol} {actionable.strategy}" if actionable else "Best actionable setup: none",
         (
             f"Best setup if portfolio risk allowed: {portfolio_allowed.symbol} {portfolio_allowed.strategy}"
@@ -2518,6 +2564,7 @@ def print_watchlist_results(
         f"Main reason no trade passed: {main_no_trade_reason(results)}",
         f"Skipped due to liquidity: {skipped_liquidity}",
     ]
+    footer_lines = [line for line in footer_lines if line]
     console.print(Panel("\n".join(footer_lines), title="Next", border_style="green" if actionable else "yellow", box=box.ROUNDED))
     if data_status:
         print_data_quality(data_status)
