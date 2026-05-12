@@ -6,6 +6,7 @@ from journal import db as journal_db
 from journal.models import JournalTrade
 from journal.stats import group_stats, premium_capture, stat_block
 from tasty.watchlists import resolve_symbols
+import tasty_checklist as checklist_module
 
 from tasty_checklist import (
     ChainOption,
@@ -16,6 +17,7 @@ from tasty_checklist import (
     StrategyCandidate,
     StrategyType,
     AUTO_WIDTH_BLOCK_REASON,
+    _ivr_from_metric,
     best_actionable_setup,
     best_existing_position_blocked_setup,
     bucket_open_strategies,
@@ -23,6 +25,7 @@ from tasty_checklist import (
     build_candidates,
     candidate_breakevens,
     candidate_entry_guidance,
+    candidate_legs_line,
     candidate_management_guidance,
     candidate_side_lines,
     check_risk,
@@ -56,6 +59,7 @@ from tasty_checklist import (
     print_data_quality,
     print_candidate_panels,
     print_watchlist_results,
+    prefilter_symbols_by_ivr,
     print_monitor_plain,
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
@@ -64,6 +68,7 @@ from tasty_checklist import (
     parse_widths,
     select_auto_width_candidates,
     select_target_expiration,
+    scan_watchlist,
     smallest_available_candidate,
     sort_symbol_results,
     strategy_live_pnl,
@@ -157,6 +162,51 @@ def test_call_credit_spread_never_selects_put_long_leg():
     assert long_leg.option_type == "call"
     assert long_leg.occ_symbol == "SPY  260529C00715000"
     assert long_leg.strike == 715
+
+
+def test_iron_condor_display_includes_all_four_legs():
+    exp = date(2026, 5, 29)
+    candidate = StrategyCandidate(
+        strategy=StrategyType.IRON_CONDOR,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY P696", streamer_symbol=".P696", option_type="put", strike=696, expiration=exp, quantity=-1),
+            OptionLeg(role="long_put", occ_symbol="SPY P694", streamer_symbol=".P694", option_type="put", strike=694, expiration=exp, quantity=1),
+            OptionLeg(role="short_call", occ_symbol="SPY C762", streamer_symbol=".C762", option_type="call", strike=762, expiration=exp, quantity=-1),
+            OptionLeg(role="long_call", occ_symbol="SPY C764", streamer_symbol=".C764", option_type="call", strike=764, expiration=exp, quantity=1),
+        ],
+    )
+
+    assert candidate_legs_line(candidate) == "legs: sell 696P / buy 694P / sell 762C / buy 764C"
+
+
+def test_put_and_call_spread_display_includes_both_legs():
+    exp = date(2026, 5, 29)
+    put_spread = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY P696", streamer_symbol=".P696", option_type="put", strike=696, expiration=exp, quantity=-1),
+            OptionLeg(role="long_put", occ_symbol="SPY P694", streamer_symbol=".P694", option_type="put", strike=694, expiration=exp, quantity=1),
+        ],
+    )
+    call_spread = StrategyCandidate(
+        strategy=StrategyType.CALL_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_call", occ_symbol="SPY C762", streamer_symbol=".C762", option_type="call", strike=762, expiration=exp, quantity=-1),
+            OptionLeg(role="long_call", occ_symbol="SPY C764", streamer_symbol=".C764", option_type="call", strike=764, expiration=exp, quantity=1),
+        ],
+    )
+
+    assert candidate_legs_line(put_spread) == "legs: sell 696P / buy 694P"
+    assert candidate_legs_line(call_spread) == "legs: sell 762C / buy 764C"
 
 
 def test_malformed_mixed_type_spread_is_rejected():
@@ -747,6 +797,114 @@ def test_limited_symbols_reports_truncation_and_zero_unlimited():
     assert message == "Watchlist has 30 symbols; scanning first 25 due to --max-symbols 25"
     assert len(unlimited) == 30
     assert unlimited_message == "Watchlist has 30 symbols; scanning all 30 (--max-symbols 0)"
+
+
+def test_watchlist_ivr_prefilter_skips_symbols_below_min_before_scan():
+    passed, skipped = prefilter_symbols_by_ivr(
+        ["LOW", "HIGH"],
+        {"LOW": 12.0, "HIGH": 31.0},
+        min_ivr=20,
+        include_no_ivr=False,
+    )
+
+    assert passed == ["HIGH"]
+    assert [result.symbol for result in skipped] == ["LOW"]
+    assert skipped[0].note.startswith("[LOW-IVR]")
+
+
+def test_ivr_metric_fraction_is_reported_on_percent_scale():
+    metric = SimpleNamespace(tw_implied_volatility_index_rank=0.36)
+
+    assert _ivr_from_metric(metric) == 36
+
+
+def test_low_ivr_symbols_are_not_sent_to_full_scan():
+    symbols = ["LOW", "HIGH"]
+    passed, skipped = prefilter_symbols_by_ivr(
+        symbols,
+        {"LOW": 10.0, "HIGH": 35.0},
+        min_ivr=20,
+        include_no_ivr=False,
+    )
+    scanned_symbols = list(passed)
+
+    assert "LOW" not in scanned_symbols
+    assert scanned_symbols == ["HIGH"]
+    assert skipped[0].symbol == "LOW"
+
+
+def test_watchlist_prefilter_does_not_scan_low_ivr_symbols(monkeypatch, capsys):
+    scanned: list[str] = []
+
+    async def fake_collect_ivrs(session, symbols):
+        return {"LOW": 10.0, "HIGH": 35.0}
+
+    async def fake_live_portfolio_state(session, settings, account, quote_timeout):
+        return PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+
+    async def fake_evaluate_symbol_scan(session, symbol, *args, **kwargs):
+        scanned.append(symbol)
+        return SymbolScanResult(symbol=symbol, status="PASS", strategy="iron-condor", ivr=35.0)
+
+    monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
+    monkeypatch.setattr(checklist_module, "collect_ivrs", fake_collect_ivrs)
+    monkeypatch.setattr(checklist_module, "live_portfolio_state", fake_live_portfolio_state)
+    monkeypatch.setattr(checklist_module, "evaluate_symbol_scan", fake_evaluate_symbol_scan)
+    args = SimpleNamespace(
+        symbols=["LOW", "HIGH"],
+        watchlist=None,
+        max_symbols=0,
+        debug=False,
+        account=None,
+        quote_timeout=0,
+        dte_min=35,
+        dte_max=55,
+        target_dte=45,
+        expiration_cycle="monthly",
+        width="auto",
+        target_delta=0.20,
+        greeks_timeout=0,
+        strict_liquidity=False,
+        hide_blocked=False,
+        include_blocked=False,
+        expand_all=False,
+        min_ivr=20,
+        preferred_ivr=30,
+        show_ivr=True,
+        include_no_ivr=False,
+    )
+
+    asyncio.run(scan_watchlist(args))
+
+    assert scanned == ["HIGH"]
+    assert "LOW" not in scanned
+    assert "IVR filter >= 20 removed 1" in capsys.readouterr().out
+
+
+def test_missing_ivr_symbols_are_skipped_by_default():
+    passed, skipped = prefilter_symbols_by_ivr(["NOIVR"], {"NOIVR": None}, min_ivr=20, include_no_ivr=False)
+
+    assert passed == []
+    assert skipped[0].note == "[NO-IVR]"
+
+
+def test_include_no_ivr_allows_missing_ivr_symbols_through():
+    passed, skipped = prefilter_symbols_by_ivr(["NOIVR"], {"NOIVR": None}, min_ivr=20, include_no_ivr=True)
+
+    assert passed == ["NOIVR"]
+    assert skipped == []
+
+
+def test_min_ivr_zero_disables_ivr_filtering():
+    passed, skipped = prefilter_symbols_by_ivr(
+        ["LOW", "NOIVR"],
+        {"LOW": 1.0, "NOIVR": None},
+        min_ivr=0,
+        include_no_ivr=False,
+    )
+
+    assert passed == ["LOW", "NOIVR"]
+    assert skipped == []
 
 
 def option_with_expiration_type(expiration_type: str | None):

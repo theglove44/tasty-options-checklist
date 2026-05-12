@@ -36,6 +36,8 @@ DTE_BUCKET_LABELS = ["0DTE", "1-7 DTE", "8-30 DTE", "31+ DTE"]
 DEFAULT_TARGET_DTE = 45
 DEFAULT_DTE_MIN = 35
 DEFAULT_DTE_MAX = 55
+DEFAULT_MIN_IVR = 20.0
+DEFAULT_PREFERRED_IVR = 30.0
 ExpirationCycle = Literal["monthly", "weekly", "any"]
 console = Console()
 
@@ -237,6 +239,7 @@ class SymbolScanResult(BaseModel):
     symbol: str
     status: str
     strategy: str = ""
+    ivr: float | None = None
     credit_to_width: float = 0.0
     max_risk: float | None = None
     fill_quality: str = ""
@@ -1593,12 +1596,73 @@ def _float_or_none(value: Any) -> float | None:
     try:
         if isinstance(value, Decimal):
             value = float(value)
+        if isinstance(value, str):
+            value = value.strip().rstrip("%")
         result = float(value)
         if result != result:
             return None
         return result
     except (TypeError, ValueError):
         return None
+
+
+def _ivr_from_metric(metric: Any) -> float | None:
+    for attr in ("tw_implied_volatility_index_rank", "tos_implied_volatility_index_rank", "implied_volatility_index_rank"):
+        value = getattr(metric, attr, None)
+        parsed = _float_or_none(value)
+        if parsed is not None:
+            if 0 <= parsed <= 1:
+                parsed *= 100
+            return round(parsed, 2)
+    return None
+
+
+async def collect_ivrs(session: Any, symbols: list[str]) -> dict[str, float | None]:
+    from tastytrade.metrics import get_market_metrics
+
+    ivrs = {symbol.upper(): None for symbol in symbols}
+    if not symbols:
+        return ivrs
+    try:
+        metrics = await unwrap_sdk(get_market_metrics(session, symbols))
+    except Exception:
+        return ivrs
+    for metric in metrics:
+        symbol = str(getattr(metric, "symbol", "")).upper()
+        if symbol:
+            ivrs[symbol] = _ivr_from_metric(metric)
+    return ivrs
+
+
+def passes_ivr_filter(ivr: float | None, min_ivr: float, include_no_ivr: bool) -> bool:
+    if min_ivr <= 0:
+        return True
+    if ivr is None:
+        return include_no_ivr
+    return ivr >= min_ivr
+
+
+def ivr_skip_result(symbol: str, ivr: float | None, min_ivr: float) -> SymbolScanResult:
+    if ivr is None:
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", ivr=None, note="[NO-IVR]")
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", ivr=ivr, note=f"[LOW-IVR] IVR {ivr:g} < {min_ivr:g}")
+
+
+def prefilter_symbols_by_ivr(
+    symbols: list[str],
+    ivrs: dict[str, float | None],
+    min_ivr: float,
+    include_no_ivr: bool,
+) -> tuple[list[str], list[SymbolScanResult]]:
+    passing: list[str] = []
+    skipped: list[SymbolScanResult] = []
+    for symbol in symbols:
+        ivr = ivrs.get(symbol.upper())
+        if passes_ivr_filter(ivr, min_ivr, include_no_ivr):
+            passing.append(symbol)
+        else:
+            skipped.append(ivr_skip_result(symbol, ivr, min_ivr))
+    return passing, skipped
 
 
 def nearest(options: list[ChainOption], target: float, greeks: dict[str, float]) -> ChainOption | None:
@@ -1897,6 +1961,7 @@ def print_candidate_panels(
                 f"({candidate.dte} DTE{f', target {target_dte}' if target_dte is not None else ''}"
                 f"{f', {expiration_cycle}' if expiration_cycle else ''})"
             ),
+            candidate_legs_line(candidate),
             (
                 f"credit ${candidate.credit_mid:.2f} | risk ${candidate.max_risk:,.0f} | "
                 f"cr/w {candidate.credit_to_width:.1%} | cr/risk {candidate.credit_to_max_risk:.1%} | "
@@ -1969,7 +2034,18 @@ def monitor_result_rank(status: str) -> int:
 
 
 def sort_symbol_results(results: list[SymbolScanResult]) -> list[SymbolScanResult]:
-    return sorted(results, key=lambda item: (result_rank(item.status), -(item.credit_to_width or 0), item.symbol))
+    fill_rank = {"EXCELLENT": 0, "GOOD": 1, "CAUTION": 2, "POOR": 3, "UNKNOWN": 4}
+    return sorted(
+        results,
+        key=lambda item: (
+            result_rank(item.status),
+            -(item.ivr if item.ivr is not None else -1),
+            fill_rank.get(item.fill_quality, 5),
+            -(item.credit_to_width or 0),
+            item.max_risk if item.max_risk is not None else float("inf"),
+            item.symbol,
+        ),
+    )
 
 
 def existing_position_blocked(result: SymbolScanResult) -> bool:
@@ -2177,6 +2253,7 @@ def print_monitor_plain(rows: list[MonitorRow], state: PortfolioState, settings:
             for detail in row.details:
                 print(f"- {row.symbol} {row.status}: {detail}")
             if include_legs:
+                print(f"  {position_legs_line(row.legs)}")
                 for leg in row.legs:
                     print(f"  leg: {leg.quantity:+d} {leg.strike:g}{leg.option_type[0].upper()} {leg.symbol}")
     print()
@@ -2239,6 +2316,7 @@ def print_monitor_rich(rows: list[MonitorRow], state: PortfolioState, settings: 
             for detail in row.details:
                 detail_lines.append(f"- {row.symbol} {row.status}: {detail}")
             if include_legs:
+                detail_lines.append(f"  {position_legs_line(row.legs)}")
                 for leg in row.legs:
                     detail_lines.append(f"  leg: {leg.quantity:+d} {leg.strike:g}{leg.option_type[0].upper()} {leg.symbol}")
         console.print(Panel("\n".join(detail_lines), title="Details", border_style="blue", box=box.ROUNDED))
@@ -2260,6 +2338,7 @@ async def evaluate_symbol_scan(
     quote_timeout: float,
     data_status: MarketDataStatus | None = None,
     strict_liquidity: bool = False,
+    ivr: float | None = None,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -2271,6 +2350,7 @@ async def evaluate_symbol_scan(
             symbol=symbol,
             status="NO-TRADE",
             note=f"chain unavailable: {type(exc).__name__}",
+            ivr=ivr,
             target_dte=target_dte,
             expiration_cycle=expiration_cycle,
         )
@@ -2280,17 +2360,17 @@ async def evaluate_symbol_scan(
     if not selected_expiration:
         note = f"{cycle_no_exp_tag(expiration_cycle)} no {cycle_expiration_label(expiration_cycle)} in {dte_min}-{dte_max} DTE window"
         note += nearest_expiration_summary(chain, today, expiration_cycle)
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, target_dte=target_dte, expiration_cycle=expiration_cycle)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=expiration_cycle)
 
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
     options = normalize_chain(chain, expiration)
     if not options:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
     greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout, data_status)
     if not greeks:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
     auto_width, widths = parse_widths(width_arg)
     preview: list[StrategyCandidate] = []
@@ -2313,6 +2393,7 @@ async def evaluate_symbol_scan(
             symbol=symbol,
             status=status,
             strategy=candidate.strategy.value,
+            ivr=ivr,
             credit_to_width=candidate.credit_to_width,
             max_risk=candidate.max_risk,
             fill_quality=quality.fill_quality,
@@ -2330,6 +2411,7 @@ async def evaluate_symbol_scan(
             symbol=symbol,
             status="NO-TRADE",
             note=f"[ACCT-SIZE] min acct ${minimum_account_size_for(smallest, settings):,.0f}",
+            ivr=ivr,
             max_risk=smallest.max_risk,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
@@ -2338,7 +2420,7 @@ async def evaluate_symbol_scan(
         not data_status.dxlink_quotes_available or not data_status.dxlink_greeks_available
     )
     note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
-    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
 
 async def list_watchlists_command() -> None:
@@ -2389,6 +2471,40 @@ def candidate_side_lines(candidate: StrategyCandidate) -> list[str]:
     return lines
 
 
+def leg_action_text(leg: OptionLeg | PositionLeg) -> str:
+    return "sell" if leg.quantity < 0 else "buy"
+
+
+def formatted_leg(leg: OptionLeg | PositionLeg) -> str:
+    return f"{leg_action_text(leg)} {leg.strike:g}{leg.option_type[0].upper()}"
+
+
+def ordered_option_legs(legs: list[OptionLeg]) -> list[OptionLeg]:
+    role_order = {"short_put": 0, "long_put": 1, "short_call": 2, "long_call": 3}
+    return sorted(legs, key=lambda leg: (role_order.get(leg.role, 99), leg.option_type, leg.strike, leg.quantity))
+
+
+def candidate_legs_line(candidate: StrategyCandidate) -> str:
+    return "legs: " + " / ".join(formatted_leg(leg) for leg in ordered_option_legs(candidate.legs))
+
+
+def ordered_position_legs(legs: list[PositionLeg]) -> list[PositionLeg]:
+    return sorted(
+        legs,
+        key=lambda leg: (
+            0 if leg.option_type == "put" and leg.quantity < 0 else
+            1 if leg.option_type == "put" else
+            2 if leg.option_type == "call" and leg.quantity < 0 else
+            3,
+            leg.strike,
+        ),
+    )
+
+
+def position_legs_line(legs: list[PositionLeg]) -> str:
+    return "legs: " + " / ".join(formatted_leg(leg) for leg in ordered_position_legs(legs))
+
+
 def candidate_breakevens(candidate: StrategyCandidate) -> str:
     short_puts = [leg.strike for leg in candidate.legs if leg.option_type == "put" and leg.quantity < 0]
     short_calls = [leg.strike for leg in candidate.legs if leg.option_type == "call" and leg.quantity < 0]
@@ -2435,6 +2551,7 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
     expiry_line += ")"
     lines = [
         f"{candidate.underlying} {candidate.strategy.value} {expiry_line}",
+        candidate_legs_line(candidate),
         f"short: {short_legs}",
         f"long: {long_legs}",
         *candidate_side_lines(candidate),
@@ -2513,6 +2630,7 @@ def print_watchlist_results(
     table.add_column("Symbol", style="bold")
     table.add_column("Status")
     table.add_column("Strategy")
+    table.add_column("IVR", justify="right")
     table.add_column("Fill")
     table.add_column("Cr/W", justify="right")
     table.add_column("Risk", justify="right")
@@ -2522,6 +2640,7 @@ def print_watchlist_results(
             result.symbol,
             Text(result.status, style=status_style(result.status)),
             result.strategy,
+            f"{result.ivr:g}" if result.ivr is not None else "",
             result.fill_quality,
             f"{result.credit_to_width:.0%}" if result.credit_to_width else "",
             f"${result.max_risk:,.0f}" if result.max_risk is not None else "",
@@ -2549,6 +2668,7 @@ def print_watchlist_results(
         if result.status == "SETUP-BLOCK"
         and any(tag in result.note for tag in ["[ILLIQUID]", "[BAD-FILL]"])
     )
+    skipped_ivr = sum(1 for result in results if result.status == "NO-TRADE" and any(tag in result.note for tag in ["[LOW-IVR]", "[NO-IVR]"]))
     footer_lines = [
         (
             f"Best setup blocked by existing position: {existing_position_block.symbol} {existing_position_block.strategy}"
@@ -2562,6 +2682,7 @@ def print_watchlist_results(
             else "Best setup if portfolio risk allowed: none"
         ),
         f"Main reason no trade passed: {main_no_trade_reason(results)}",
+        f"Skipped due to IVR: {skipped_ivr}",
         f"Skipped due to liquidity: {skipped_liquidity}",
     ]
     footer_lines = [line for line in footer_lines if line]
@@ -2592,12 +2713,31 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     if not symbols:
         console.print(Panel("No symbols supplied or found.", border_style="yellow"))
         return
+    total_symbols = len(symbols)
     symbols, limit_message = limited_symbols(symbols, args.max_symbols)
     data_status = MarketDataStatus(debug=args.debug)
-    state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
     results: list[SymbolScanResult] = []
     console.print(f"[dim]{limit_message}[/dim]")
-    for symbol in symbols:
+    ivrs = await collect_ivrs(session, symbols)
+    passing_symbols, skipped_ivr_results = prefilter_symbols_by_ivr(
+        symbols,
+        ivrs,
+        args.min_ivr,
+        args.include_no_ivr,
+    )
+    results.extend(skipped_ivr_results)
+    removed_count = len(skipped_ivr_results)
+    console.print(f"[dim]Watchlist has {total_symbols} symbols[/dim]")
+    console.print(f"[dim]IVR filter >= {args.min_ivr:g} removed {removed_count}[/dim]")
+    console.print(f"[dim]Scanning {len(passing_symbols)} symbols after pre-filter[/dim]")
+    state = (
+        await live_portfolio_state(session, settings, args.account, args.quote_timeout)
+        if passing_symbols
+        else classify_portfolio_health(open_portfolio_state(settings.fallback_net_liq), settings)
+    )
+    if not passing_symbols and removed_count:
+        console.print(Panel("No symbols passed IVR filter.", border_style="yellow"))
+    for symbol in passing_symbols:
         results.append(
             await evaluate_symbol_scan(
                 session,
@@ -2614,6 +2754,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                 args.quote_timeout,
                 data_status,
                 args.strict_liquidity,
+                ivrs.get(symbol.upper()),
             )
         )
     print_watchlist_results(
@@ -2622,7 +2763,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         settings,
         results,
         args.hide_blocked and not args.include_blocked,
-        data_status,
+        data_status if passing_symbols else None,
         args.expand_all,
         args.strict_liquidity,
     )
@@ -2634,6 +2775,7 @@ async def scan(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
     chain = await unwrap_sdk(get_option_chain(session, args.symbol.upper()))
+    symbol_ivr = (await collect_ivrs(session, [args.symbol.upper()])).get(args.symbol.upper())
     today = date.today()
     selected_expiration = select_target_expiration(chain, today, args.dte_min, args.dte_max, args.target_dte, args.expiration_cycle)
     if not selected_expiration:
@@ -2661,6 +2803,8 @@ async def scan(args: argparse.Namespace) -> None:
             border_style="cyan",
         )
     )
+    if args.show_ivr or symbol_ivr is not None:
+        console.print(f"[dim]IVR: {symbol_ivr:g}[/dim]" if symbol_ivr is not None else "[dim]IVR: unavailable[/dim]")
     console.print(f"[dim]Collecting DXLink greeks for {len(options)} contracts...[/dim]")
     greeks = await collect_greeks(session, [o.streamer_symbol for o in options], args.greeks_timeout)
     if not greeks:
@@ -2687,6 +2831,7 @@ async def scan(args: argparse.Namespace) -> None:
         candidates.extend(
             build_candidates(args.symbol.upper(), expiration, dte, options, greeks, quotes, width, args.target_delta)
         )
+    # Single-symbol scans show IVR context but do not pre-filter out candidates.
     smallest_candidate = smallest_available_candidate(candidates)
     if auto_width:
         candidates = select_auto_width_candidates(candidates, state, settings)
@@ -3047,11 +3192,20 @@ def env_int(name: str, default: int) -> int:
     return int(value)
 
 
+def env_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return float(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     load_dotenv()
     default_target_dte = env_int("TARGET_DTE", DEFAULT_TARGET_DTE)
     default_dte_min = env_int("DTE_MIN", DEFAULT_DTE_MIN)
     default_dte_max = env_int("DTE_MAX", DEFAULT_DTE_MAX)
+    default_min_ivr = env_float("MIN_IVR", DEFAULT_MIN_IVR)
+    default_preferred_ivr = env_float("PREFERRED_IVR", DEFAULT_PREFERRED_IVR)
     parser = argparse.ArgumentParser(description="Disciplined terminal checklist for defined-risk premium selling.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -3066,6 +3220,10 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
     scan_p.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
     scan_p.add_argument("--target-delta", type=float, default=0.20)
+    scan_p.add_argument("--min-ivr", type=float, default=default_min_ivr)
+    scan_p.add_argument("--preferred-ivr", type=float, default=default_preferred_ivr)
+    scan_p.add_argument("--show-ivr", action="store_true")
+    scan_p.add_argument("--include-no-ivr", action="store_true")
     scan_p.add_argument("--greeks-timeout", type=float, default=8)
     scan_p.add_argument("--quote-timeout", type=float, default=5)
     scan_p.add_argument("--net-liq", type=float)
@@ -3084,6 +3242,10 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
     watch_scan.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
     watch_scan.add_argument("--target-delta", type=float, default=0.20)
+    watch_scan.add_argument("--min-ivr", type=float, default=default_min_ivr)
+    watch_scan.add_argument("--preferred-ivr", type=float, default=default_preferred_ivr)
+    watch_scan.add_argument("--show-ivr", action="store_true")
+    watch_scan.add_argument("--include-no-ivr", action="store_true")
     watch_scan.add_argument("--greeks-timeout", type=float, default=6)
     watch_scan.add_argument("--quote-timeout", type=float, default=4)
     watch_scan.add_argument("--account")
