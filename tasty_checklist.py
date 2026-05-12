@@ -12,7 +12,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, computed_field
@@ -33,6 +33,10 @@ CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
 DTE_BUCKET_LABELS = ["0DTE", "1-7 DTE", "8-30 DTE", "31+ DTE"]
+DEFAULT_TARGET_DTE = 45
+DEFAULT_DTE_MIN = 35
+DEFAULT_DTE_MAX = 55
+ExpirationCycle = Literal["monthly", "weekly", "any"]
 console = Console()
 
 
@@ -239,6 +243,23 @@ class SymbolScanResult(BaseModel):
     candidate: StrategyCandidate | None = None
     quality: EntryQuality | None = None
     decision: RiskDecision | None = None
+    target_dte: int | None = None
+    expiration_cycle: str = ""
+
+
+@dataclass(frozen=True)
+class ExpirationSelection:
+    expiration: date
+    dte: int
+    target_dte: int
+    cycle: str
+
+
+@dataclass(frozen=True)
+class ExpirationInfo:
+    expiration: date
+    cycle: str
+    metadata_cycle: str | None = None
 
 
 class MarketDataStatus(BaseModel):
@@ -1348,6 +1369,126 @@ def normalize_chain(chain: Any, expiration: date) -> list[ChainOption]:
     return normalized
 
 
+def third_friday(year: int, month: int) -> date:
+    day = date(year, month, 1)
+    while day.weekday() != 4:
+        day = day.replace(day=day.day + 1)
+    return day.replace(day=day.day + 14)
+
+
+def is_fallback_monthly_expiration(expiration: date) -> bool:
+    standard = third_friday(expiration.year, expiration.month)
+    return expiration in {standard, standard.replace(day=standard.day - 1)}
+
+
+def expiration_metadata_value(option: Any, name: str) -> Any:
+    if isinstance(option, dict):
+        return option.get(name) or option.get(name.replace("_", "-"))
+    return getattr(option, name, None)
+
+
+def normalize_expiration_cycle(value: Any) -> str | None:
+    if value is None:
+        return None
+    normalized = str(value).strip().lower().replace("_", "-")
+    if normalized in {"regular", "monthly", "monthlies", "monthly-expiration"}:
+        return "monthly"
+    if normalized in {"weekly", "weeklys", "weekly-expiration"}:
+        return "weekly"
+    return None
+
+
+def infer_expiration_infos(chain: Any) -> list[ExpirationInfo]:
+    if not isinstance(chain, dict):
+        return []
+    infos: list[ExpirationInfo] = []
+    for expiration, options in chain.items():
+        if not isinstance(expiration, date):
+            continue
+        metadata_cycle = None
+        for option in options or []:
+            for field_name in ("expiration_type", "option_chain_type"):
+                metadata_cycle = normalize_expiration_cycle(expiration_metadata_value(option, field_name))
+                if metadata_cycle:
+                    break
+            if metadata_cycle:
+                break
+        cycle = metadata_cycle or ("monthly" if is_fallback_monthly_expiration(expiration) else "weekly")
+        infos.append(ExpirationInfo(expiration=expiration, cycle=cycle, metadata_cycle=metadata_cycle))
+    return infos
+
+
+def cycle_no_exp_tag(expiration_cycle: ExpirationCycle) -> str:
+    return {
+        "monthly": "[NO-MONTHLY-EXP]",
+        "weekly": "[NO-WEEKLY-EXP]",
+        "any": "[NO-EXP]",
+    }[expiration_cycle]
+
+
+def cycle_expiration_label(expiration_cycle: ExpirationCycle) -> str:
+    return "expiration" if expiration_cycle == "any" else f"{expiration_cycle} expiration"
+
+
+def select_target_expiration(
+    chain_or_expirations: Any,
+    today: date,
+    dte_min: int,
+    dte_max: int,
+    target_dte: int,
+    expiration_cycle: ExpirationCycle = "any",
+) -> ExpirationSelection | None:
+    if isinstance(chain_or_expirations, dict):
+        expiration_infos = infer_expiration_infos(chain_or_expirations)
+    else:
+        expiration_infos = [
+            ExpirationInfo(
+                expiration=expiration,
+                cycle="monthly" if is_fallback_monthly_expiration(expiration) else "weekly",
+            )
+            for expiration in chain_or_expirations
+            if isinstance(expiration, date)
+        ]
+    in_range = [
+        ExpirationSelection(
+            expiration=info.expiration,
+            dte=(info.expiration - today).days,
+            target_dte=target_dte,
+            cycle=info.cycle,
+        )
+        for info in expiration_infos
+        if (expiration_cycle == "any" or info.cycle == expiration_cycle)
+        and dte_min <= (info.expiration - today).days <= dte_max
+    ]
+    if not in_range:
+        return None
+    return min(in_range, key=lambda selection: (abs(selection.dte - target_dte), selection.expiration))
+
+
+def nearest_expiration_summary(chain_or_expirations: Any, today: date, expiration_cycle: ExpirationCycle = "any") -> str:
+    if isinstance(chain_or_expirations, dict):
+        expiration_infos = infer_expiration_infos(chain_or_expirations)
+    else:
+        expiration_infos = [
+            ExpirationInfo(
+                expiration=expiration,
+                cycle="monthly" if is_fallback_monthly_expiration(expiration) else "weekly",
+            )
+            for expiration in chain_or_expirations
+            if isinstance(expiration, date)
+        ]
+    future_expirations = [
+        info.expiration
+        for info in expiration_infos
+        if (expiration_cycle == "any" or info.cycle == expiration_cycle) and (info.expiration - today).days >= 0
+    ]
+    if not future_expirations:
+        return ""
+    nearest = min(future_expirations, key=lambda expiration: (expiration - today).days)
+    cycle_text = "" if expiration_cycle == "any" else f" {expiration_cycle}"
+    return f"; nearest{cycle_text} expiry: {nearest.isoformat()} ({(nearest - today).days} DTE)"
+
+
 async def collect_greeks(session: Any, symbols: list[str], timeout: float, data_status: MarketDataStatus | None = None) -> dict[str, float]:
     points = await collect_greek_points(session, symbols, timeout, data_status)
     return {symbol: point.delta for symbol, point in points.items()}
@@ -1626,7 +1767,9 @@ def select_auto_width_candidates(
     per_trade_risk_limit = state.net_liq * settings.max_trade_risk_pct
     passing_by_strategy: dict[StrategyType, StrategyCandidate] = {}
     for candidate in sorted(candidates, key=lambda c: c.max_width):
-        if candidate.max_risk <= per_trade_risk_limit:
+        risk_decision = check_risk(candidate, state, settings)
+        quality = entry_quality(candidate, risk_decision)
+        if candidate.max_risk <= per_trade_risk_limit and quality.status != "BLOCK":
             current = passing_by_strategy.get(candidate.strategy)
             if current is None or candidate.max_width > current.max_width:
                 passing_by_strategy[candidate.strategy] = candidate
@@ -1722,6 +1865,8 @@ def print_candidate_panels(
     state: PortfolioState,
     settings: Settings,
     strict_liquidity: bool = False,
+    target_dte: int | None = None,
+    expiration_cycle: str = "",
 ) -> None:
     console.print(Text("Candidates", style="bold"))
     for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
@@ -1730,6 +1875,11 @@ def print_candidate_panels(
         shorts = ", ".join(f"{l.role} {l.strike:g} {l.option_type[0].upper()}" for l in candidate.legs if l.quantity < 0)
         short_delta = candidate.short_strike_delta if candidate.short_strike_delta is not None else 0.0
         lines = [
+            (
+                f"expiry {candidate.expiration.isoformat()} "
+                f"({candidate.dte} DTE{f', target {target_dte}' if target_dte is not None else ''}"
+                f"{f', {expiration_cycle}' if expiration_cycle else ''})"
+            ),
             (
                 f"credit ${candidate.credit_mid:.2f} | risk ${candidate.max_risk:,.0f} | "
                 f"cr/w {candidate.credit_to_width:.1%} | cr/risk {candidate.credit_to_max_risk:.1%} | "
@@ -2062,6 +2212,8 @@ async def evaluate_symbol_scan(
     settings: Settings,
     dte_min: int,
     dte_max: int,
+    target_dte: int,
+    expiration_cycle: ExpirationCycle,
     width_arg: str,
     target_delta: float,
     greeks_timeout: float,
@@ -2075,22 +2227,30 @@ async def evaluate_symbol_scan(
     try:
         chain = await unwrap_sdk(get_option_chain(session, symbol))
     except Exception as exc:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=f"chain unavailable: {type(exc).__name__}")
+        return SymbolScanResult(
+            symbol=symbol,
+            status="NO-TRADE",
+            note=f"chain unavailable: {type(exc).__name__}",
+            target_dte=target_dte,
+            expiration_cycle=expiration_cycle,
+        )
 
     today = date.today()
-    expirations = sorted(exp for exp in chain.keys() if dte_min <= (exp - today).days <= dte_max)
-    if not expirations:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no expiration in DTE window")
+    selected_expiration = select_target_expiration(chain, today, dte_min, dte_max, target_dte, expiration_cycle)
+    if not selected_expiration:
+        note = f"{cycle_no_exp_tag(expiration_cycle)} no {cycle_expiration_label(expiration_cycle)} in {dte_min}-{dte_max} DTE window"
+        note += nearest_expiration_summary(chain, today, expiration_cycle)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, target_dte=target_dte, expiration_cycle=expiration_cycle)
 
-    expiration = expirations[0]
-    dte = (expiration - today).days
+    expiration = selected_expiration.expiration
+    dte = selected_expiration.dte
     options = normalize_chain(chain, expiration)
     if not options:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
     greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout, data_status)
     if not greeks:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks")
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
     auto_width, widths = parse_widths(width_arg)
     preview: list[StrategyCandidate] = []
@@ -2120,6 +2280,8 @@ async def evaluate_symbol_scan(
             candidate=candidate,
             quality=quality,
             decision=decision,
+            target_dte=target_dte,
+            expiration_cycle=selected_expiration.cycle,
         )
 
     smallest = smallest_available_candidate(all_candidates)
@@ -2129,12 +2291,14 @@ async def evaluate_symbol_scan(
             status="NO-TRADE",
             note=f"[ACCT-SIZE] min acct ${minimum_account_size_for(smallest, settings):,.0f}",
             max_risk=smallest.max_risk,
+            target_dte=target_dte,
+            expiration_cycle=selected_expiration.cycle,
         )
     no_market_data = data_status and (
         not data_status.dxlink_quotes_available or not data_status.dxlink_greeks_available
     )
     note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
-    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note)
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
 
 async def list_watchlists_command() -> None:
@@ -2223,8 +2387,14 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
     long_legs = ", ".join(
         f"{leg.strike:g}{leg.option_type[0].upper()}" for leg in candidate.legs if leg.quantity > 0
     )
+    expiry_line = f"expiry {candidate.expiration.isoformat()} ({candidate.dte} DTE"
+    if result.target_dte is not None:
+        expiry_line += f", target {result.target_dte}"
+    if result.expiration_cycle:
+        expiry_line += f", {result.expiration_cycle}"
+    expiry_line += ")"
     lines = [
-        f"{candidate.underlying} {candidate.strategy.value} exp {candidate.expiration.isoformat()} ({candidate.dte} DTE)",
+        f"{candidate.underlying} {candidate.strategy.value} {expiry_line}",
         f"short: {short_legs}",
         f"long: {long_legs}",
         *candidate_side_lines(candidate),
@@ -2389,6 +2559,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                 settings,
                 args.dte_min,
                 args.dte_max,
+                args.target_dte,
+                args.expiration_cycle,
                 args.width,
                 args.target_delta,
                 args.greeks_timeout,
@@ -2416,21 +2588,32 @@ async def scan(args: argparse.Namespace) -> None:
     session = make_session(settings)
     chain = await unwrap_sdk(get_option_chain(session, args.symbol.upper()))
     today = date.today()
-    expirations = sorted(
-        exp for exp in chain.keys() if args.dte_min <= (exp - today).days <= args.dte_max
-    )
-    if not expirations:
-        console.print(Panel("No expirations match the requested DTE window.", border_style="yellow"))
+    selected_expiration = select_target_expiration(chain, today, args.dte_min, args.dte_max, args.target_dte, args.expiration_cycle)
+    if not selected_expiration:
+        lines = [
+            f"NO TRADE {cycle_no_exp_tag(args.expiration_cycle)}",
+            f"No {cycle_expiration_label(args.expiration_cycle)}s match the requested {args.dte_min}-{args.dte_max} DTE window.",
+        ]
+        nearest = nearest_expiration_summary(chain, today, args.expiration_cycle).lstrip("; ")
+        if nearest:
+            lines.append(nearest)
+        console.print(Panel("\n".join(lines), border_style="yellow"))
         return
 
-    expiration = expirations[0]
-    dte = (expiration - today).days
+    expiration = selected_expiration.expiration
+    dte = selected_expiration.dte
     options = normalize_chain(chain, expiration)
     if not options:
         console.print(Panel("No option contracts returned for that expiration.", border_style="yellow"))
         return
 
-    console.print(Panel(f"{args.symbol.upper()} {expiration.isoformat()} ({dte} DTE)", title="Checklist Scan", border_style="cyan"))
+    console.print(
+        Panel(
+            f"{args.symbol.upper()} expiry {expiration.isoformat()} ({dte} DTE, target {args.target_dte}, {selected_expiration.cycle})",
+            title="Checklist Scan",
+            border_style="cyan",
+        )
+    )
     console.print(f"[dim]Collecting DXLink greeks for {len(options)} contracts...[/dim]")
     greeks = await collect_greeks(session, [o.streamer_symbol for o in options], args.greeks_timeout)
     if not greeks:
@@ -2464,12 +2647,12 @@ async def scan(args: argparse.Namespace) -> None:
     account_line = f"net liq ${state.net_liq:,.0f} | open risk ${state.open_risk:,.0f} | open positions {state.open_positions}"
     if auto_width:
         max_trade_risk = state.net_liq * settings.max_trade_risk_pct
-        account_line += f"\nwidth mode auto ({', '.join(f'{w:g}' for w in widths)}) | per-trade risk limit ${max_trade_risk:,.0f}"
+        account_line += f"\nWidth mode: auto ({', '.join(f'{w:g}' for w in widths)}) | per-trade risk limit ${max_trade_risk:,.0f}"
     else:
         max_trade_risk = state.net_liq * settings.max_trade_risk_pct
     console.print(Panel(account_line, title="Account Checklist", border_style="blue", box=box.ROUNDED))
     if candidates:
-        print_candidate_panels(candidates, state, settings, args.strict_liquidity)
+        print_candidate_panels(candidates, state, settings, args.strict_liquidity, args.target_dte, selected_expiration.cycle)
     if not candidates:
         print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
 
@@ -2810,7 +2993,18 @@ async def auth_check() -> None:
     print(f"Authenticated. Net liq source value: ${net_liq:,.0f}")
 
 
+def env_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
+    load_dotenv()
+    default_target_dte = env_int("TARGET_DTE", DEFAULT_TARGET_DTE)
+    default_dte_min = env_int("DTE_MIN", DEFAULT_DTE_MIN)
+    default_dte_max = env_int("DTE_MAX", DEFAULT_DTE_MAX)
     parser = argparse.ArgumentParser(description="Disciplined terminal checklist for defined-risk premium selling.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2819,9 +3013,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan_p = sub.add_parser("scan")
     scan_p.add_argument("symbol")
-    scan_p.add_argument("--dte-min", type=int, default=20)
-    scan_p.add_argument("--dte-max", type=int, default=60)
-    scan_p.add_argument("--width", default="5", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
+    scan_p.add_argument("--dte-min", type=int, default=default_dte_min)
+    scan_p.add_argument("--dte-max", type=int, default=default_dte_max)
+    scan_p.add_argument("--target-dte", type=int, default=default_target_dte)
+    scan_p.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
+    scan_p.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
     scan_p.add_argument("--target-delta", type=float, default=0.20)
     scan_p.add_argument("--greeks-timeout", type=float, default=8)
     scan_p.add_argument("--quote-timeout", type=float, default=5)
@@ -2835,8 +3031,10 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--max-symbols", type=int, default=25)
     watch_scan.add_argument("--include-blocked", action="store_true")
     watch_scan.add_argument("--hide-blocked", action="store_true")
-    watch_scan.add_argument("--dte-min", type=int, default=20)
-    watch_scan.add_argument("--dte-max", type=int, default=60)
+    watch_scan.add_argument("--dte-min", type=int, default=default_dte_min)
+    watch_scan.add_argument("--dte-max", type=int, default=default_dte_max)
+    watch_scan.add_argument("--target-dte", type=int, default=default_target_dte)
+    watch_scan.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
     watch_scan.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
     watch_scan.add_argument("--target-delta", type=float, default=0.20)
     watch_scan.add_argument("--greeks-timeout", type=float, default=6)

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import date
+from types import SimpleNamespace
 
 from journal import db as journal_db
 from journal.models import JournalTrade
@@ -27,6 +28,7 @@ from tasty_checklist import (
     dte_bucket_label,
     entry_quality,
     EntryQuality,
+    evaluate_symbol_scan,
     fill_efficiency,
     fill_quality,
     GreekPoint,
@@ -53,7 +55,10 @@ from tasty_checklist import (
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
     RiskDecision,
+    build_parser,
+    parse_widths,
     select_auto_width_candidates,
+    select_target_expiration,
     smallest_available_candidate,
     sort_symbol_results,
     strategy_live_pnl,
@@ -168,6 +173,20 @@ def test_malformed_mixed_type_spread_is_rejected():
     assert "OCC symbol is call" in reason
 
 
+def test_scan_default_width_uses_auto():
+    args = build_parser().parse_args(["scan", "SPY"])
+
+    assert args.width == "auto"
+    assert parse_widths(args.width) == (True, [1.0, 2.0, 3.0, 5.0])
+
+
+def test_explicit_fixed_width_preserves_fixed_width_behavior():
+    args = build_parser().parse_args(["scan", "SPY", "--width", "5"])
+
+    assert args.width == "5"
+    assert parse_widths(args.width) == (False, [5.0])
+
+
 def test_auto_width_returns_widest_candidate_that_fits_trade_risk():
     exp = date(2026, 5, 29)
     state = PortfolioState(net_liq=3_681, open_positions=0, open_risk=0)
@@ -197,6 +216,48 @@ def test_auto_width_returns_widest_candidate_that_fits_trade_risk():
 
     assert len(selected) == 1
     assert selected[0].max_width == 1
+    assert selected[0].max_risk <= state.net_liq * settings.max_trade_risk_pct
+
+
+def test_auto_width_chooses_smaller_valid_spread_when_five_wide_exceeds_risk():
+    exp = date(2026, 5, 29)
+    state = PortfolioState(net_liq=10_000, open_positions=0, open_risk=0)
+    settings = Settings(max_trade_risk_pct=0.02)
+    one_wide = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=0.35, ask=0.40)),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529P00709000", streamer_symbol=".P709", option_type="put", strike=709, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P709", bid=0.10, ask=0.15)),
+        ],
+    )
+    two_wide = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=0.65, ask=0.70)),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529P00708000", streamer_symbol=".P708", option_type="put", strike=708, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P708", bid=0.20, ask=0.25)),
+        ],
+    )
+    five_wide = StrategyCandidate(
+        strategy=StrategyType.PUT_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY  260529P00710000", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=1.10, ask=1.20)),
+            OptionLeg(role="long_put", occ_symbol="SPY  260529P00705000", streamer_symbol=".P705", option_type="put", strike=705, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P705", bid=0.20, ask=0.30)),
+        ],
+    )
+
+    selected = select_auto_width_candidates([one_wide, five_wide, two_wide], state, settings)
+
+    assert len(selected) == 1
+    assert selected[0].max_width == 2
     assert selected[0].max_risk <= state.net_liq * settings.max_trade_risk_pct
 
 
@@ -576,6 +637,120 @@ def test_limited_symbols_reports_truncation_and_zero_unlimited():
     assert message == "Watchlist has 30 symbols; scanning first 25 due to --max-symbols 25"
     assert len(unlimited) == 30
     assert unlimited_message == "Watchlist has 30 symbols; scanning all 30 (--max-symbols 0)"
+
+
+def option_with_expiration_type(expiration_type: str | None):
+    return SimpleNamespace(expiration_type=expiration_type, option_chain_type="Standard")
+
+
+def test_monthly_mode_does_not_select_fourth_friday_weekly_expiry():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 6, 19): [option_with_expiration_type("Regular")],
+        date(2026, 6, 26): [option_with_expiration_type("Weekly")],
+    }
+
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+
+    assert selected is not None
+    assert selected.expiration == date(2026, 6, 19)
+    assert selected.dte == 42
+    assert selected.target_dte == 45
+    assert selected.cycle == "monthly"
+
+
+def test_monthly_mode_selects_regular_monthly_closest_to_target_dte():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 6, 19): [option_with_expiration_type("Regular")],
+        date(2026, 7, 17): [option_with_expiration_type("Regular")],
+        date(2026, 6, 26): [option_with_expiration_type("Weekly")],
+    }
+
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=75, target_dte=70, expiration_cycle="monthly")
+
+    assert selected is not None
+    assert selected.expiration == date(2026, 7, 17)
+    assert selected.dte == 70
+
+
+def test_monthly_mode_does_not_treat_quarterly_standard_chain_as_monthly():
+    today = date(2026, 5, 12)
+    chain = {
+        date(2026, 6, 18): [option_with_expiration_type("Regular")],
+        date(2026, 6, 30): [option_with_expiration_type("Quarterly")],
+    }
+
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+
+    assert selected is not None
+    assert selected.expiration == date(2026, 6, 18)
+
+
+def test_any_mode_preserves_closest_expiration_behavior():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 6, 19): [option_with_expiration_type("Regular")],
+        date(2026, 6, 26): [option_with_expiration_type("Weekly")],
+    }
+
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=49, expiration_cycle="any")
+
+    assert selected is not None
+    assert selected.expiration == date(2026, 6, 26)
+    assert selected.cycle == "weekly"
+
+
+def test_weekly_mode_excludes_regular_monthly_expiries():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 6, 19): [option_with_expiration_type("Regular")],
+        date(2026, 6, 26): [option_with_expiration_type("Weekly")],
+    }
+
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=42, expiration_cycle="weekly")
+
+    assert selected is not None
+    assert selected.expiration == date(2026, 6, 26)
+    assert selected.cycle == "weekly"
+
+
+def test_select_target_expiration_returns_none_without_expiration_in_window():
+    today = date(2026, 5, 8)
+    expirations = {date(2026, 5, 29), date(2026, 7, 17)}
+
+    assert select_target_expiration(expirations, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="any") is None
+
+
+def test_monthly_scan_returns_no_monthly_exp_when_no_monthly_expiry_in_range(monkeypatch):
+    from tastytrade import instruments
+
+    async def fake_get_option_chain(session, symbol):
+        return {
+            date(2026, 5, 29): [option_with_expiration_type("Weekly")],
+            date(2026, 7, 17): [option_with_expiration_type("Regular")],
+        }
+
+    monkeypatch.setattr(instruments, "get_option_chain", fake_get_option_chain)
+    result = asyncio.run(
+        evaluate_symbol_scan(
+            session=object(),
+            symbol="SPY",
+            state=PortfolioState(net_liq=25_000, open_positions=0, open_risk=0),
+            settings=Settings(),
+            dte_min=35,
+            dte_max=55,
+            target_dte=45,
+            expiration_cycle="monthly",
+            width_arg="auto",
+            target_delta=0.20,
+            greeks_timeout=0,
+            quote_timeout=0,
+        )
+    )
+
+    assert result.status == "NO-TRADE"
+    assert "[NO-MONTHLY-EXP]" in result.note
 
 
 def test_market_data_status_prints_concise_warning_without_raw_exception(capsys):
