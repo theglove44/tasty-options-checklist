@@ -619,6 +619,13 @@ def test_watchlist_status_separates_portfolio_and_setup_blocks():
     assert watchlist_status(None, None, setup_decision) == "SETUP-BLOCK"
 
 
+def test_watchlist_status_liquidity_blocks_take_precedence_over_portfolio_blocks():
+    decision = RiskDecision(allowed=False, reasons=["portfolio health blocks new risk"])
+    quality = EntryQuality(status="BLOCK", liquidity_tags=["[ILLIQUID]"])
+
+    assert watchlist_status(None, quality, decision) == "SETUP-BLOCK"
+
+
 def test_quality_if_portfolio_risk_allowed_ignores_only_portfolio_blockers():
     exp = date(2026, 6, 19)
     candidate = StrategyCandidate(

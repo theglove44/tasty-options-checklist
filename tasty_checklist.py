@@ -1864,6 +1864,8 @@ def compact_tags(candidate: StrategyCandidate | None, quality: EntryQuality | No
 def watchlist_status(candidate: StrategyCandidate | None, quality: EntryQuality | None, decision: RiskDecision | None) -> str:
     if quality and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
         return quality.status
+    if quality and any(tag in quality.liquidity_tags for tag in {"[ILLIQUID]", "[BAD-FILL]"}):
+        return "SETUP-BLOCK"
     if decision and decision.reasons:
         return "PORTFOLIO-BLOCK" if not setup_reasons(decision) else "SETUP-BLOCK"
     if candidate and quality and quality.status == "BLOCK":
@@ -2334,7 +2336,7 @@ def print_watchlist_results(
         1
         for result in results
         if result.status == "SETUP-BLOCK"
-        and any(tag in result.note for tag in ["[ILLIQUID]", "[BAD-FILL]", "[WIDE]"])
+        and any(tag in result.note for tag in ["[ILLIQUID]", "[BAD-FILL]"])
     )
     footer_lines = [
         f"Best actionable setup: {actionable.symbol} {actionable.strategy}" if actionable else "Best actionable setup: none",
