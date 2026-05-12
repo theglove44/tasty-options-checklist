@@ -54,6 +54,8 @@ For watchlist, liquidity, DXLink, or multi-symbol scan changes, also run:
 
 Do not claim validation passed unless the commands were actually run. If a command cannot run because credentials, market hours, or network access are unavailable, say that explicitly.
 
+After full required checks and tests pass for an improvement, commit the validated change before handing off unless the user explicitly asks not to commit.
+
 ## Scanner Output Contract
 
 Every displayed trade candidate must include enough detail to assess execution quality.
