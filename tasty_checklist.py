@@ -1512,6 +1512,55 @@ async def collect_greeks(session: Any, symbols: list[str], timeout: float, data_
     return {symbol: point.delta for symbol, point in points.items()}
 
 
+async def collect_greek_points_from_streamer(
+    streamer: Any,
+    event_type: Any,
+    symbols: list[str],
+    timeout: float,
+) -> dict[str, GreekPoint]:
+    greeks: dict[str, GreekPoint] = {}
+    await streamer.subscribe(event_type, symbols)
+    end = asyncio.get_running_loop().time() + timeout
+    while len(greeks) < len(symbols) and asyncio.get_running_loop().time() < end:
+        try:
+            event = await asyncio.wait_for(streamer.get_event(event_type), timeout=0.75)
+        except asyncio.TimeoutError:
+            continue
+        symbol = getattr(event, "event_symbol", None)
+        delta = getattr(event, "delta", None)
+        if symbol:
+            greeks[str(symbol)] = GreekPoint(
+                delta=_float_or_none(delta) or 0.0,
+                theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
+            )
+    return greeks
+
+
+async def collect_quote_points_from_streamer(
+    streamer: Any,
+    event_type: Any,
+    symbols: list[str],
+    timeout: float,
+) -> dict[str, QuotePoint]:
+    quotes: dict[str, QuotePoint] = {}
+    await streamer.subscribe(event_type, symbols)
+    end = asyncio.get_running_loop().time() + timeout
+    while len(quotes) < len(symbols) and asyncio.get_running_loop().time() < end:
+        try:
+            event = await asyncio.wait_for(streamer.get_event(event_type), timeout=0.75)
+        except asyncio.TimeoutError:
+            continue
+        symbol = getattr(event, "event_symbol", None)
+        if symbol:
+            quotes[str(symbol)] = QuotePoint(
+                symbol=str(symbol),
+                bid=_float_or_none(getattr(event, "bid_price", None)),
+                ask=_float_or_none(getattr(event, "ask_price", None)),
+                last=_float_or_none(getattr(event, "price", None)),
+            )
+    return quotes
+
+
 async def collect_greek_points(
     session: Any,
     symbols: list[str],
@@ -1528,20 +1577,7 @@ async def collect_greek_points(
     for attempt in range(DXLINK_ATTEMPTS):
         try:
             async with DXLinkStreamer(session) as streamer:
-                await streamer.subscribe(Greeks, symbols)
-                end = asyncio.get_running_loop().time() + timeout
-                while len(greeks) < len(symbols) and asyncio.get_running_loop().time() < end:
-                    try:
-                        event = await asyncio.wait_for(streamer.get_event(Greeks), timeout=0.75)
-                    except asyncio.TimeoutError:
-                        continue
-                    symbol = getattr(event, "event_symbol", None)
-                    delta = getattr(event, "delta", None)
-                    if symbol:
-                        greeks[str(symbol)] = GreekPoint(
-                            delta=_float_or_none(delta) or 0.0,
-                            theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
-                        )
+                greeks = await collect_greek_points_from_streamer(streamer, Greeks, symbols, timeout)
             last_exc = None
             break
         except Exception as exc:
@@ -1572,21 +1608,7 @@ async def collect_quotes(
     for attempt in range(DXLINK_ATTEMPTS):
         try:
             async with DXLinkStreamer(session) as streamer:
-                await streamer.subscribe(Quote, symbols)
-                end = asyncio.get_running_loop().time() + timeout
-                while len(quotes) < len(symbols) and asyncio.get_running_loop().time() < end:
-                    try:
-                        event = await asyncio.wait_for(streamer.get_event(Quote), timeout=0.75)
-                    except asyncio.TimeoutError:
-                        continue
-                    symbol = getattr(event, "event_symbol", None)
-                    if symbol:
-                        quotes[str(symbol)] = QuotePoint(
-                            symbol=str(symbol),
-                            bid=_float_or_none(getattr(event, "bid_price", None)),
-                            ask=_float_or_none(getattr(event, "ask_price", None)),
-                            last=_float_or_none(getattr(event, "price", None)),
-                        )
+                quotes = await collect_quote_points_from_streamer(streamer, Quote, symbols, timeout)
             last_exc = None
             break
         except Exception as exc:
@@ -1599,6 +1621,67 @@ async def collect_quotes(
     if data_status and symbols and len(quotes) < len(symbols) and data_status.dxlink_quotes_available:
         data_status.mark_quotes_unavailable(last_exc or asyncio.TimeoutError("partial or missing DXLink quotes"))
     return quotes
+
+
+async def collect_scan_market_data(
+    session: Any,
+    underlying: str,
+    expiration: date,
+    dte: int,
+    options: list[ChainOption],
+    widths: list[float],
+    target_delta: float,
+    greeks_timeout: float,
+    quote_timeout: float,
+    data_status: MarketDataStatus | None = None,
+) -> tuple[dict[str, float], dict[str, QuotePoint]]:
+    from tastytrade import DXLinkStreamer
+    from tastytrade.dxfeed import Greeks, Quote
+
+    greek_symbols = [option.streamer_symbol for option in options]
+    if not greek_symbols:
+        return {}, {}
+
+    greek_points: dict[str, GreekPoint] = {}
+    quotes: dict[str, QuotePoint] = {}
+    quote_symbols: list[str] = []
+    last_exc: Exception | None = None
+    failed_stage = "greeks"
+    for attempt in range(DXLINK_ATTEMPTS):
+        try:
+            async with DXLinkStreamer(session) as streamer:
+                failed_stage = "greeks"
+                greek_points = await collect_greek_points_from_streamer(streamer, Greeks, greek_symbols, greeks_timeout)
+                greeks = {symbol: point.delta for symbol, point in greek_points.items()}
+                if not greeks:
+                    last_exc = asyncio.TimeoutError("missing DXLink greeks")
+                    break
+                preview: list[StrategyCandidate] = []
+                for width in widths:
+                    preview.extend(
+                        build_candidates(underlying, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False)
+                    )
+                quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
+                failed_stage = "quotes"
+                quotes = await collect_quote_points_from_streamer(streamer, Quote, quote_symbols, quote_timeout) if quote_symbols else {}
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < DXLINK_ATTEMPTS:
+                await asyncio.sleep(0.5)
+                continue
+            if data_status:
+                if failed_stage == "quotes":
+                    data_status.mark_quotes_unavailable(exc)
+                else:
+                    data_status.mark_greeks_unavailable(exc)
+
+    if data_status and greek_symbols and not greek_points and data_status.dxlink_greeks_available:
+        data_status.mark_greeks_unavailable(last_exc or asyncio.TimeoutError("partial or missing DXLink greeks"))
+    if data_status and quote_symbols and len(quotes) < len(quote_symbols) and data_status.dxlink_quotes_available:
+        data_status.mark_quotes_unavailable(last_exc or asyncio.TimeoutError("partial or missing DXLink quotes"))
+    return {symbol: point.delta for symbol, point in greek_points.items()}, quotes
 
 
 async def collect_underlying_mark(session: Any, symbol: str, timeout: float) -> float | None:
@@ -2385,16 +2468,21 @@ async def evaluate_symbol_scan(
     if not options:
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
-    greeks = await collect_greeks(session, [option.streamer_symbol for option in options], greeks_timeout, data_status)
+    auto_width, widths = parse_widths(width_arg)
+    greeks, quotes = await collect_scan_market_data(
+        session,
+        symbol,
+        expiration,
+        dte,
+        options,
+        widths,
+        target_delta,
+        greeks_timeout,
+        quote_timeout,
+        data_status,
+    )
     if not greeks:
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
-
-    auto_width, widths = parse_widths(width_arg)
-    preview: list[StrategyCandidate] = []
-    for width in widths:
-        preview.extend(build_candidates(symbol, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False))
-    quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
-    quotes = await collect_quotes(session, quote_symbols, quote_timeout, data_status)
 
     all_candidates: list[StrategyCandidate] = []
     for width in widths:

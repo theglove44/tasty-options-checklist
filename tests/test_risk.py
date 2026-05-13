@@ -33,6 +33,7 @@ from tasty_checklist import (
     compact_tags,
     collect_greek_points,
     collect_quotes,
+    collect_scan_market_data,
     dte_bucket_label,
     entry_quality,
     EntryQuality,
@@ -1110,6 +1111,77 @@ def test_collect_greeks_retries_transient_dxlink_open_failure(monkeypatch):
     assert FakeGreekStreamer.attempts == 2
     assert greeks[".SPY"].delta == 0.2
     assert status.dxlink_greeks_available
+
+
+def test_scan_market_data_reuses_one_dxlink_stream_for_greeks_and_quotes(monkeypatch):
+    import tastytrade
+
+    exp = date(2026, 6, 19)
+    options = [
+        ChainOption(occ_symbol="P94", streamer_symbol=".P94", option_type="put", strike=94, expiration=exp),
+        ChainOption(occ_symbol="P95", streamer_symbol=".P95", option_type="put", strike=95, expiration=exp),
+        ChainOption(occ_symbol="C105", streamer_symbol=".C105", option_type="call", strike=105, expiration=exp),
+        ChainOption(occ_symbol="C106", streamer_symbol=".C106", option_type="call", strike=106, expiration=exp),
+    ]
+
+    class FakeScanStreamer:
+        attempts = 0
+        subscriptions: list[str] = []
+
+        def __init__(self, session):
+            self.session = session
+            self.greeks = iter([
+                SimpleNamespace(event_symbol=".P94", delta=-0.1, theta=-0.01),
+                SimpleNamespace(event_symbol=".P95", delta=-0.2, theta=-0.02),
+                SimpleNamespace(event_symbol=".C105", delta=0.2, theta=-0.02),
+                SimpleNamespace(event_symbol=".C106", delta=0.1, theta=-0.01),
+            ])
+            self.quotes = iter([
+                SimpleNamespace(event_symbol=".P94", bid=0.40, ask=0.50, price=0.45),
+                SimpleNamespace(event_symbol=".P95", bid=1.00, ask=1.10, price=1.05),
+                SimpleNamespace(event_symbol=".C105", bid=1.00, ask=1.10, price=1.05),
+                SimpleNamespace(event_symbol=".C106", bid=0.40, ask=0.50, price=0.45),
+            ])
+
+        async def __aenter__(self):
+            type(self).attempts += 1
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def subscribe(self, event_type, symbols):
+            type(self).subscriptions.append(event_type.__name__)
+
+        async def get_event(self, event_type):
+            if event_type.__name__ == "Greeks":
+                return next(self.greeks)
+            return next(self.quotes)
+
+    monkeypatch.setattr(tastytrade, "DXLinkStreamer", FakeScanStreamer)
+    status = MarketDataStatus(debug=True)
+
+    greeks, quotes = asyncio.run(
+        collect_scan_market_data(
+            object(),
+            "SPY",
+            exp,
+            37,
+            options,
+            [1.0],
+            0.20,
+            0.1,
+            0.1,
+            status,
+        )
+    )
+
+    assert FakeScanStreamer.attempts == 1
+    assert FakeScanStreamer.subscriptions == ["Greeks", "Quote"]
+    assert greeks[".P95"] == -0.2
+    assert set(quotes) == {".P94", ".P95", ".C105", ".C106"}
+    assert status.dxlink_greeks_available
+    assert status.dxlink_quotes_available
 
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():
