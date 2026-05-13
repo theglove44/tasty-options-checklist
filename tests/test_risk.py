@@ -1,4 +1,5 @@
 import asyncio
+import time
 from datetime import date
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from tasty_checklist import (
     StrategyType,
     AUTO_WIDTH_BLOCK_REASON,
     _ivr_from_metric,
+    annotate_candidate_market_data,
     best_actionable_setup,
     best_existing_position_blocked_setup,
     bucket_open_strategies,
@@ -34,6 +36,7 @@ from tasty_checklist import (
     collect_greek_points,
     collect_quotes,
     collect_scan_market_data,
+    DXLinkScanMarketData,
     dte_bucket_label,
     entry_quality,
     EntryQuality,
@@ -53,6 +56,7 @@ from tasty_checklist import (
     live_close_debit,
     main_no_trade_reason,
     MarketDataStatus,
+    MarketDataSnapshotCache,
     minimum_account_size_for,
     monitor_row,
     monitor_result_rank,
@@ -66,12 +70,14 @@ from tasty_checklist import (
     print_monitor_plain,
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
+    reasonable_greek_options,
     RiskDecision,
     build_parser,
     parse_widths,
     select_auto_width_candidates,
     select_target_expiration,
     scan_watchlist,
+    scored_entry_quality,
     smallest_available_candidate,
     sort_symbol_results,
     strategy_live_pnl,
@@ -1182,6 +1188,234 @@ def test_scan_market_data_reuses_one_dxlink_stream_for_greeks_and_quotes(monkeyp
     assert set(quotes) == {".P94", ".P95", ".C105", ".C106"}
     assert status.dxlink_greeks_available
     assert status.dxlink_quotes_available
+
+
+def test_snapshot_cache_returns_only_fresh_data():
+    cache = MarketDataSnapshotCache()
+    cache.store_quote(".SPY", QuotePoint(symbol=".SPY", bid=1.0, ask=1.2))
+    cache.store_greeks(".SPY", GreekPoint(delta=0.2, theta=-0.01))
+
+    assert cache.get_fresh_quote(".SPY", 30) is not None
+    assert cache.get_fresh_greeks(".SPY", 120) is not None
+
+    cache.quotes_by_symbol[".SPY"].received_at = time.time() - 31
+    cache.greeks_by_symbol[".SPY"].received_at = time.time() - 121
+
+    assert cache.get_fresh_quote(".SPY", 30) is None
+    assert cache.get_fresh_greeks(".SPY", 120) is None
+
+
+def test_dxlink_subscriptions_are_chunked_and_use_streamer_symbols():
+    class FakeStreamer:
+        def __init__(self):
+            self.subscriptions: list[list[str]] = []
+            self.events = iter([
+                SimpleNamespace(event_symbol=".OPT1", bid_price=1.0, ask_price=1.2, price=1.1),
+                SimpleNamespace(event_symbol=".OPT2", bid_price=1.1, ask_price=1.3, price=1.2),
+                SimpleNamespace(event_symbol=".OPT3", bid_price=1.2, ask_price=1.4, price=1.3),
+            ])
+
+        async def subscribe(self, event_type, symbols):
+            self.subscriptions.append(list(symbols))
+
+        async def get_event(self, event_type):
+            return next(self.events)
+
+    streamer = FakeStreamer()
+    status = MarketDataStatus(debug_dxlink=True)
+    cache = MarketDataSnapshotCache()
+    client = DXLinkScanMarketData(streamer, cache, status, chunk_size=2, retry_chunk_size=1, quote_timeout_seconds=0.1)
+
+    asyncio.run(client.collect_quotes([".OPT1", ".OPT2", ".OPT3"]))
+
+    assert streamer.subscriptions[:2] == [[".OPT1", ".OPT2"], [".OPT3"]]
+    assert set(cache.quotes_by_symbol) == {".OPT1", ".OPT2", ".OPT3"}
+    assert "Quote sample subscription symbols: .OPT1, .OPT2, .OPT3" in "\n".join(status.debug_lines)
+
+
+def test_stale_quotes_and_greeks_block_pass():
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    cache = MarketDataSnapshotCache()
+    for leg in candidate.legs:
+        cache.store_quote(leg.streamer_symbol, leg.quote)
+        cache.store_greeks(leg.streamer_symbol, GreekPoint(delta=leg.delta or 0.0))
+        cache.quotes_by_symbol[leg.streamer_symbol].received_at = time.time() - 31
+        cache.greeks_by_symbol[leg.streamer_symbol].received_at = time.time() - 121
+
+    annotate_candidate_market_data(candidate, cache, max_quote_age_seconds=30, max_greek_age_seconds=120)
+    quality = scored_entry_quality(candidate, check_risk(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings()))
+
+    assert candidate.data_confidence == "STALE"
+    assert quality.status == "BLOCK"
+    assert "[STALE-DATA]" in quality.liquidity_tags
+
+
+def test_missing_market_data_blocks_pass():
+    candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
+    cache = MarketDataSnapshotCache()
+    cache.store_quote(candidate.legs[0].streamer_symbol, candidate.legs[0].quote)
+    cache.store_greeks(candidate.legs[0].streamer_symbol, GreekPoint(delta=candidate.legs[0].delta or 0.0))
+
+    annotate_candidate_market_data(candidate, cache, max_quote_age_seconds=30, max_greek_age_seconds=120)
+    quality = scored_entry_quality(candidate, check_risk(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings()))
+
+    assert candidate.data_confidence == "MISSING"
+    assert quality.status == "BLOCK"
+    assert "[MISSING-DATA]" in quality.liquidity_tags
+
+
+def test_fallback_data_is_not_best_actionable_by_default():
+    fallback_candidate = _put_spread_with_credit(1.10, 1.11, 0.20, 0.21)
+    fallback_candidate.data_confidence = "FALLBACK"
+    live_candidate = _put_spread_with_credit(0.80, 0.81, 0.30, 0.31)
+    live_candidate.underlying = "QQQ"
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    fallback_result = _result_for_candidate(fallback_candidate, state, Settings())
+    fallback_quality = scored_entry_quality(fallback_candidate, fallback_result.decision)
+    fallback_result.status = watchlist_status(fallback_candidate, fallback_quality, fallback_result.decision)
+    fallback_result.quality = fallback_quality
+    live_result = _result_for_candidate(live_candidate, state, Settings())
+
+    assert fallback_result.status == "PASS-BUT-CONFIRM"
+    assert best_actionable_setup([fallback_result]) is None
+    assert best_actionable_setup([fallback_result, live_result]) == live_result
+    assert best_actionable_setup([fallback_result], allow_fallback_actionable=True) == fallback_result
+
+
+def test_watchlist_scan_reuses_one_streamer(monkeypatch, capsys):
+    import tastytrade
+
+    class FakeSession:
+        pass
+
+    class FakeStreamer:
+        opened = 0
+
+        def __init__(self, session):
+            self.session = session
+
+        async def __aenter__(self):
+            type(self).opened += 1
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    seen_market_data = []
+
+    async def fake_collect_ivrs(session, symbols):
+        return {symbol: 35.0 for symbol in symbols}
+
+    async def fake_live_portfolio_state(session, settings, account, quote_timeout):
+        return PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+
+    async def fake_evaluate_symbol_scan(session, symbol, *args, **kwargs):
+        seen_market_data.append(kwargs.get("market_data"))
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE")
+
+    monkeypatch.setattr(tastytrade, "DXLinkStreamer", FakeStreamer)
+    monkeypatch.setattr(checklist_module, "make_session", lambda settings: FakeSession())
+    monkeypatch.setattr(checklist_module, "collect_ivrs", fake_collect_ivrs)
+    monkeypatch.setattr(checklist_module, "live_portfolio_state", fake_live_portfolio_state)
+    monkeypatch.setattr(checklist_module, "evaluate_symbol_scan", fake_evaluate_symbol_scan)
+    args = SimpleNamespace(
+        symbols=["SPY", "QQQ"],
+        watchlist=None,
+        max_symbols=0,
+        debug=False,
+        debug_dxlink=True,
+        account=None,
+        quote_timeout=0,
+        dte_min=35,
+        dte_max=55,
+        target_dte=45,
+        expiration_cycle="monthly",
+        width="auto",
+        target_delta=0.20,
+        greeks_timeout=0,
+        dxlink_chunk_size=50,
+        dxlink_greek_timeout_seconds=0,
+        dxlink_quote_timeout_seconds=0,
+        max_quote_age_seconds=30,
+        max_greek_age_seconds=120,
+        require_live_data=False,
+        allow_fallback_actionable=False,
+        strict_liquidity=False,
+        hide_blocked=False,
+        include_blocked=False,
+        expand_all=False,
+        min_ivr=20,
+        preferred_ivr=30,
+        show_ivr=True,
+        include_no_ivr=False,
+    )
+
+    asyncio.run(scan_watchlist(args))
+
+    assert FakeStreamer.opened == 1
+    assert len(seen_market_data) == 2
+    assert seen_market_data[0] is seen_market_data[1]
+    assert "DXLink streamer connection opened once for scan-watchlist" in capsys.readouterr().out
+
+
+def test_watchlist_scan_continues_when_one_symbol_has_no_greeks(monkeypatch):
+    from tastytrade import instruments
+
+    exp = date.today().replace(year=2026, month=6, day=19)
+    options = [
+        SimpleNamespace(
+            streamer_symbol=".SPY260619P00095000",
+            symbol="SPY   260619P00095000",
+            strike_price=95,
+            option_type="Put",
+            expiration_type="Regular",
+            option_chain_type="Standard",
+        ),
+        SimpleNamespace(
+            streamer_symbol=".SPY260619P00094000",
+            symbol="SPY   260619P00094000",
+            strike_price=94,
+            option_type="Put",
+            expiration_type="Regular",
+            option_chain_type="Standard",
+        ),
+    ]
+
+    async def fake_get_option_chain(session, symbol):
+        return {exp: options}
+
+    class FakeMarketData:
+        def __init__(self):
+            self.cache = MarketDataSnapshotCache()
+
+        async def collect_greeks(self, symbols):
+            return None
+
+        async def collect_quotes(self, symbols):
+            return None
+
+    monkeypatch.setattr(instruments, "get_option_chain", fake_get_option_chain)
+
+    result = asyncio.run(
+        evaluate_symbol_scan(
+            session=object(),
+            symbol="SPY",
+            state=PortfolioState(net_liq=50_000, open_positions=0, open_risk=0),
+            settings=Settings(),
+            dte_min=1,
+            dte_max=200,
+            target_dte=45,
+            expiration_cycle="monthly",
+            width_arg="auto",
+            target_delta=0.20,
+            greeks_timeout=0,
+            quote_timeout=0,
+            market_data=FakeMarketData(),
+        )
+    )
+
+    assert result.status == "NO-TRADE"
+    assert result.note == "[NO-DATA] no greeks"
 
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():

@@ -35,13 +35,16 @@ Do not describe planned or desired behavior as current behavior.
 - Single-symbol `scan` exits when no greeks are received.
 - `scan-watchlist` can mark a symbol `[NO-DATA] no greeks`.
 - Watchlist scans can print `Data quality` with DXLink quote/greek availability.
+- `scan-watchlist` opens one shared DXLink streamer for candidate market data during the command run when a real session is available.
+- Watchlist candidate market data is stored in an in-memory `MarketDataSnapshotCache` with quote/Greek timestamps and source.
+- Watchlist scans use freshness thresholds for candidate data and block stale or missing data from PASS.
+- Watchlist scans request Greeks in chunks for the target expiration strike window, then request any missing candidate-leg Greeks and final candidate-leg quotes.
 
 ## Do Not
 
 - Do not fabricate quotes, greeks, IVR, volume, open interest, or timestamps.
 - Do not claim REST quote/greek fallback is implemented; `verify in code`.
-- Do not claim cached market data substitution is implemented; `verify in code`.
-- Do not document quote freshness or timestamp rules as implemented; `verify in code`.
+- Do not claim persistent cached market data substitution is implemented; the cache is command-run memory only.
 - Do not hide missing greeks or quotes in scanner output.
 
 ## Validation Commands

@@ -6,6 +6,7 @@ import inspect
 import os
 import re
 import sqlite3
+import time
 import traceback
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -39,7 +40,15 @@ DEFAULT_DTE_MAX = 55
 DEFAULT_MIN_IVR = 20.0
 DEFAULT_PREFERRED_IVR = 30.0
 DXLINK_ATTEMPTS = 2
+MAX_QUOTE_AGE_SECONDS = 30.0
+MAX_GREEK_AGE_SECONDS = 120.0
+DXLINK_CHUNK_SIZE = 50
+DXLINK_RETRY_CHUNK_SIZE = 25
+DXLINK_GREEK_TIMEOUT_SECONDS = 10.0
+DXLINK_QUOTE_TIMEOUT_SECONDS = 10.0
 ExpirationCycle = Literal["monthly", "weekly", "any"]
+MarketDataSource = Literal["DXLINK", "REST", "CACHED", "UNKNOWN"]
+DataConfidence = Literal["LIVE", "FALLBACK", "PARTIAL", "STALE", "MISSING"]
 console = Console()
 
 
@@ -118,6 +127,11 @@ class StrategyCandidate(BaseModel):
     dte: int
     quantity: int = 1
     legs: list[OptionLeg]
+    quote_source: str = "UNKNOWN"
+    greek_source: str = "UNKNOWN"
+    quote_freshness_seconds: float | None = None
+    greek_freshness_seconds: float | None = None
+    data_confidence: DataConfidence = "LIVE"
 
     @computed_field
     @property
@@ -273,7 +287,17 @@ class MarketDataStatus(BaseModel):
     fallback: str = "none"
     warnings: list[str] = Field(default_factory=list)
     debug: bool = False
+    debug_dxlink: bool = False
     debug_lines: list[str] = Field(default_factory=list)
+    quote_requested_symbols: set[str] = Field(default_factory=set)
+    quote_received_symbols: set[str] = Field(default_factory=set)
+    greek_requested_symbols: set[str] = Field(default_factory=set)
+    greek_received_symbols: set[str] = Field(default_factory=set)
+    stale_count: int = 0
+    fallback_count: int = 0
+    missing_count: int = 0
+    fresh_quote_count: int = 0
+    fresh_greek_count: int = 0
 
     def mark_quotes_unavailable(self, exc: Exception) -> None:
         self.dxlink_quotes_available = False
@@ -292,6 +316,44 @@ class MarketDataStatus(BaseModel):
             self.debug_lines.append(f"DXLink greeks unavailable: {type(exc).__name__}: {exc}")
             if exc.__traceback__:
                 self.debug_lines.append(traceback.format_exc())
+
+    def update_snapshot_counts(
+        self,
+        cache: MarketDataSnapshotCache,
+        max_quote_age_seconds: float,
+        max_greek_age_seconds: float,
+    ) -> None:
+        self.fresh_quote_count = sum(
+            1 for symbol in self.quote_requested_symbols if cache.get_fresh_quote(symbol, max_quote_age_seconds) is not None
+        )
+        self.fresh_greek_count = sum(
+            1 for symbol in self.greek_requested_symbols if cache.get_fresh_greeks(symbol, max_greek_age_seconds) is not None
+        )
+        quote_missing = self.quote_requested_symbols - self.quote_received_symbols
+        greek_missing = self.greek_requested_symbols - self.greek_received_symbols
+        stale_quotes = {
+            symbol
+            for symbol in self.quote_received_symbols
+            if cache.get_fresh_quote(symbol, max_quote_age_seconds) is None
+        }
+        stale_greeks = {
+            symbol
+            for symbol in self.greek_received_symbols
+            if cache.get_fresh_greeks(symbol, max_greek_age_seconds) is None
+        }
+        fallback_quotes = {
+            symbol
+            for symbol in self.quote_received_symbols
+            if cache.quote_source(symbol) in {"REST", "CACHED"}
+        }
+        fallback_greeks = {
+            symbol
+            for symbol in self.greek_received_symbols
+            if cache.greek_source(symbol) in {"REST", "CACHED"}
+        }
+        self.stale_count = len(stale_quotes | stale_greeks)
+        self.fallback_count = len(fallback_quotes | fallback_greeks)
+        self.missing_count = len(quote_missing | greek_missing)
 
 
 @dataclass(frozen=True)
@@ -375,6 +437,61 @@ class PortfolioBucket(BaseModel):
 class GreekPoint(BaseModel):
     delta: float = 0.0
     theta: float = 0.0
+
+
+@dataclass
+class SnapshotValue:
+    value: QuotePoint | GreekPoint
+    received_at: float
+    source: MarketDataSource
+
+
+class MarketDataSnapshotCache:
+    def __init__(self) -> None:
+        self.quotes_by_symbol: dict[str, SnapshotValue] = {}
+        self.greeks_by_symbol: dict[str, SnapshotValue] = {}
+
+    def store_quote(self, symbol: str, quote: QuotePoint, source: MarketDataSource = "DXLINK") -> None:
+        self.quotes_by_symbol[symbol] = SnapshotValue(quote, time.time(), source)
+
+    def store_greeks(self, symbol: str, greeks: GreekPoint, source: MarketDataSource = "DXLINK") -> None:
+        self.greeks_by_symbol[symbol] = SnapshotValue(greeks, time.time(), source)
+
+    def quote_age(self, symbol: str) -> float | None:
+        snapshot = self.quotes_by_symbol.get(symbol)
+        return None if snapshot is None else time.time() - snapshot.received_at
+
+    def greek_age(self, symbol: str) -> float | None:
+        snapshot = self.greeks_by_symbol.get(symbol)
+        return None if snapshot is None else time.time() - snapshot.received_at
+
+    def get_quote(self, symbol: str) -> QuotePoint | None:
+        snapshot = self.quotes_by_symbol.get(symbol)
+        return snapshot.value if snapshot and isinstance(snapshot.value, QuotePoint) else None
+
+    def get_greeks(self, symbol: str) -> GreekPoint | None:
+        snapshot = self.greeks_by_symbol.get(symbol)
+        return snapshot.value if snapshot and isinstance(snapshot.value, GreekPoint) else None
+
+    def get_fresh_quote(self, symbol: str, max_age_seconds: float) -> QuotePoint | None:
+        age = self.quote_age(symbol)
+        if age is None or age > max_age_seconds:
+            return None
+        return self.get_quote(symbol)
+
+    def get_fresh_greeks(self, symbol: str, max_age_seconds: float) -> GreekPoint | None:
+        age = self.greek_age(symbol)
+        if age is None or age > max_age_seconds:
+            return None
+        return self.get_greeks(symbol)
+
+    def quote_source(self, symbol: str) -> MarketDataSource:
+        snapshot = self.quotes_by_symbol.get(symbol)
+        return snapshot.source if snapshot else "UNKNOWN"
+
+    def greek_source(self, symbol: str) -> MarketDataSource:
+        snapshot = self.greeks_by_symbol.get(symbol)
+        return snapshot.source if snapshot else "UNKNOWN"
 
 
 def init_db(path: Path = DB_PATH) -> None:
@@ -1706,6 +1823,119 @@ def _float_or_none(value: Any) -> float | None:
         return None
 
 
+def unique_symbols(symbols: list[str]) -> list[str]:
+    return list(dict.fromkeys(symbol for symbol in symbols if symbol))
+
+
+def symbol_chunks(symbols: list[str], chunk_size: int) -> list[list[str]]:
+    size = max(int(chunk_size), 1)
+    deduped = unique_symbols(symbols)
+    return [deduped[index:index + size] for index in range(0, len(deduped), size)]
+
+
+def data_event_symbol(event: Any) -> str | None:
+    symbol = getattr(event, "event_symbol", None)
+    return str(symbol) if symbol else None
+
+
+class DXLinkScanMarketData:
+    def __init__(
+        self,
+        streamer: Any,
+        cache: MarketDataSnapshotCache,
+        status: MarketDataStatus,
+        chunk_size: int = DXLINK_CHUNK_SIZE,
+        retry_chunk_size: int = DXLINK_RETRY_CHUNK_SIZE,
+        greek_timeout_seconds: float = DXLINK_GREEK_TIMEOUT_SECONDS,
+        quote_timeout_seconds: float = DXLINK_QUOTE_TIMEOUT_SECONDS,
+    ) -> None:
+        self.streamer = streamer
+        self.cache = cache
+        self.status = status
+        self.chunk_size = chunk_size
+        self.retry_chunk_size = retry_chunk_size
+        self.greek_timeout_seconds = greek_timeout_seconds
+        self.quote_timeout_seconds = quote_timeout_seconds
+
+    async def collect_greeks(self, symbols: list[str]) -> None:
+        from tastytrade.dxfeed import Greeks
+
+        await self._collect_chunks("Greeks", Greeks, unique_symbols(symbols), self.greek_timeout_seconds)
+
+    async def collect_quotes(self, symbols: list[str]) -> None:
+        from tastytrade.dxfeed import Quote
+
+        await self._collect_chunks("Quote", Quote, unique_symbols(symbols), self.quote_timeout_seconds)
+
+    async def _collect_chunks(self, label: str, event_type: Any, symbols: list[str], timeout: float) -> None:
+        if not symbols:
+            return
+        requested = self.status.greek_requested_symbols if label == "Greeks" else self.status.quote_requested_symbols
+        requested.update(symbols)
+        if self.status.debug_dxlink:
+            self.status.debug_lines.append(f"{label} requested {len(symbols)} symbols")
+            self.status.debug_lines.append(f"{label} sample subscription symbols: {', '.join(symbols[:5])}")
+        missing: set[str] = set()
+        chunks = symbol_chunks(symbols, self.chunk_size)
+        for index, chunk in enumerate(chunks, start=1):
+            if self.status.debug_dxlink:
+                self.status.debug_lines.append(f"{label} chunk {index}/{len(chunks)} size {len(chunk)}")
+            missing.update(await self._collect_chunk(label, event_type, chunk, timeout))
+            await asyncio.sleep(0.05)
+        if missing:
+            retry_chunks = symbol_chunks(sorted(missing), self.retry_chunk_size)
+            if self.status.debug_dxlink:
+                self.status.debug_lines.append(f"{label} retry missing {len(missing)} symbols in {len(retry_chunks)} chunks")
+            retry_missing: set[str] = set()
+            for index, chunk in enumerate(retry_chunks, start=1):
+                if self.status.debug_dxlink:
+                    self.status.debug_lines.append(f"{label} retry chunk {index}/{len(retry_chunks)} size {len(chunk)}")
+                retry_missing.update(await self._collect_chunk(label, event_type, chunk, timeout))
+                await asyncio.sleep(0.05)
+            missing = retry_missing
+        if self.status.debug_dxlink:
+            received = self.status.greek_received_symbols if label == "Greeks" else self.status.quote_received_symbols
+            self.status.debug_lines.append(f"{label} received {len(set(symbols) & received)}/{len(set(symbols))}; missing {len(missing)}")
+
+    async def _collect_chunk(self, label: str, event_type: Any, symbols: list[str], timeout: float) -> set[str]:
+        missing = set(symbols)
+        try:
+            await self.streamer.subscribe(event_type, symbols)
+        except Exception as exc:
+            if label == "Greeks":
+                self.status.mark_greeks_unavailable(exc)
+            else:
+                self.status.mark_quotes_unavailable(exc)
+            return missing
+        end = asyncio.get_running_loop().time() + timeout
+        while missing and asyncio.get_running_loop().time() < end:
+            try:
+                event = await asyncio.wait_for(self.streamer.get_event(event_type), timeout=0.75)
+            except asyncio.TimeoutError:
+                continue
+            symbol = data_event_symbol(event)
+            if not symbol:
+                continue
+            if label == "Greeks":
+                point = GreekPoint(
+                    delta=_float_or_none(getattr(event, "delta", None)) or 0.0,
+                    theta=_float_or_none(getattr(event, "theta", None)) or 0.0,
+                )
+                self.cache.store_greeks(symbol, point, "DXLINK")
+                self.status.greek_received_symbols.add(symbol)
+            else:
+                quote = QuotePoint(
+                    symbol=symbol,
+                    bid=_float_or_none(getattr(event, "bid_price", None)),
+                    ask=_float_or_none(getattr(event, "ask_price", None)),
+                    last=_float_or_none(getattr(event, "price", None)),
+                )
+                self.cache.store_quote(symbol, quote, "DXLINK")
+                self.status.quote_received_symbols.add(symbol)
+            missing.discard(symbol)
+        return missing
+
+
 def _ivr_from_metric(metric: Any) -> float | None:
     for attr in ("tw_implied_volatility_index_rank", "tos_implied_volatility_index_rank", "implied_volatility_index_rank"):
         value = getattr(metric, attr, None)
@@ -1925,6 +2155,105 @@ def build_candidates(
     return [c for c in candidates if all(l.quote and l.quote.mid is not None for l in c.legs)]
 
 
+def reasonable_greek_options(options: list[ChainOption], max_contracts: int = 160) -> list[ChainOption]:
+    if len(options) <= max_contracts:
+        return options
+    strikes = sorted({option.strike for option in options})
+    if not strikes:
+        return options[:max_contracts]
+    center = strikes[len(strikes) // 2]
+    selected_strikes = {
+        strike
+        for strike in sorted(strikes, key=lambda strike: (abs(strike - center), strike))[: max_contracts // 2]
+    }
+    selected = [option for option in options if option.strike in selected_strikes]
+    return selected[:max_contracts] if len(selected) > max_contracts else selected
+
+
+def cache_greeks(cache: MarketDataSnapshotCache, symbols: list[str], max_age_seconds: float, include_stale: bool = True) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for symbol in unique_symbols(symbols):
+        point = cache.get_greeks(symbol) if include_stale else cache.get_fresh_greeks(symbol, max_age_seconds)
+        if point is not None:
+            values[symbol] = point.delta
+    return values
+
+
+def cache_quotes(cache: MarketDataSnapshotCache, symbols: list[str], max_age_seconds: float, include_stale: bool = True) -> dict[str, QuotePoint]:
+    values: dict[str, QuotePoint] = {}
+    for symbol in unique_symbols(symbols):
+        quote = cache.get_quote(symbol) if include_stale else cache.get_fresh_quote(symbol, max_age_seconds)
+        if quote is not None:
+            values[symbol] = quote
+    return values
+
+
+def valid_bid_ask(quote: QuotePoint | None) -> bool:
+    return bool(
+        quote
+        and quote.bid is not None
+        and quote.ask is not None
+        and quote.bid >= 0
+        and quote.ask >= 0
+        and quote.bid <= quote.ask
+        and quote.mid is not None
+    )
+
+
+def annotate_candidate_market_data(
+    candidate: StrategyCandidate,
+    cache: MarketDataSnapshotCache,
+    max_quote_age_seconds: float,
+    max_greek_age_seconds: float,
+) -> StrategyCandidate:
+    quote_ages = [cache.quote_age(leg.streamer_symbol) for leg in candidate.legs]
+    greek_ages = [cache.greek_age(leg.streamer_symbol) for leg in candidate.legs]
+    quote_sources = {cache.quote_source(leg.streamer_symbol) for leg in candidate.legs}
+    greek_sources = {cache.greek_source(leg.streamer_symbol) for leg in candidate.legs}
+    missing_quote = any(cache.get_quote(leg.streamer_symbol) is None or not valid_bid_ask(leg.quote) for leg in candidate.legs)
+    missing_greek = any(cache.get_greeks(leg.streamer_symbol) is None or leg.delta is None for leg in candidate.legs)
+    stale_quote = any(age is not None and age > max_quote_age_seconds for age in quote_ages)
+    stale_greek = any(age is not None and age > max_greek_age_seconds for age in greek_ages)
+    fallback = any(source in {"REST", "CACHED"} for source in quote_sources | greek_sources)
+    candidate.quote_source = "/".join(sorted(quote_sources)) if quote_sources else "UNKNOWN"
+    candidate.greek_source = "/".join(sorted(greek_sources)) if greek_sources else "UNKNOWN"
+    candidate.quote_freshness_seconds = round(max(age for age in quote_ages if age is not None), 2) if any(age is not None for age in quote_ages) else None
+    candidate.greek_freshness_seconds = round(max(age for age in greek_ages if age is not None), 2) if any(age is not None for age in greek_ages) else None
+    if missing_quote or missing_greek:
+        candidate.data_confidence = "MISSING"
+    elif stale_quote or stale_greek:
+        candidate.data_confidence = "STALE"
+    elif fallback:
+        candidate.data_confidence = "FALLBACK"
+    else:
+        candidate.data_confidence = "LIVE"
+    return candidate
+
+
+def mark_candidate_live_dxlink(candidate: StrategyCandidate) -> StrategyCandidate:
+    candidate.quote_source = "DXLINK"
+    candidate.greek_source = "DXLINK"
+    candidate.quote_freshness_seconds = 0.0
+    candidate.greek_freshness_seconds = 0.0
+    candidate.data_confidence = "LIVE"
+    return candidate
+
+
+def candidate_data_tags(candidate: StrategyCandidate) -> list[str]:
+    tags: list[str] = []
+    if candidate.data_confidence == "MISSING":
+        tags.append("[MISSING-DATA]")
+    if candidate.data_confidence == "STALE":
+        tags.append("[STALE-DATA]")
+    if candidate.data_confidence == "FALLBACK":
+        tags.append("[FALLBACK-DATA]")
+    if candidate.quote_freshness_seconds is not None and candidate.quote_freshness_seconds > MAX_QUOTE_AGE_SECONDS:
+        tags.append("[STALE-QUOTE]")
+    if candidate.greek_freshness_seconds is not None and candidate.greek_freshness_seconds > MAX_GREEK_AGE_SECONDS:
+        tags.append("[STALE-GREEK]")
+    return tags
+
+
 def parse_widths(width_arg: str) -> tuple[bool, list[float]]:
     if width_arg.lower() == "auto":
         return True, AUTO_WIDTHS
@@ -2022,6 +2351,7 @@ def status_style(status: str) -> str:
     return {
         "PASS": "bold green",
         "PASS-BUT-SKINNY": "bold yellow",
+        "PASS-BUT-CONFIRM": "bold yellow",
         "PORTFOLIO-BLOCK": "bold magenta",
         "SETUP-BLOCK": "bold red",
         "NO-TRADE": "dim",
@@ -2067,6 +2397,12 @@ def print_candidate_panels(
                 f"cr/w {candidate.credit_to_width:.1%} | cr/risk {candidate.credit_to_max_risk:.1%} | "
                 f"fill {quality.fill_quality} | ba {candidate.bid_ask_spread_quality:.0%} | short delta {short_delta:.2f} | DTE {candidate.dte}"
             ),
+            (
+                f"data {candidate.data_confidence} | quotes {candidate.quote_source}"
+                f"{f' {candidate.quote_freshness_seconds:.0f}s' if candidate.quote_freshness_seconds is not None else ''} | "
+                f"greeks {candidate.greek_source}"
+                f"{f' {candidate.greek_freshness_seconds:.0f}s' if candidate.greek_freshness_seconds is not None else ''}"
+            ),
             f"shorts: {shorts}",
         ]
         if quality.warnings:
@@ -2104,11 +2440,12 @@ def result_rank(status: str) -> int:
     return {
         "PASS": 0,
         "PASS-BUT-SKINNY": 1,
-        "PORTFOLIO-BLOCK": 2,
-        "SETUP-BLOCK": 3,
-        "NO-TRADE": 4,
-        "NO TRADE": 4,
-        "BLOCK": 5,
+        "PASS-BUT-CONFIRM": 2,
+        "PORTFOLIO-BLOCK": 3,
+        "SETUP-BLOCK": 4,
+        "NO-TRADE": 5,
+        "NO TRADE": 5,
+        "BLOCK": 6,
         "EXPIRY RISK": 0,
         "TAKE PROFIT": 1,
         "DEFEND": 2,
@@ -2160,15 +2497,34 @@ def best_existing_position_blocked_setup(results: list[SymbolScanResult]) -> Sym
     return best_raw if existing_position_blocked(best_raw) else None
 
 
-def best_actionable_setup(results: list[SymbolScanResult]) -> SymbolScanResult | None:
+def best_actionable_setup(results: list[SymbolScanResult], allow_fallback_actionable: bool = False) -> SymbolScanResult | None:
+    actionable_statuses = {"PASS", "PASS-BUT-SKINNY"}
+    if allow_fallback_actionable:
+        actionable_statuses.add("PASS-BUT-CONFIRM")
     return next(
-        (result for result in sort_symbol_results(results) if result.status in {"PASS", "PASS-BUT-SKINNY"} and result.candidate),
+        (result for result in sort_symbol_results(results) if result.status in actionable_statuses and result.candidate),
         None,
     )
 
 
-def scored_entry_quality(candidate: StrategyCandidate, decision: RiskDecision, strict_liquidity: bool = False) -> EntryQuality:
-    return liquidity_quality(candidate, entry_quality(candidate, decision), strict_liquidity)
+def scored_entry_quality(
+    candidate: StrategyCandidate,
+    decision: RiskDecision,
+    strict_liquidity: bool = False,
+    require_live_data: bool = False,
+    allow_fallback_actionable: bool = False,
+) -> EntryQuality:
+    quality = liquidity_quality(candidate, entry_quality(candidate, decision), strict_liquidity)
+    for tag in candidate_data_tags(candidate):
+        if tag not in quality.liquidity_tags:
+            quality.liquidity_tags.append(tag)
+    if candidate.data_confidence in {"MISSING", "STALE"}:
+        quality.status = "BLOCK"
+    elif require_live_data and candidate.data_confidence != "LIVE":
+        quality.status = "BLOCK"
+    elif candidate.data_confidence == "FALLBACK" and not allow_fallback_actionable and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
+        quality.status = "PASS-BUT-CONFIRM"
+    return quality
 
 
 def best_candidate_for_symbol(
@@ -2176,11 +2532,13 @@ def best_candidate_for_symbol(
     state: PortfolioState,
     settings: Settings,
     strict_liquidity: bool = False,
+    require_live_data: bool = False,
+    allow_fallback_actionable: bool = False,
 ) -> tuple[StrategyCandidate, EntryQuality, RiskDecision] | None:
     scored: list[tuple[StrategyCandidate, EntryQuality, RiskDecision]] = []
     for candidate in candidates:
         decision = check_risk(candidate, state, settings)
-        scored.append((candidate, scored_entry_quality(candidate, decision, strict_liquidity), decision))
+        scored.append((candidate, scored_entry_quality(candidate, decision, strict_liquidity, require_live_data, allow_fallback_actionable), decision))
     if not scored:
         return None
     return min(scored, key=lambda item: (result_rank(item[1].status), -item[0].credit_to_width, item[0].max_risk))
@@ -2228,7 +2586,7 @@ def compact_tags(candidate: StrategyCandidate | None, quality: EntryQuality | No
 def watchlist_status(candidate: StrategyCandidate | None, quality: EntryQuality | None, decision: RiskDecision | None) -> str:
     if decision and any(existing_position_reason(reason) for reason in decision.reasons):
         return "SETUP-BLOCK"
-    if quality and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
+    if quality and quality.status in {"PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM"}:
         return quality.status
     if quality and any(tag in quality.liquidity_tags for tag in {"[ILLIQUID]", "[BAD-FILL]"}):
         return "SETUP-BLOCK"
@@ -2439,6 +2797,11 @@ async def evaluate_symbol_scan(
     data_status: MarketDataStatus | None = None,
     strict_liquidity: bool = False,
     ivr: float | None = None,
+    market_data: DXLinkScanMarketData | None = None,
+    max_quote_age_seconds: float = MAX_QUOTE_AGE_SECONDS,
+    max_greek_age_seconds: float = MAX_GREEK_AGE_SECONDS,
+    require_live_data: bool = False,
+    allow_fallback_actionable: bool = False,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -2469,27 +2832,69 @@ async def evaluate_symbol_scan(
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
 
     auto_width, widths = parse_widths(width_arg)
-    greeks, quotes = await collect_scan_market_data(
-        session,
-        symbol,
-        expiration,
-        dte,
-        options,
-        widths,
-        target_delta,
-        greeks_timeout,
-        quote_timeout,
-        data_status,
-    )
+    if symbol in {open_symbol.upper() for open_symbol in state.open_strategy_symbols}:
+        return SymbolScanResult(
+            symbol=symbol,
+            status="SETUP-BLOCK",
+            strategy="existing-position",
+            note="[EXISTING-POSITION]",
+            ivr=ivr,
+            target_dte=target_dte,
+            expiration_cycle=selected_expiration.cycle,
+        )
+
+    cache: MarketDataSnapshotCache | None = market_data.cache if market_data else None
+    if market_data:
+        greek_options = reasonable_greek_options(options)
+        greek_symbols = [option.streamer_symbol for option in greek_options]
+        await market_data.collect_greeks(greek_symbols)
+        greeks = cache_greeks(market_data.cache, [option.streamer_symbol for option in options], max_greek_age_seconds)
+        quotes: dict[str, QuotePoint] = {}
+    else:
+        greeks, quotes = await collect_scan_market_data(
+            session,
+            symbol,
+            expiration,
+            dte,
+            options,
+            widths,
+            target_delta,
+            greeks_timeout,
+            quote_timeout,
+            data_status,
+        )
     if not greeks:
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+
+    if market_data:
+        preview: list[StrategyCandidate] = []
+        for width in widths:
+            preview.extend(build_candidates(symbol, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False))
+        quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
+        missing_candidate_greeks = [
+            streamer_symbol
+            for streamer_symbol in quote_symbols
+            if market_data.cache.get_greeks(streamer_symbol) is None
+        ]
+        if missing_candidate_greeks:
+            await market_data.collect_greeks(missing_candidate_greeks)
+            greeks = cache_greeks(market_data.cache, [option.streamer_symbol for option in options], max_greek_age_seconds)
+        await market_data.collect_quotes(quote_symbols)
+        quotes = cache_quotes(market_data.cache, quote_symbols, max_quote_age_seconds)
 
     all_candidates: list[StrategyCandidate] = []
     for width in widths:
         all_candidates.extend(build_candidates(symbol, expiration, dte, options, greeks, quotes, width, target_delta))
+    if cache:
+        all_candidates = [
+            annotate_candidate_market_data(candidate, cache, max_quote_age_seconds, max_greek_age_seconds)
+            for candidate in all_candidates
+        ]
+    else:
+        all_candidates = [mark_candidate_live_dxlink(candidate) for candidate in all_candidates]
 
     selected = select_auto_width_candidates(all_candidates, state, settings) if auto_width else all_candidates
-    best = best_candidate_for_symbol(selected, state, settings, strict_liquidity)
+    best = best_candidate_for_symbol(selected, state, settings, strict_liquidity, require_live_data, allow_fallback_actionable)
     if best:
         candidate, quality, decision = best
         status = watchlist_status(candidate, quality, decision)
@@ -2547,12 +2952,21 @@ def print_data_quality(data_status: MarketDataStatus) -> None:
         lines.append(warning)
     if lines:
         lines.append("")
-    lines.extend([
-        f"DXLink quotes: {'available' if data_status.dxlink_quotes_available else 'unavailable'}",
-        f"DXLink greeks: {'available' if data_status.dxlink_greeks_available else 'unavailable'}",
-        f"Fallback: {data_status.fallback}",
-    ])
-    if data_status.debug and data_status.debug_lines:
+    if data_status.quote_requested_symbols or data_status.greek_requested_symbols:
+        lines.extend([
+            f"DXLink quotes: {data_status.fresh_quote_count}/{len(data_status.quote_requested_symbols)} fresh",
+            f"DXLink Greeks: {data_status.fresh_greek_count}/{len(data_status.greek_requested_symbols)} fresh",
+            f"Stale: {data_status.stale_count}",
+            f"Fallback: {data_status.fallback_count if data_status.fallback_count else data_status.fallback}",
+            f"Missing: {data_status.missing_count}",
+        ])
+    else:
+        lines.extend([
+            f"DXLink quotes: {'available' if data_status.dxlink_quotes_available else 'unavailable'}",
+            f"DXLink greeks: {'available' if data_status.dxlink_greeks_available else 'unavailable'}",
+            f"Fallback: {data_status.fallback}",
+        ])
+    if (data_status.debug or data_status.debug_dxlink) and data_status.debug_lines:
         lines.append("")
         lines.extend(data_status.debug_lines)
     border = "yellow" if not (data_status.dxlink_quotes_available and data_status.dxlink_greeks_available) else "green"
@@ -2664,6 +3078,12 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
             f"credit ${candidate.credit_mid:.2f} | max risk ${candidate.max_risk:,.0f} | "
             f"credit/width {candidate.credit_to_width:.0%} | fill {result.fill_quality or (result.quality.fill_quality if result.quality else 'UNKNOWN')}"
         ),
+        (
+            f"data: {candidate.data_confidence} | quotes {candidate.quote_source}"
+            f"{f' {candidate.quote_freshness_seconds:.0f}s' if candidate.quote_freshness_seconds is not None else ''} | "
+            f"greeks {candidate.greek_source}"
+            f"{f' {candidate.greek_freshness_seconds:.0f}s' if candidate.greek_freshness_seconds is not None else ''}"
+        ),
         f"breakevens: {candidate_breakevens(candidate)}",
         f"entry: {candidate_entry_guidance(candidate, result.quality)}",
         f"management: {candidate_management_guidance(candidate)}",
@@ -2671,9 +3091,12 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
     return Panel("\n".join(lines), title=title, border_style=status_style(result.status).replace("bold ", ""), box=box.ROUNDED)
 
 
-def print_watchlist_expansions(results: list[SymbolScanResult], expand_all: bool) -> None:
+def print_watchlist_expansions(results: list[SymbolScanResult], expand_all: bool, allow_fallback_actionable: bool = False) -> None:
     sorted_results = sort_symbol_results(results)
-    actionable = [result for result in sorted_results if result.status in {"PASS", "PASS-BUT-SKINNY"} and result.candidate]
+    actionable_statuses = {"PASS", "PASS-BUT-SKINNY"}
+    if allow_fallback_actionable:
+        actionable_statuses.add("PASS-BUT-CONFIRM")
+    actionable = [result for result in sorted_results if result.status in actionable_statuses and result.candidate]
     if expand_all:
         for result in actionable:
             console.print(watchlist_detail_panel(result, f"Setup Details: {result.symbol}"))
@@ -2682,12 +3105,12 @@ def print_watchlist_expansions(results: list[SymbolScanResult], expand_all: bool
             if fallback:
                 console.print(watchlist_detail_panel(fallback, f"Setup Details: {fallback.symbol}"))
         return
-    selected = best_actionable_setup(results) or next(
+    selected = best_actionable_setup(results, allow_fallback_actionable) or next(
         (result for result in sorted_results if result.status == "PORTFOLIO-BLOCK" and result.candidate),
         None,
     )
     if selected:
-        title = "Best Actionable Setup" if selected.status in {"PASS", "PASS-BUT-SKINNY"} else "Best Setup If Portfolio Risk Allowed"
+        title = "Best Actionable Setup" if selected.status in actionable_statuses else "Best Setup If Portfolio Risk Allowed"
         console.print(watchlist_detail_panel(selected, title))
 
 
@@ -2700,13 +3123,15 @@ def print_watchlist_results(
     data_status: MarketDataStatus | None = None,
     expand_all: bool = False,
     strict_liquidity: bool = False,
+    allow_fallback_actionable: bool = False,
 ) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
-    counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
+    counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
     for result in results:
         counts[result.status] = counts.get(result.status, 0) + 1
     summary = (
         f"PASS {counts['PASS']} | SKINNY {counts['PASS-BUT-SKINNY']} | "
+        f"CONFIRM {counts['PASS-BUT-CONFIRM']} | "
         f"PORT-BLOCK {counts['PORTFOLIO-BLOCK']} | SETUP-BLOCK {counts['SETUP-BLOCK']} | "
         f"NO-TRADE {counts['NO-TRADE']}"
     )
@@ -2754,9 +3179,9 @@ def print_watchlist_results(
     console.print(table)
     if not filtered:
         console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
-    print_watchlist_expansions(results, expand_all)
+    print_watchlist_expansions(results, expand_all, allow_fallback_actionable)
     sorted_results = sort_symbol_results(results)
-    actionable = best_actionable_setup(results)
+    actionable = best_actionable_setup(results, allow_fallback_actionable)
     existing_position_block = best_existing_position_blocked_setup(results)
     portfolio_allowed = next(
         (
@@ -2807,6 +3232,8 @@ def limited_symbols(symbols: list[str], max_symbols: int) -> tuple[list[str], st
 
 
 async def scan_watchlist(args: argparse.Namespace) -> None:
+    from tastytrade import DXLinkStreamer
+
     settings = Settings.from_env()
     session = make_session(settings)
     title = args.watchlist or "Manual symbols"
@@ -2820,7 +3247,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         return
     total_symbols = len(symbols)
     symbols, limit_message = limited_symbols(symbols, args.max_symbols)
-    data_status = MarketDataStatus(debug=args.debug)
+    data_status = MarketDataStatus(debug=args.debug, debug_dxlink=getattr(args, "debug_dxlink", False))
     results: list[SymbolScanResult] = []
     console.print(f"[dim]{limit_message}[/dim]")
     ivrs = await collect_ivrs(session, symbols)
@@ -2842,25 +3269,103 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     )
     if not passing_symbols and removed_count:
         console.print(Panel("No symbols passed IVR filter.", border_style="yellow"))
-    for symbol in passing_symbols:
-        results.append(
-            await evaluate_symbol_scan(
-                session,
-                symbol,
-                state,
-                settings,
-                args.dte_min,
-                args.dte_max,
-                args.target_dte,
-                args.expiration_cycle,
-                args.width,
-                args.target_delta,
-                args.greeks_timeout,
-                args.quote_timeout,
-                data_status,
-                args.strict_liquidity,
-                ivrs.get(symbol.upper()),
+    cache = MarketDataSnapshotCache()
+    market_data: DXLinkScanMarketData | None = None
+    use_shared_streamer = passing_symbols and session.__class__ is not object
+    if use_shared_streamer:
+        try:
+            async with DXLinkStreamer(session) as streamer:
+                if data_status.debug_dxlink:
+                    data_status.debug_lines.append("DXLink streamer connection opened once for scan-watchlist")
+                market_data = DXLinkScanMarketData(
+                    streamer,
+                    cache,
+                    data_status,
+                    chunk_size=getattr(args, "dxlink_chunk_size", DXLINK_CHUNK_SIZE),
+                    retry_chunk_size=DXLINK_RETRY_CHUNK_SIZE,
+                    greek_timeout_seconds=getattr(args, "dxlink_greek_timeout_seconds", args.greeks_timeout),
+                    quote_timeout_seconds=getattr(args, "dxlink_quote_timeout_seconds", args.quote_timeout),
+                )
+                for symbol in passing_symbols:
+                    results.append(
+                        await evaluate_symbol_scan(
+                            session,
+                            symbol,
+                            state,
+                            settings,
+                            args.dte_min,
+                            args.dte_max,
+                            args.target_dte,
+                            args.expiration_cycle,
+                            args.width,
+                            args.target_delta,
+                            args.greeks_timeout,
+                            args.quote_timeout,
+                            data_status,
+                            args.strict_liquidity,
+                            ivrs.get(symbol.upper()),
+                            market_data=market_data,
+                            max_quote_age_seconds=getattr(args, "max_quote_age_seconds", MAX_QUOTE_AGE_SECONDS),
+                            max_greek_age_seconds=getattr(args, "max_greek_age_seconds", MAX_GREEK_AGE_SECONDS),
+                            require_live_data=getattr(args, "require_live_data", False),
+                            allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
+                        )
+                    )
+        except Exception as exc:
+            data_status.mark_quotes_unavailable(exc)
+            data_status.mark_greeks_unavailable(exc)
+            if data_status.debug_dxlink:
+                data_status.debug_lines.append(f"DXLink shared streamer failed; falling back per symbol: {type(exc).__name__}: {exc}")
+            for symbol in passing_symbols:
+                results.append(
+                    await evaluate_symbol_scan(
+                        session,
+                        symbol,
+                        state,
+                        settings,
+                        args.dte_min,
+                        args.dte_max,
+                        args.target_dte,
+                        args.expiration_cycle,
+                        args.width,
+                        args.target_delta,
+                        args.greeks_timeout,
+                        args.quote_timeout,
+                        data_status,
+                        args.strict_liquidity,
+                        ivrs.get(symbol.upper()),
+                        require_live_data=getattr(args, "require_live_data", False),
+                        allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
+                    )
+                )
+    else:
+        for symbol in passing_symbols:
+            results.append(
+                await evaluate_symbol_scan(
+                    session,
+                    symbol,
+                    state,
+                    settings,
+                    args.dte_min,
+                    args.dte_max,
+                    args.target_dte,
+                    args.expiration_cycle,
+                    args.width,
+                    args.target_delta,
+                    args.greeks_timeout,
+                    args.quote_timeout,
+                    data_status,
+                    args.strict_liquidity,
+                    ivrs.get(symbol.upper()),
+                    require_live_data=getattr(args, "require_live_data", False),
+                    allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
+                )
             )
+    if market_data:
+        data_status.update_snapshot_counts(
+            cache,
+            getattr(args, "max_quote_age_seconds", MAX_QUOTE_AGE_SECONDS),
+            getattr(args, "max_greek_age_seconds", MAX_GREEK_AGE_SECONDS),
         )
     print_watchlist_results(
         title,
@@ -2871,6 +3376,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         data_status if passing_symbols else None,
         args.expand_all,
         args.strict_liquidity,
+        getattr(args, "allow_fallback_actionable", False),
     )
 
 
@@ -2936,6 +3442,7 @@ async def scan(args: argparse.Namespace) -> None:
         candidates.extend(
             build_candidates(args.symbol.upper(), expiration, dte, options, greeks, quotes, width, args.target_delta)
         )
+    candidates = [mark_candidate_live_dxlink(candidate) for candidate in candidates]
     # Single-symbol scans show IVR context but do not pre-filter out candidates.
     smallest_candidate = smallest_available_candidate(candidates)
     if auto_width:
@@ -3331,6 +3838,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--include-no-ivr", action="store_true")
     scan_p.add_argument("--greeks-timeout", type=float, default=8)
     scan_p.add_argument("--quote-timeout", type=float, default=5)
+    scan_p.add_argument("--require-live-data", action="store_true")
+    scan_p.add_argument("--allow-fallback-actionable", action="store_true")
+    scan_p.add_argument("--dxlink-chunk-size", type=int, default=DXLINK_CHUNK_SIZE)
+    scan_p.add_argument("--dxlink-greek-timeout-seconds", type=float, default=DXLINK_GREEK_TIMEOUT_SECONDS)
+    scan_p.add_argument("--dxlink-quote-timeout-seconds", type=float, default=DXLINK_QUOTE_TIMEOUT_SECONDS)
+    scan_p.add_argument("--max-quote-age-seconds", type=float, default=MAX_QUOTE_AGE_SECONDS)
+    scan_p.add_argument("--max-greek-age-seconds", type=float, default=MAX_GREEK_AGE_SECONDS)
+    scan_p.add_argument("--debug-dxlink", action="store_true")
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
     scan_p.add_argument("--strict-liquidity", action="store_true")
@@ -3355,6 +3870,14 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--quote-timeout", type=float, default=4)
     watch_scan.add_argument("--account")
     watch_scan.add_argument("--debug", action="store_true")
+    watch_scan.add_argument("--require-live-data", action="store_true")
+    watch_scan.add_argument("--allow-fallback-actionable", action="store_true")
+    watch_scan.add_argument("--dxlink-chunk-size", type=int, default=DXLINK_CHUNK_SIZE)
+    watch_scan.add_argument("--dxlink-greek-timeout-seconds", type=float, default=DXLINK_GREEK_TIMEOUT_SECONDS)
+    watch_scan.add_argument("--dxlink-quote-timeout-seconds", type=float, default=DXLINK_QUOTE_TIMEOUT_SECONDS)
+    watch_scan.add_argument("--max-quote-age-seconds", type=float, default=MAX_QUOTE_AGE_SECONDS)
+    watch_scan.add_argument("--max-greek-age-seconds", type=float, default=MAX_GREEK_AGE_SECONDS)
+    watch_scan.add_argument("--debug-dxlink", action="store_true")
     watch_scan.add_argument("--expand-all", action="store_true")
     watch_scan.add_argument("--strict-liquidity", action="store_true")
 

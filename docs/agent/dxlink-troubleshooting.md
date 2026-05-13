@@ -19,6 +19,9 @@ Do not describe planned or desired behavior as current behavior.
 - Collection loops until all requested symbols are received or the timeout expires.
 - Inner event reads use `asyncio.wait_for(..., timeout=0.75)`.
 - Partial or missing DXLink data can mark quotes or greeks unavailable when `MarketDataStatus` is supplied.
+- `scan-watchlist` uses one shared DXLink streamer for scanner candidate data when a real tastytrade session is available.
+- Watchlist DXLink subscriptions are chunked. Defaults are 50 symbols per chunk and 25 symbols per retry chunk.
+- Watchlist scanner data is cached for the command run and checked for freshness before candidates can PASS.
 
 ## Confirmed Timeout Flags
 
@@ -34,6 +37,7 @@ Do not describe planned or desired behavior as current behavior.
 ## Confirmed Debug Behavior
 
 - `scan-watchlist --debug` enables raw `MarketDataStatus` debug lines.
+- `scan-watchlist --debug-dxlink` shows shared streamer, requested/received/missing counts, chunk attempts, and sample subscription symbols.
 - `monitor --debug` shows exception details for position lookup failures.
 - `monitor --debug-live-pnl` prints per-leg quote and P/L debug details.
 - `journal --debug-live-pnl` prints live P/L debug details for matching open trades.
@@ -47,7 +51,6 @@ Do not describe planned or desired behavior as current behavior.
 
 ## Do Not
 
-- Do not document retry/backoff as implemented; `verify in code`.
+- Do not document daemon or cross-command market-data caching as implemented.
 - Do not document REST recovery as implemented; `verify in code`.
-- Do not document stale-cache handling as implemented; `verify in code`.
 - Do not hide DXLink timeout or missing-data failures.

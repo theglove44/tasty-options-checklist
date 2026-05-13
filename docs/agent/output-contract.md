@@ -40,6 +40,8 @@ Do not describe planned or desired behavior as current behavior.
   - best actionable setup / best setup if portfolio risk allowed
   - main no-trade reason and skipped-liquidity count
   - data-quality panel when `MarketDataStatus` is passed
+- Watchlist expanded setup details include candidate data confidence, quote source/freshness, and Greek source/freshness.
+- Watchlist data-quality output can summarize fresh quote/Greek counts plus stale, fallback, and missing counts.
 
 ## Confirmed Monitor and Journal Output
 
