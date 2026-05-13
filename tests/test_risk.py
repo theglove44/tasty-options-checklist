@@ -31,6 +31,8 @@ from tasty_checklist import (
     check_risk,
     classify_portfolio_health,
     compact_tags,
+    collect_greek_points,
+    collect_quotes,
     dte_bucket_label,
     entry_quality,
     EntryQuality,
@@ -1040,6 +1042,74 @@ def test_market_data_status_debug_includes_raw_exception(capsys):
 
     output = capsys.readouterr().out
     assert "DXLink greeks unavailable: TimeoutError: ReadTimeout" in output
+
+
+def test_collect_quotes_retries_transient_dxlink_open_failure(monkeypatch):
+    import tastytrade
+
+    class FakeQuoteStreamer:
+        attempts = 0
+
+        def __init__(self, session):
+            self.session = session
+
+        async def __aenter__(self):
+            type(self).attempts += 1
+            if type(self).attempts == 1:
+                raise TimeoutError("open timed out")
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def subscribe(self, event_type, symbols):
+            self.symbols = symbols
+
+        async def get_event(self, event_type):
+            return SimpleNamespace(event_symbol=".SPY", bid_price=1.0, ask_price=1.2, price=1.1)
+
+    monkeypatch.setattr(tastytrade, "DXLinkStreamer", FakeQuoteStreamer)
+    status = MarketDataStatus(debug=True)
+
+    quotes = asyncio.run(collect_quotes(object(), [".SPY"], timeout=0.1, data_status=status))
+
+    assert FakeQuoteStreamer.attempts == 2
+    assert quotes[".SPY"].bid == 1.0
+    assert status.dxlink_quotes_available
+
+
+def test_collect_greeks_retries_transient_dxlink_open_failure(monkeypatch):
+    import tastytrade
+
+    class FakeGreekStreamer:
+        attempts = 0
+
+        def __init__(self, session):
+            self.session = session
+
+        async def __aenter__(self):
+            type(self).attempts += 1
+            if type(self).attempts == 1:
+                raise TimeoutError("open timed out")
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def subscribe(self, event_type, symbols):
+            self.symbols = symbols
+
+        async def get_event(self, event_type):
+            return SimpleNamespace(event_symbol=".SPY", delta=0.2, theta=-0.01)
+
+    monkeypatch.setattr(tastytrade, "DXLinkStreamer", FakeGreekStreamer)
+    status = MarketDataStatus(debug=True)
+
+    greeks = asyncio.run(collect_greek_points(object(), [".SPY"], timeout=0.1, data_status=status))
+
+    assert FakeGreekStreamer.attempts == 2
+    assert greeks[".SPY"].delta == 0.2
+    assert status.dxlink_greeks_available
 
 
 def test_symbol_results_rank_pass_skinny_no_trade_block():
