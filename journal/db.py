@@ -24,12 +24,16 @@ CREATE TABLE IF NOT EXISTS trades (
     quantity INTEGER,
     strikes TEXT,
     entry_credit REAL,
+    entry_debit REAL,
     exit_debit REAL,
     max_risk REAL,
+    max_profit REAL,
     realised_pnl REAL,
     pnl_pct_of_max REAL,
     winner INTEGER,
     status TEXT,
+    opening_side TEXT DEFAULT 'UNKNOWN',
+    premium_capture REAL,
     notes TEXT DEFAULT '',
     tags TEXT DEFAULT '',
     source_account TEXT,
@@ -51,12 +55,16 @@ MIGRATIONS: dict[str, str] = {
     "quantity": "ALTER TABLE trades ADD COLUMN quantity INTEGER",
     "strikes": "ALTER TABLE trades ADD COLUMN strikes TEXT",
     "entry_credit": "ALTER TABLE trades ADD COLUMN entry_credit REAL",
+    "entry_debit": "ALTER TABLE trades ADD COLUMN entry_debit REAL",
     "exit_debit": "ALTER TABLE trades ADD COLUMN exit_debit REAL",
     "max_risk": "ALTER TABLE trades ADD COLUMN max_risk REAL",
+    "max_profit": "ALTER TABLE trades ADD COLUMN max_profit REAL",
     "realised_pnl": "ALTER TABLE trades ADD COLUMN realised_pnl REAL",
     "pnl_pct_of_max": "ALTER TABLE trades ADD COLUMN pnl_pct_of_max REAL",
     "winner": "ALTER TABLE trades ADD COLUMN winner INTEGER",
     "status": "ALTER TABLE trades ADD COLUMN status TEXT",
+    "opening_side": "ALTER TABLE trades ADD COLUMN opening_side TEXT DEFAULT 'UNKNOWN'",
+    "premium_capture": "ALTER TABLE trades ADD COLUMN premium_capture REAL",
     "notes": "ALTER TABLE trades ADD COLUMN notes TEXT DEFAULT ''",
     "tags": "ALTER TABLE trades ADD COLUMN tags TEXT DEFAULT ''",
     "source_account": "ALTER TABLE trades ADD COLUMN source_account TEXT",
@@ -92,6 +100,7 @@ def row_to_trade(row: sqlite3.Row) -> JournalTrade:
     data["notes"] = data["notes"] or ""
     data["tags"] = data["tags"] or ""
     data["status"] = data["status"] or "UNKNOWN"
+    data["opening_side"] = data["opening_side"] or "UNKNOWN"
     return JournalTrade(**data)
 
 

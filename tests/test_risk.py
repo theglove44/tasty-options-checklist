@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from journal import db as journal_db
 from journal.models import JournalTrade
-from journal.stats import group_stats, premium_capture, stat_block
+from journal.stats import group_stats, premium_capture, return_on_debit, stat_block
 from tasty.watchlists import resolve_symbols
 import tasty_checklist as checklist_module
 
@@ -47,6 +47,7 @@ from tasty_checklist import (
     group_open_strategies,
     journal_live_pnl_for_strategy,
     journal_live_pnl_text,
+    journal_entry_text,
     journal_trade_from_strategy,
     leg_live_pnl,
     leg_liquidity_grade,
@@ -82,6 +83,7 @@ from tasty_checklist import (
     sort_symbol_results,
     strategy_live_pnl,
     SymbolScanResult,
+    sync_journal,
     validate_candidate_structure,
     verdict_line,
     watchlist_status,
@@ -1823,6 +1825,146 @@ def test_put_credit_spread_live_pnl_sums_leg_contributions():
     )[0]
 
     assert strategy_live_pnl(strategy, {}) == 10.0
+
+
+def single_option_leg(option_type="call", quantity=1, avg=0.50, mark=0.70) -> PositionLeg:
+    exp = date(2026, 6, 19)
+    suffix = "C" if option_type == "call" else "P"
+    return PositionLeg(
+        symbol=f"F    260619{suffix}00012000",
+        streamer_symbol=f".F260619{suffix}12",
+        underlying="F",
+        expiration=exp,
+        option_type=option_type,
+        strike=12,
+        quantity=quantity,
+        average_open_price=avg,
+        current_mark=mark,
+    )
+
+
+def test_single_leg_option_grouping_classifies_long_and_short_options():
+    assert group_open_strategies([single_option_leg("call", 1)])[0].strategy == "long-call"
+    assert group_open_strategies([single_option_leg("put", 1)])[0].strategy == "long-put"
+    assert group_open_strategies([single_option_leg("call", -1)])[0].strategy == "short-call"
+    assert group_open_strategies([single_option_leg("put", -1)])[0].strategy == "short-put"
+
+
+def test_long_call_journal_uses_entry_debit_and_max_risk():
+    strategy = group_open_strategies([single_option_leg("call", 1, avg=0.42, mark=0.50)])[0]
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+
+    assert trade.strategy_type == "long-call"
+    assert trade.entry_credit is None
+    assert trade.entry_debit == 0.42
+    assert trade.opening_side == "DEBIT"
+    assert trade.max_risk == 42.0
+
+
+def test_sync_journal_handles_long_call_without_entry_credit(monkeypatch, tmp_path):
+    strategy = group_open_strategies([single_option_leg("call", 1, avg=0.42, mark=0.50)])[0]
+    db_path = tmp_path / "journal.sqlite3"
+
+    async def fake_get_account(session, settings, account_number):
+        return SimpleNamespace(account_number="acct")
+
+    async def fake_live_open_strategy_context(session, settings, source_account, quote_timeout):
+        return (
+            PortfolioState(net_liq=50_000, open_positions=1, open_risk=42),
+            [strategy],
+            {},
+            {},
+            {},
+        )
+
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
+    monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
+    monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False)))
+    rows = journal_db.list_trades({"limit": 10}, db_path)
+
+    assert len(rows) == 1
+    assert rows[0].strategy_type == "long-call"
+    assert rows[0].entry_credit is None
+    assert rows[0].entry_debit == 0.42
+    assert rows[0].opening_side == "DEBIT"
+
+
+def test_long_call_live_pnl_and_journal_text_uses_debit_basis():
+    strategy = group_open_strategies([single_option_leg("call", 1, avg=0.50, mark=0.70)])[0]
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+    quotes = {".F260619C12": QuotePoint(symbol=".F260619C12", bid=0.70, ask=0.72)}
+    row = journal_live_pnl_for_strategy(trade, strategy, quotes, "acct")
+
+    assert strategy_live_pnl(strategy, quotes) == 20.0
+    assert row.pnl == 20.0
+    assert row.pnl_pct == 0.40
+    assert journal_live_pnl_text(trade, {trade.trade_id: row}) == "+$20 (+40%) live"
+    assert journal_entry_text(trade) == "entry debit $0.50"
+
+
+def test_long_call_journal_display_does_not_show_premium_capture(capsys):
+    trade = sample_journal_trade(strategy="long-call", pnl=20.0)
+    trade = JournalTrade(**{**trade.__dict__, "entry_credit": None, "entry_debit": 0.50, "opening_side": "DEBIT"})
+
+    assert premium_capture(trade) is None
+    assert return_on_debit(trade) == 0.4
+
+
+def test_stats_separate_debit_return_from_credit_premium_capture():
+    credit = sample_journal_trade(trade_id="credit", strategy="put-credit-spread", pnl=50.0)
+    debit = JournalTrade(
+        **{
+            **sample_journal_trade(trade_id="debit", strategy="long-call", pnl=20.0).__dict__,
+            "entry_credit": None,
+            "entry_debit": 0.50,
+            "opening_side": "DEBIT",
+        }
+    )
+    stats = group_stats([credit, debit], "strategy")
+
+    assert stats["put-credit-spread"].average_premium_capture == 0.5
+    assert stats["put-credit-spread"].average_return_on_debit is None
+    assert stats["long-call"].average_premium_capture is None
+    assert stats["long-call"].average_return_on_debit == 0.4
+
+
+def test_unknown_complex_journal_does_not_crash():
+    exp = date(2026, 6, 19)
+    legs = [
+        PositionLeg(symbol="F    260619C00012000", streamer_symbol=".F12C", underlying="F", expiration=exp, option_type="call", strike=12, quantity=1, average_open_price=0.50),
+        PositionLeg(symbol="F    260619C00013000", streamer_symbol=".F13C", underlying="F", expiration=exp, option_type="call", strike=13, quantity=1, average_open_price=0.25),
+    ]
+    strategy = group_open_strategies(legs)[0]
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+
+    assert strategy.strategy == "unknown-complex"
+    assert trade.max_risk is None
+    assert "[REVIEW]" in trade.tags
+
+
+def test_monitor_handles_long_call_without_short_strike_proximity():
+    strategy = group_open_strategies([single_option_leg("call", 1, avg=0.50, mark=0.70)])[0]
+    quotes = {".F260619C12": QuotePoint(symbol=".F260619C12", bid=0.70, ask=0.72)}
+    row = monitor_row(strategy, quotes, {}, {"F": 12.50}, date(2026, 5, 13))
+
+    assert row.strategy == "long-call"
+    assert row.threat == "n/a"
+    assert row.max_risk == 50.0
+    assert row.pnl == 20.0
+    assert row.pnl_pct == 0.40
+
+
+def test_short_single_options_are_review_without_defined_risk():
+    short_call = group_open_strategies([single_option_leg("call", -1, avg=1.00, mark=0.80)])[0]
+    short_put = group_open_strategies([single_option_leg("put", -1, avg=1.00, mark=0.80)])[0]
+
+    assert short_call.max_loss is None
+    assert short_put.max_loss is None
+    assert monitor_row(short_call, {}, {}, {"F": 12}, date(2026, 5, 13)).status == "REVIEW"
+    assert monitor_row(short_put, {}, {}, {"F": 12}, date(2026, 5, 13)).status == "REVIEW"
 
 
 def test_live_close_debit_short_put_spread_winning_twenty_five_dollars():

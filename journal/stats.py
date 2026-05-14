@@ -17,6 +17,7 @@ class StatBlock:
     average_pnl: float | None = None
     average_hold_days: float | None = None
     average_premium_capture: float | None = None
+    average_return_on_debit: float | None = None
     expectancy: float | None = None
     average_winner: float | None = None
     average_loser: float | None = None
@@ -49,12 +50,21 @@ def _parse_date(value: str | None) -> date | None:
 
 
 def premium_capture(trade: JournalTrade) -> float | None:
-    if trade.realised_pnl is None or not trade.entry_credit:
+    if trade.realised_pnl is None or trade.opening_side == "DEBIT" or not trade.entry_credit:
         return None
     gross_credit = trade.entry_credit * max(trade.quantity, 1) * 100
     if gross_credit <= 0:
         return None
     return trade.realised_pnl / gross_credit
+
+
+def return_on_debit(trade: JournalTrade) -> float | None:
+    if trade.realised_pnl is None or trade.opening_side != "DEBIT" or not trade.entry_debit:
+        return None
+    gross_debit = trade.entry_debit * max(trade.quantity, 1) * 100
+    if gross_debit <= 0:
+        return None
+    return trade.realised_pnl / gross_debit
 
 
 def expectancy(pnls: list[float]) -> float | None:
@@ -81,6 +91,7 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
         if opened and closed_at:
             holds.append((closed_at - opened).days)
     captures = [capture for trade in closed if (capture := premium_capture(trade)) is not None]
+    debit_returns = [ret for trade in closed if (ret := return_on_debit(trade)) is not None]
     return StatBlock(
         trades=len(trades),
         open_trades=sum(1 for trade in trades if trade.status == "OPEN"),
@@ -90,6 +101,7 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
         average_pnl=mean(pnls) if pnls else None,
         average_hold_days=mean(holds) if holds else None,
         average_premium_capture=mean(captures) if captures else None,
+        average_return_on_debit=mean(debit_returns) if debit_returns else None,
         expectancy=expectancy(pnls),
         average_winner=mean(winners) if winners else None,
         average_loser=mean(losers) if losers else None,
@@ -129,4 +141,3 @@ def best_worst_setup(trades: list[JournalTrade]) -> tuple[str, str]:
     best = max(averages, key=averages.get)
     worst = min(averages, key=averages.get)
     return best, worst
-

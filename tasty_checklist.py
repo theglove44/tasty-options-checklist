@@ -385,7 +385,9 @@ class OpenStrategy(BaseModel):
     quantity: int
     legs: list[PositionLeg]
     max_loss: float | None = None
+    max_profit: float | None = None
     net_credit: float = 0.0
+    opening_side: str = "UNKNOWN"
     note: str = ""
 
 
@@ -419,6 +421,7 @@ class JournalLivePnl(BaseModel):
     strategy: str
     quantity: int
     entry_credit: float | None
+    entry_debit: float | None = None
     close_debit: float | None
     pnl: float | None
     pnl_pct: float | None
@@ -829,6 +832,34 @@ def vertical_strategy(group_legs: list[PositionLeg], option_type: str) -> OpenSt
         legs=group_legs,
         max_loss=round(max_loss, 2),
         net_credit=net_credit,
+        opening_side="CREDIT",
+    )
+
+
+def single_leg_strategy(leg: PositionLeg) -> OpenStrategy:
+    side = "long" if leg.quantity > 0 else "short"
+    strategy = f"{side}-{leg.option_type}"
+    net_credit = strategy_net_credit([leg])
+    opening_side = "CREDIT" if net_credit > 0 else "DEBIT" if net_credit < 0 else "UNKNOWN"
+    max_loss: float | None = None
+    note = ""
+    if leg.quantity > 0:
+        max_loss = abs(net_credit) if net_credit < 0 else (
+            abs(leg.quantity) * (leg.average_open_price or 0) * leg.multiplier
+        )
+    else:
+        note = "UNDEFINED RISK" if leg.option_type == "call" else "REVIEW REQUIRED"
+    return OpenStrategy(
+        strategy=strategy,
+        underlying=leg.underlying,
+        expiration=leg.expiration,
+        quantity=abs(leg.quantity),
+        legs=[leg],
+        max_loss=round(max_loss, 2) if max_loss is not None else None,
+        max_profit=None,
+        net_credit=net_credit,
+        opening_side=opening_side,
+        note=note,
     )
 
 
@@ -844,19 +875,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
         quantity = min(abs_quantities) if abs_quantities else 0
 
         if len(group_legs) == 1:
-            leg = group_legs[0]
-            strategies.append(
-                OpenStrategy(
-                    strategy="single-leg",
-                    underlying=underlying,
-                    expiration=expiration,
-                    quantity=abs(leg.quantity),
-                    legs=group_legs,
-                    max_loss=None if leg.quantity < 0 else abs(leg.quantity) * (leg.average_open_price or 0) * CONTRACT_MULTIPLIER,
-                    net_credit=strategy_net_credit(group_legs),
-                    note="UNDEFINED RISK" if leg.quantity < 0 else "",
-                )
-            )
+            strategies.append(single_leg_strategy(group_legs[0]))
             continue
 
         put_vertical = vertical_strategy(group_legs, "put")
@@ -892,6 +911,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     legs=group_legs,
                     max_loss=round(max(max_loss, 0), 2),
                     net_credit=net_credit,
+                    opening_side="CREDIT" if net_credit > 0 else "DEBIT" if net_credit < 0 else "UNKNOWN",
                 )
             )
             continue
@@ -912,6 +932,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     legs=group_legs,
                     max_loss=None,
                     net_credit=strategy_net_credit(group_legs),
+                    opening_side="CREDIT",
                     note="UNDEFINED RISK",
                 )
             )
@@ -926,6 +947,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                 legs=group_legs,
                 max_loss=None,
                 net_credit=strategy_net_credit(group_legs),
+                opening_side="CREDIT" if strategy_net_credit(group_legs) > 0 else "DEBIT" if strategy_net_credit(group_legs) < 0 else "UNKNOWN",
                 note="REVIEW REQUIRED",
             )
         )
@@ -940,8 +962,25 @@ def strategy_entry_credit(strategy: OpenStrategy) -> float | None:
     return round(credit, 2) if credit > 0 else None
 
 
+def strategy_entry_debit(strategy: OpenStrategy) -> float | None:
+    if not strategy.legs or any(leg.average_open_price is None for leg in strategy.legs):
+        return None
+    debit = -strategy_net_credit(strategy.legs)
+    return round(debit, 2) if debit > 0 else None
+
+
+def is_long_option_strategy(strategy: OpenStrategy) -> bool:
+    return strategy.strategy in {"long-call", "long-put"}
+
+
+def is_credit_strategy(strategy_type: str) -> bool:
+    return strategy_type in {"put-credit-spread", "call-credit-spread", "iron-condor", "short-call", "short-put", "short-strangle"}
+
+
 def strategy_width_risk(strategy: OpenStrategy, entry_credit: float | None) -> float | None:
-    if strategy.strategy in {"short-strangle", "single-leg", "unknown-complex"} and strategy.max_loss is None:
+    if is_long_option_strategy(strategy):
+        return strategy.max_loss
+    if strategy.strategy in {"short-strangle", "short-call", "short-put", "unknown-complex"} and strategy.max_loss is None:
         return None
     puts = [leg for leg in strategy.legs if leg.option_type == "put"]
     calls = [leg for leg in strategy.legs if leg.option_type == "call"]
@@ -970,6 +1009,14 @@ def strategy_strikes(strategy: OpenStrategy) -> str:
 
 
 def closing_mark_value(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    if is_long_option_strategy(strategy):
+        total = 0.0
+        for leg in strategy.legs:
+            mark = leg_current_mark(leg, quotes)
+            if mark is None:
+                return None
+            total += mark * abs(leg.quantity) * leg.multiplier
+        return round(total, 2)
     total = 0.0
     for leg in strategy.legs:
         quote = quotes.get(leg.streamer_symbol or "")
@@ -1178,8 +1225,22 @@ def monitor_status_and_action(
 ) -> tuple[str, str, list[str], list[str]]:
     tags: list[str] = []
     details: list[str] = []
-    if strategy.strategy in {"unknown-complex", "short-strangle"} or strategy.note == "REVIEW REQUIRED":
+    if strategy.strategy in {"unknown-complex", "short-strangle", "short-call", "short-put"} or strategy.note in {"REVIEW REQUIRED", "UNDEFINED RISK"}:
         return "REVIEW", "Review manually in tastytrade", ["[REVIEW]"], ["Strategy cannot be safely classified."]
+    if is_long_option_strategy(strategy):
+        if dte <= 0:
+            tags.append("[0DTE]")
+            return "EXPIRY RISK", "Manage before close", tags, details + ["Long option expires today."]
+        if dte <= 7:
+            tags.append("[DTE]")
+            return "EXPIRY RISK", "Review long option expiry risk", tags, details + [f"{dte} DTE long option needs closer monitoring."]
+        if pnl_pct is not None and pnl_pct >= 0.50:
+            tags.append("[PROFIT]")
+            return "TAKE PROFIT", "Review long option profit", tags, details + ["Long option is up at least 50% of debit paid."]
+        if pnl_pct is not None and pnl_pct <= -0.50:
+            tags.append("[LOSS]")
+            return "WATCH", "Review long option loss", tags, details + ["Long option is down at least 50% of debit paid."]
+        return "HOLD", "Hold / review manually", tags, details
     if entry_credit is None:
         tags.append("[UNKNOWN-CREDIT]")
         details.append("Entry credit unknown; risk, proximity, and DTE checks still apply.")
@@ -1218,11 +1279,16 @@ def monitor_row(
 ) -> MonitorRow:
     dte = (strategy.expiration - today).days
     entry_credit = strategy_entry_credit(strategy)
+    entry_debit = strategy_entry_debit(strategy)
     current_mark = closing_mark_value(strategy, quotes)
     pnl = strategy_live_pnl(strategy, quotes)
-    pnl_pct = round(pnl / entry_credit, 4) if pnl is not None and entry_credit and entry_credit > 0 else None
+    pnl_base = entry_debit if is_long_option_strategy(strategy) else entry_credit
+    pnl_pct = round(pnl / pnl_base, 4) if pnl is not None and pnl_base and pnl_base > 0 else None
     underlying_price = underlying_prices.get(strategy.underlying)
-    threat, threat_detail, threat_tags = short_strike_threat(strategy, underlying_price, proximity_pct)
+    if is_long_option_strategy(strategy):
+        threat, threat_detail, threat_tags = "n/a", "", []
+    else:
+        threat, threat_detail, threat_tags = short_strike_threat(strategy, underlying_price, proximity_pct)
     status, action, tags, details = monitor_status_and_action(
         strategy, dte, entry_credit, current_mark, pnl, pnl_pct, threat, threat_detail
     )
@@ -3477,12 +3543,31 @@ def journal_trade_id(strategy: OpenStrategy, source_account: str | None) -> str:
 
 def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | None, today: date) -> JournalTrade:
     entry_credit_dollars = strategy_entry_credit(strategy)
+    entry_debit_dollars = strategy_entry_debit(strategy)
     max_risk = strategy_width_risk(strategy, entry_credit_dollars)
     entry_credit = (
         round(entry_credit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
         if entry_credit_dollars is not None
         else None
     )
+    entry_debit = (
+        round(entry_debit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
+        if entry_debit_dollars is not None
+        else None
+    )
+    opening_side = "CREDIT" if entry_credit is not None else "DEBIT" if entry_debit is not None else strategy.opening_side
+    tags: list[str] = []
+    notes: list[str] = []
+    if entry_credit is None and opening_side == "CREDIT":
+        tags.append("[UNKNOWN-CREDIT]")
+        notes.append("entry credit unknown")
+    if entry_debit is None and opening_side == "DEBIT":
+        tags.append("[UNKNOWN-DEBIT]")
+        notes.append("entry debit unknown")
+    if strategy.note:
+        notes.append(strategy.note)
+    if strategy.note in {"REVIEW REQUIRED", "UNDEFINED RISK"} or strategy.strategy in {"unknown-complex", "short-call", "short-put", "short-strangle"}:
+        tags.append("[REVIEW]")
     return JournalTrade(
         trade_id=journal_trade_id(strategy, source_account),
         opened_at=today.isoformat(),
@@ -3494,14 +3579,18 @@ def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | No
         quantity=strategy.quantity,
         strikes=strategy_strikes(strategy),
         entry_credit=entry_credit,
+        entry_debit=entry_debit,
         exit_debit=None,
         max_risk=max_risk,
+        max_profit=strategy.max_profit,
         realised_pnl=None,
         pnl_pct_of_max=None,
         winner=None,
         status="OPEN",
-        notes="entry credit unknown" if entry_credit is None else "",
-        tags="[UNKNOWN-CREDIT]" if entry_credit is None else "",
+        opening_side=opening_side or "UNKNOWN",
+        premium_capture=None,
+        notes="; ".join(notes),
+        tags=" ".join(dict.fromkeys(tags)),
         source_account=source_account,
     )
 
@@ -3525,13 +3614,39 @@ def journal_entry_credit_per_share(trade: JournalTrade) -> float | None:
     return trade.entry_credit
 
 
+def journal_entry_debit_per_share(trade: JournalTrade) -> float | None:
+    if trade.entry_debit is None:
+        return None
+    quantity = max(abs(trade.quantity), 1)
+    width = width_from_strikes(trade.strikes)
+    if width is not None and trade.entry_debit > width:
+        return round(trade.entry_debit / (quantity * CONTRACT_MULTIPLIER), 4)
+    return trade.entry_debit
+
+
+def journal_entry_text(trade: JournalTrade) -> str:
+    credit = journal_entry_credit_per_share(trade)
+    debit = journal_entry_debit_per_share(trade)
+    if credit is not None:
+        return f"entry credit ${credit:.2f}"
+    if debit is not None:
+        return f"entry debit ${debit:.2f}"
+    return "entry unknown"
+
+
 def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLivePnl]) -> str:
     if trade.status != "OPEN":
         return format_money(trade.realised_pnl)
     row = live_rows.get(trade.trade_id)
-    if journal_entry_credit_per_share(trade) is None:
-        return "UNKNOWN [NO ENTRY CREDIT]"
-    if row is None or row.close_debit is None:
+    credit = journal_entry_credit_per_share(trade)
+    debit = journal_entry_debit_per_share(trade)
+    if credit is None and debit is None:
+        if trade.opening_side == "CREDIT":
+            return "UNKNOWN [NO ENTRY CREDIT]"
+        if trade.opening_side == "DEBIT":
+            return "UNKNOWN [NO ENTRY DEBIT]"
+        return "UNKNOWN [NO ENTRY]"
+    if row is None:
         return "UNKNOWN [NO LIVE MARK]"
     if row.pnl is None:
         return "UNKNOWN [NO LIVE MARK]"
@@ -3547,12 +3662,21 @@ def journal_live_pnl_for_strategy(
     source_account: str | None,
 ) -> JournalLivePnl:
     entry_credit = journal_entry_credit_per_share(trade)
+    entry_debit = journal_entry_debit_per_share(trade)
     close_debit = live_close_debit(strategy, quotes, entry_credit)
     pnl = strategy_live_pnl(strategy, quotes)
-    pnl_pct = round(pnl / (entry_credit * abs(strategy.quantity) * CONTRACT_MULTIPLIER), 4) if pnl is not None and entry_credit else None
+    pnl_base = (
+        entry_debit * abs(strategy.quantity) * CONTRACT_MULTIPLIER
+        if is_long_option_strategy(strategy) and entry_debit
+        else entry_credit * abs(strategy.quantity) * CONTRACT_MULTIPLIER
+        if entry_credit
+        else None
+    )
+    pnl_pct = round(pnl / pnl_base, 4) if pnl is not None and pnl_base else None
     debug_lines = [
         f"{strategy.underlying} {strategy.strategy} qty {abs(strategy.quantity)}",
         f"entry_credit {entry_credit if entry_credit is not None else 'UNKNOWN'}",
+        f"entry_debit {entry_debit if entry_debit is not None else 'UNKNOWN'}",
     ]
     for leg in sorted(strategy.legs, key=lambda item: (item.option_type, item.strike, item.quantity)):
         debug_lines.append(quote_debug(leg, quotes.get(leg.streamer_symbol or "")))
@@ -3565,6 +3689,7 @@ def journal_live_pnl_for_strategy(
         strategy=strategy.strategy,
         quantity=abs(strategy.quantity),
         entry_credit=entry_credit,
+        entry_debit=entry_debit,
         close_debit=close_debit,
         pnl=pnl,
         pnl_pct=pnl_pct,
@@ -3667,19 +3792,21 @@ async def show_journal(args: argparse.Namespace) -> None:
             box=box.ROUNDED,
         )
     )
-    table = Table(title="Recent Trades", box=box.SIMPLE_HEAVY)
+    table = Table(title="Recent Trades", box=box.SIMPLE_HEAVY, expand=True)
     table.add_column("Symbol", style="bold", no_wrap=True)
     table.add_column("Strategy", no_wrap=True)
     table.add_column("Status", no_wrap=True)
-    table.add_column("P/L", justify="right", no_wrap=True)
-    table.add_column("Strikes", no_wrap=True)
+    table.add_column("Entry")
+    table.add_column("P/L", justify="right")
+    table.add_column("Risk", justify="right", no_wrap=True)
     for trade in trades:
         table.add_row(
             trade.symbol,
             trade.strategy_type,
             Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
+            journal_entry_text(trade),
             journal_live_pnl_text(trade, live_rows),
-            trade.strikes,
+            money_or_unknown(trade.max_risk),
         )
     console.print(table)
     if args.debug_live_pnl and live_rows:
@@ -3698,7 +3825,8 @@ def add_stats_rows(table: Table, grouped: dict[str, Any]) -> None:
             format_percent(block.win_rate),
             format_money(block.expectancy),
             f"{block.average_hold_days:.1f}d" if block.average_hold_days is not None else "UNKNOWN",
-            format_percent(block.average_premium_capture),
+            format_percent(block.average_premium_capture) if block.average_premium_capture is not None else "n/a",
+            format_percent(block.average_return_on_debit) if block.average_return_on_debit is not None else "n/a",
         )
 
 
@@ -3729,7 +3857,8 @@ def show_stats(args: argparse.Namespace) -> None:
     overall_table.add_row("Largest Winner", format_money(overall.largest_winner))
     overall_table.add_row("Largest Loser", format_money(overall.largest_loser))
     overall_table.add_row("Avg Hold", f"{overall.average_hold_days:.1f}d" if overall.average_hold_days is not None else "UNKNOWN")
-    overall_table.add_row("Avg Premium Capture", format_percent(overall.average_premium_capture))
+    overall_table.add_row("Avg Premium Capture", format_percent(overall.average_premium_capture) if overall.average_premium_capture is not None else "n/a")
+    overall_table.add_row("Avg Return on Debit", format_percent(overall.average_return_on_debit) if overall.average_return_on_debit is not None else "n/a")
     console.print(overall_table)
 
     for title, key in [("By Strategy", "strategy"), ("By Symbol", "symbol"), ("By DTE", "dte")]:
@@ -3740,6 +3869,7 @@ def show_stats(args: argparse.Namespace) -> None:
         table.add_column("Expectancy", justify="right")
         table.add_column("Avg Hold", justify="right")
         table.add_column("Premium Capture", justify="right")
+        table.add_column("Return on Debit", justify="right")
         add_stats_rows(table, group_stats(trades, key))
         console.print(table)
 

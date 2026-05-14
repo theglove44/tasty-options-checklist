@@ -17,6 +17,7 @@ Do not describe planned or desired behavior as current behavior.
 - Default database path is `trades.sqlite3`.
 - Schema and migrations are defined in `journal/db.py`.
 - Trade rows map to `JournalTrade` in `journal/models.py`.
+- Journal rows support credit and debit openings with nullable `entry_credit`, `entry_debit`, `opening_side`, `max_risk`, `max_profit`, and `premium_capture`.
 - `init_db()` creates the `trades` table and missing known columns.
 - Indexes are created for:
   - `trade_id`
@@ -45,11 +46,13 @@ Do not describe planned or desired behavior as current behavior.
 
 ## Confirmed Behavior
 
-- `sync-journal` upserts currently open grouped strategies.
+- `sync-journal` upserts currently open grouped strategies, including credit spreads, iron condors, single-leg long/short options, and unknown/complex option groups.
 - `sync-journal` marks missing open trades closed for the selected source account.
 - Sync output warns that closed order import is best-effort and unknown exits stay `NULL`.
 - Open journal rows can show live P/L when matching live strategy and quotes are available.
-- Stats include win rate, realised P/L, expectancy, premium capture, hold days, and group tables.
+- Single-leg long calls/puts are debit trades. Their max risk is debit paid times contract multiplier and live return is calculated against debit paid.
+- Short single options and unknown complex groups are stored for review when risk cannot be safely defined.
+- Stats include win rate, realised P/L, expectancy, premium capture for credit trades, return on debit for debit trades, hold days, and group tables.
 
 ## Do Not
 
