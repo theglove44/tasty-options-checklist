@@ -3,12 +3,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import json
 import os
 import re
 import sqlite3
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -426,6 +427,30 @@ class JournalLivePnl(BaseModel):
     pnl: float | None
     pnl_pct: float | None
     debug_lines: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ClosingFill:
+    underlying: str
+    expiration: date
+    option_type: str
+    strike: float
+    action: str
+    quantity: int
+    price: float
+    executed_at: datetime | None = None
+    symbol: str | None = None
+    streamer_symbol: str | None = None
+
+
+@dataclass(frozen=True)
+class ReconciledClose:
+    closed_at: str
+    net_closing_cashflow: float
+    realised_pnl: float
+    exit_credit: float | None
+    exit_debit: float | None
+    source: str = "FILL_RECONCILED"
 
 
 class PortfolioBucket(BaseModel):
@@ -3541,6 +3566,99 @@ def journal_trade_id(strategy: OpenStrategy, source_account: str | None) -> str:
     return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)
 
 
+def journal_leg_payload(strategy: OpenStrategy) -> str:
+    legs = [
+        {
+            "symbol": leg.symbol,
+            "streamer_symbol": leg.streamer_symbol,
+            "underlying": leg.underlying,
+            "expiration": leg.expiration.isoformat(),
+            "option_type": leg.option_type,
+            "strike": leg.strike,
+            "quantity": leg.quantity,
+            "average_open_price": leg.average_open_price,
+            "multiplier": leg.multiplier,
+        }
+        for leg in strategy.legs
+    ]
+    return json.dumps(legs, separators=(",", ":"), sort_keys=True)
+
+
+def parse_journal_legs(trade: JournalTrade) -> list[PositionLeg]:
+    try:
+        raw_legs = json.loads(trade.legs_json or "[]")
+    except json.JSONDecodeError:
+        return []
+    legs: list[PositionLeg] = []
+    for raw in raw_legs if isinstance(raw_legs, list) else []:
+        try:
+            expiration = date.fromisoformat(str(raw["expiration"]))
+            legs.append(
+                PositionLeg(
+                    symbol=str(raw.get("symbol") or ""),
+                    streamer_symbol=raw.get("streamer_symbol"),
+                    underlying=str(raw.get("underlying") or trade.symbol).upper(),
+                    expiration=expiration,
+                    option_type=str(raw.get("option_type") or "").lower(),
+                    strike=float(raw.get("strike")),
+                    quantity=int(raw.get("quantity")),
+                    average_open_price=float(raw["average_open_price"]) if raw.get("average_open_price") is not None else None,
+                    multiplier=int(raw.get("multiplier") or CONTRACT_MULTIPLIER),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return legs if legs else fallback_journal_legs(trade)
+
+
+def fallback_journal_legs(trade: JournalTrade) -> list[PositionLeg]:
+    try:
+        expiration = date.fromisoformat(trade.expiration)
+    except ValueError:
+        return []
+    legs: list[PositionLeg] = []
+    quantity = max(abs(trade.quantity), 1)
+    if trade.strategy_type in {"long-call", "short-call", "long-put", "short-put"}:
+        strike_match = re.search(r"\d+(?:\.\d+)?", trade.strikes)
+        if not strike_match:
+            return []
+        option_type = "call" if "call" in trade.strategy_type else "put"
+        side = 1 if trade.strategy_type.startswith("long-") else -1
+        return [
+            PositionLeg(
+                symbol="",
+                underlying=trade.symbol.upper(),
+                expiration=expiration,
+                option_type=option_type,
+                strike=float(strike_match.group(0)),
+                quantity=side * quantity,
+            )
+        ]
+    for part in trade.strikes.split():
+        side = "call" if part.endswith("C") else "put" if part.endswith("P") else ""
+        if not side:
+            continue
+        strikes = [float(value) for value in re.findall(r"\d+(?:\.\d+)?", part)]
+        if len(strikes) != 2:
+            continue
+        legs.append(PositionLeg(symbol="", underlying=trade.symbol.upper(), expiration=expiration, option_type=side, strike=strikes[0], quantity=-quantity))
+        legs.append(PositionLeg(symbol="", underlying=trade.symbol.upper(), expiration=expiration, option_type=side, strike=strikes[1], quantity=quantity))
+    return legs
+
+
+def journal_opening_cashflow(trade: JournalTrade) -> float | None:
+    if trade.net_opening_cashflow is not None:
+        return trade.net_opening_cashflow
+    quantity = max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER
+    credit = journal_entry_credit_per_share(trade)
+    debit = journal_entry_debit_per_share(trade)
+    if credit is not None:
+        return round(credit * quantity, 2)
+    if debit is not None:
+        return round(-debit * quantity, 2)
+    return None
+
+
 def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | None, today: date) -> JournalTrade:
     entry_credit_dollars = strategy_entry_credit(strategy)
     entry_debit_dollars = strategy_entry_debit(strategy)
@@ -3580,10 +3698,14 @@ def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | No
         strikes=strategy_strikes(strategy),
         entry_credit=entry_credit,
         entry_debit=entry_debit,
+        exit_credit=None,
         exit_debit=None,
+        net_opening_cashflow=strategy_net_credit(strategy.legs) if all(leg.average_open_price is not None for leg in strategy.legs) else None,
+        net_closing_cashflow=None,
         max_risk=max_risk,
         max_profit=strategy.max_profit,
         realised_pnl=None,
+        realised_pnl_source="UNKNOWN",
         pnl_pct_of_max=None,
         winner=None,
         status="OPEN",
@@ -3592,6 +3714,7 @@ def journal_trade_from_strategy(strategy: OpenStrategy, source_account: str | No
         notes="; ".join(notes),
         tags=" ".join(dict.fromkeys(tags)),
         source_account=source_account,
+        legs_json=journal_leg_payload(strategy),
     )
 
 
@@ -3634,9 +3757,42 @@ def journal_entry_text(trade: JournalTrade) -> str:
     return "entry unknown"
 
 
+def journal_exit_credit_per_share(trade: JournalTrade) -> float | None:
+    if trade.exit_credit is None:
+        return None
+    quantity = max(abs(trade.quantity), 1)
+    return round(trade.exit_credit / (quantity * CONTRACT_MULTIPLIER), 4) if trade.exit_credit > 20 else trade.exit_credit
+
+
+def journal_exit_debit_per_share(trade: JournalTrade) -> float | None:
+    if trade.exit_debit is None:
+        return None
+    quantity = max(abs(trade.quantity), 1)
+    return round(trade.exit_debit / (quantity * CONTRACT_MULTIPLIER), 4) if trade.exit_debit > 20 else trade.exit_debit
+
+
+def journal_exit_text(trade: JournalTrade) -> str:
+    credit = journal_exit_credit_per_share(trade)
+    debit = journal_exit_debit_per_share(trade)
+    if credit is not None:
+        return f"exit credit ${credit:.2f}"
+    if debit is not None:
+        return f"exit debit ${debit:.2f}"
+    if trade.status == "CLOSED":
+        return "exit unknown"
+    return ""
+
+
 def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLivePnl]) -> str:
     if trade.status != "OPEN":
-        return format_money(trade.realised_pnl)
+        if trade.realised_pnl is None:
+            return "UNKNOWN [NO CLOSE FILL]"
+        base = None
+        if trade.opening_side == "DEBIT":
+            debit = journal_entry_debit_per_share(trade)
+            base = debit * max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER if debit else None
+        suffix = f" ({trade.realised_pnl / base:+.0%})" if base else ""
+        return f"{format_money(trade.realised_pnl)}{suffix}"
     row = live_rows.get(trade.trade_id)
     credit = journal_entry_credit_per_share(trade)
     debit = journal_entry_debit_per_share(trade)
@@ -3715,6 +3871,256 @@ async def live_journal_rows(args: argparse.Namespace, trades: list[JournalTrade]
     return live_rows
 
 
+def parse_option_symbol(symbol: str) -> dict[str, Any] | None:
+    match = re.match(r"^\s*([A-Z./]+)\s+(\d{6})([CP])(\d{8})\s*$", symbol)
+    if not match:
+        return None
+    yy, mm, dd = int(match.group(2)[:2]), int(match.group(2)[2:4]), int(match.group(2)[4:6])
+    year = 2000 + yy
+    return {
+        "underlying": match.group(1).strip().upper(),
+        "expiration": date(year, mm, dd),
+        "option_type": "call" if match.group(3) == "C" else "put",
+        "strike": int(match.group(4)) / 1000,
+    }
+
+
+def normalize_order_action(action: Any) -> str:
+    value = getattr(action, "value", action)
+    return str(value or "").strip().lower().replace("_", " ")
+
+
+def expected_closing_action(leg: PositionLeg) -> str:
+    return "sell to close" if leg.quantity > 0 else "buy to close"
+
+
+def closing_fill_cashflow(fill: ClosingFill) -> float:
+    sign = 1 if normalize_order_action(fill.action) == "sell to close" else -1
+    return round(sign * abs(fill.quantity) * fill.price * CONTRACT_MULTIPLIER, 2)
+
+
+def parse_opened_at(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            return datetime.combine(date.fromisoformat(value), datetime.min.time(), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def fill_is_after_open(fill: ClosingFill, opened_at: datetime | None) -> bool:
+    if opened_at is None or fill.executed_at is None:
+        return True
+    executed = fill.executed_at if fill.executed_at.tzinfo else fill.executed_at.replace(tzinfo=timezone.utc)
+    return executed >= opened_at
+
+
+def fill_matches_leg(fill: ClosingFill, leg: PositionLeg, opened_at: datetime | None) -> bool:
+    if not fill_is_after_open(fill, opened_at):
+        return False
+    if normalize_order_action(fill.action) != expected_closing_action(leg):
+        return False
+    if fill.symbol and leg.symbol and fill.symbol == leg.symbol:
+        return True
+    return (
+        fill.underlying.upper() == leg.underlying.upper()
+        and fill.expiration == leg.expiration
+        and fill.option_type == leg.option_type
+        and abs(fill.strike - leg.strike) < 0.001
+    )
+
+
+def reconcile_trade_close_from_fills(trade: JournalTrade, fills: list[ClosingFill], closed_at: str) -> ReconciledClose | None:
+    legs = parse_journal_legs(trade)
+    opening_cashflow = journal_opening_cashflow(trade)
+    if not legs or opening_cashflow is None:
+        return None
+    opened_at = parse_opened_at(trade.opened_at)
+    used: set[int] = set()
+    matched: list[ClosingFill] = []
+    for leg in legs:
+        needed = abs(leg.quantity)
+        leg_matches: list[tuple[int, ClosingFill]] = []
+        closed_qty = 0
+        for idx, fill in enumerate(fills):
+            if idx in used or not fill_matches_leg(fill, leg, opened_at):
+                continue
+            leg_matches.append((idx, fill))
+            closed_qty += abs(fill.quantity)
+            if closed_qty >= needed:
+                break
+        if closed_qty < needed:
+            return None
+        for idx, fill in leg_matches:
+            used.add(idx)
+            matched.append(fill)
+    closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
+    realised = round(opening_cashflow + closing_cashflow, 2)
+    latest_fill_time = max((fill.executed_at for fill in matched if fill.executed_at), default=None)
+    effective_closed_at = latest_fill_time.isoformat(timespec="seconds") if latest_fill_time else closed_at
+    per_share = abs(closing_cashflow) / (max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER)
+    return ReconciledClose(
+        closed_at=effective_closed_at,
+        net_closing_cashflow=closing_cashflow,
+        realised_pnl=realised,
+        exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
+        exit_debit=round(per_share, 4) if closing_cashflow < 0 else None,
+    )
+
+
+def append_note(existing: str, note: str) -> str:
+    parts = [part.strip() for part in existing.split(";") if part.strip()]
+    if note not in parts:
+        parts.append(note)
+    return "; ".join(parts)
+
+
+def trade_with_reconciled_close(trade: JournalTrade, close: ReconciledClose | None, closed_at: str) -> JournalTrade:
+    if close is None:
+        return replace(
+            trade,
+            status="CLOSED",
+            closed_at=trade.closed_at or closed_at,
+            realised_pnl=None,
+            realised_pnl_source="UNKNOWN",
+            notes=append_note(trade.notes, "closed position disappeared; closing fill not found"),
+        )
+    base = None
+    if trade.max_risk:
+        base = trade.max_risk
+    elif trade.opening_side == "DEBIT":
+        debit = journal_entry_debit_per_share(trade)
+        base = debit * max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER if debit else None
+    return replace(
+        trade,
+        status="CLOSED",
+        closed_at=close.closed_at,
+        exit_credit=close.exit_credit,
+        exit_debit=close.exit_debit,
+        net_closing_cashflow=close.net_closing_cashflow,
+        realised_pnl=close.realised_pnl,
+        realised_pnl_source=close.source,
+        pnl_pct_of_max=round(close.realised_pnl / base, 4) if base else None,
+        winner=close.realised_pnl > 0,
+    )
+
+
+def closing_fill_from_order_leg(order: Any, leg: Any, fill: Any) -> ClosingFill | None:
+    action = normalize_order_action(getattr(leg, "action", None))
+    if action not in {"sell to close", "buy to close"}:
+        return None
+    symbol = str(getattr(leg, "symbol", "") or "")
+    parsed = parse_option_symbol(symbol)
+    if not parsed:
+        return None
+    try:
+        quantity = int(abs(float(getattr(fill, "quantity"))))
+        price = float(getattr(fill, "fill_price"))
+    except (TypeError, ValueError):
+        return None
+    return ClosingFill(
+        underlying=str(getattr(order, "underlying_symbol", None) or parsed["underlying"]).upper(),
+        expiration=parsed["expiration"],
+        option_type=parsed["option_type"],
+        strike=parsed["strike"],
+        action=action,
+        quantity=quantity,
+        price=price,
+        executed_at=getattr(fill, "filled_at", None),
+        symbol=symbol,
+    )
+
+
+def closing_fill_from_transaction(transaction: Any) -> ClosingFill | None:
+    action = normalize_order_action(getattr(transaction, "action", None))
+    if action not in {"sell to close", "buy to close"}:
+        return None
+    symbol = str(getattr(transaction, "symbol", "") or "")
+    parsed = parse_option_symbol(symbol)
+    if not parsed:
+        return None
+    try:
+        quantity = int(abs(float(getattr(transaction, "quantity"))))
+        price = float(getattr(transaction, "price"))
+    except (TypeError, ValueError):
+        return None
+    return ClosingFill(
+        underlying=str(getattr(transaction, "underlying_symbol", None) or parsed["underlying"]).upper(),
+        expiration=parsed["expiration"],
+        option_type=parsed["option_type"],
+        strike=parsed["strike"],
+        action=action,
+        quantity=quantity,
+        price=price,
+        executed_at=getattr(transaction, "executed_at", None),
+        symbol=symbol,
+    )
+
+
+async def fetch_recent_closing_fills(session: Any, account: Any, trades: list[JournalTrade], debug: bool = False) -> list[ClosingFill]:
+    if not trades:
+        return []
+    opened_dates = [parse_opened_at(trade.opened_at) for trade in trades]
+    start = min((item.date() for item in opened_dates if item), default=date.today())
+    fills: list[ClosingFill] = []
+    try:
+        from tastytrade.order import OrderStatus
+
+        orders = await unwrap_sdk(
+            account.get_order_history(session, per_page=250, page_offset=None, start_date=start, statuses=[OrderStatus.FILLED], sort="Asc")
+        )
+        for order in orders:
+            for leg in getattr(order, "legs", []) or []:
+                for fill in getattr(leg, "fills", []) or []:
+                    parsed = closing_fill_from_order_leg(order, leg, fill)
+                    if parsed:
+                        fills.append(parsed)
+    except Exception as exc:
+        if debug:
+            console.print(f"[yellow]Order fill history unavailable: {type(exc).__name__}: {exc}[/yellow]")
+    try:
+        transactions = await unwrap_sdk(
+            account.get_history(session, per_page=250, page_offset=None, sort="Asc", start_date=start)
+        )
+        seen = {(fill.symbol, fill.action, fill.quantity, fill.price, fill.executed_at) for fill in fills}
+        for transaction in transactions:
+            parsed = closing_fill_from_transaction(transaction)
+            key = (parsed.symbol, parsed.action, parsed.quantity, parsed.price, parsed.executed_at) if parsed else None
+            if parsed and key not in seen:
+                fills.append(parsed)
+                seen.add(key)
+    except Exception as exc:
+        if debug:
+            console.print(f"[yellow]Transaction fill history unavailable: {type(exc).__name__}: {exc}[/yellow]")
+    return fills
+
+
+async def reconcile_missing_journal_trades(
+    session: Any,
+    account: Any,
+    active_ids: set[str],
+    source_account: str | None,
+    closed_at: str,
+    debug: bool = False,
+) -> tuple[int, int]:
+    missing = [trade for trade in journal_db.open_trades(source_account, DB_PATH) if trade.trade_id not in active_ids]
+    if not missing:
+        return 0, 0
+    fills = await fetch_recent_closing_fills(session, account, missing, debug)
+    reconciled = 0
+    unknown = 0
+    for trade in missing:
+        close = reconcile_trade_close_from_fills(trade, fills, closed_at)
+        if close:
+            reconciled += 1
+        else:
+            unknown += 1
+        journal_db.upsert_trade(trade_with_reconciled_close(trade, close, closed_at), DB_PATH)
+    return reconciled, unknown
+
+
 async def sync_journal(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
@@ -3734,15 +4140,77 @@ async def sync_journal(args: argparse.Namespace) -> None:
         active_ids.add(trade.trade_id)
         if journal_db.upsert_trade(trade, DB_PATH):
             imported += 1
-    closed = journal_db.mark_missing_closed(active_ids, source_account, datetime.now(timezone.utc).isoformat(timespec="seconds"), DB_PATH)
+    closed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    reconciled, unknown_closed = await reconcile_missing_journal_trades(
+        session, account, active_ids, source_account, closed_at, args.debug
+    )
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
-        f"missing open trades marked closed {closed}",
+        f"closed trades reconciled {reconciled}",
+        f"closed trades unknown {unknown_closed}",
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
-        "warning: closed order import is best-effort; unknown exits stay NULL",
+        "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
     console.print(Panel("\n".join(lines), title="Journal Sync", border_style="cyan", box=box.ROUNDED))
+
+
+def manual_exit_cashflow(trade: JournalTrade, exit_price: float | None, exit_cashflow: float | None) -> float:
+    if exit_cashflow is not None:
+        return round(exit_cashflow, 2)
+    if exit_price is None:
+        raise ValueError("provide --exit-price for single-leg trades or --exit-cashflow for multi-leg trades")
+    legs = parse_journal_legs(trade)
+    if len(legs) != 1:
+        raise ValueError("--exit-price is only supported for single-leg trades; use --exit-cashflow for multi-leg trades")
+    leg = legs[0]
+    return closing_fill_cashflow(
+        ClosingFill(
+            underlying=leg.underlying,
+            expiration=leg.expiration,
+            option_type=leg.option_type,
+            strike=leg.strike,
+            action=expected_closing_action(leg),
+            quantity=abs(leg.quantity),
+            price=exit_price,
+            symbol=leg.symbol,
+        )
+    )
+
+
+def set_journal_exit(args: argparse.Namespace) -> None:
+    trade = journal_db.get_trade(args.trade_id, DB_PATH)
+    if trade is None:
+        console.print(Panel(f"Trade not found: {args.trade_id}", border_style="red", box=box.ROUNDED))
+        return
+    try:
+        closing_cashflow = manual_exit_cashflow(trade, args.exit_price, args.exit_cashflow)
+    except ValueError as exc:
+        console.print(Panel(str(exc), border_style="red", box=box.ROUNDED))
+        return
+    opening_cashflow = journal_opening_cashflow(trade)
+    if opening_cashflow is None:
+        console.print(Panel("Cannot calculate realised P/L: opening cashflow is unknown.", border_style="red", box=box.ROUNDED))
+        return
+    closed_at = args.closed_at or datetime.now(timezone.utc).date().isoformat()
+    close = ReconciledClose(
+        closed_at=closed_at,
+        net_closing_cashflow=closing_cashflow,
+        realised_pnl=round(opening_cashflow + closing_cashflow, 2),
+        exit_credit=round(closing_cashflow / (max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER), 4) if closing_cashflow > 0 else None,
+        exit_debit=round(abs(closing_cashflow) / (max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER), 4) if closing_cashflow < 0 else None,
+        source="MANUAL",
+    )
+    journal_db.upsert_trade(trade_with_reconciled_close(trade, close, closed_at), DB_PATH)
+    console.print(
+        Panel(
+            f"{trade.symbol} {trade.strategy_type} CLOSED {format_money(close.realised_pnl)}\n"
+            f"{journal_entry_text(trade)} {journal_exit_text(trade_with_reconciled_close(trade, close, closed_at))}",
+            title="Journal Exit Updated",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
 
 
 def format_money(value: float | None, unknown: str = "UNKNOWN") -> str:
@@ -3797,6 +4265,7 @@ async def show_journal(args: argparse.Namespace) -> None:
     table.add_column("Strategy", no_wrap=True)
     table.add_column("Status", no_wrap=True)
     table.add_column("Entry")
+    table.add_column("Exit")
     table.add_column("P/L", justify="right")
     table.add_column("Risk", justify="right", no_wrap=True)
     for trade in trades:
@@ -3805,6 +4274,7 @@ async def show_journal(args: argparse.Namespace) -> None:
             trade.strategy_type,
             Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
             journal_entry_text(trade),
+            journal_exit_text(trade),
             journal_live_pnl_text(trade, live_rows),
             money_or_unknown(trade.max_risk),
         )
@@ -4026,6 +4496,12 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--quote-timeout", type=float, default=6)
     sync_p.add_argument("--debug", action="store_true")
 
+    exit_p = sub.add_parser("journal-set-exit")
+    exit_p.add_argument("trade_id")
+    exit_p.add_argument("--exit-price", type=float)
+    exit_p.add_argument("--exit-cashflow", type=float)
+    exit_p.add_argument("--closed-at")
+
     journal = sub.add_parser("journal")
     journal.add_argument("--open", action="store_true")
     journal.add_argument("--closed", action="store_true")
@@ -4061,6 +4537,8 @@ def main() -> None:
         asyncio.run(monitor(args))
     elif args.command == "sync-journal":
         asyncio.run(sync_journal(args))
+    elif args.command == "journal-set-exit":
+        set_journal_exit(args)
     elif args.command == "journal":
         asyncio.run(show_journal(args))
     elif args.command == "stats":

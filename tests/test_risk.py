@@ -11,6 +11,7 @@ import tasty_checklist as checklist_module
 
 from tasty_checklist import (
     ChainOption,
+    ClosingFill,
     OptionLeg,
     PortfolioState,
     QuotePoint,
@@ -48,6 +49,7 @@ from tasty_checklist import (
     journal_live_pnl_for_strategy,
     journal_live_pnl_text,
     journal_entry_text,
+    journal_exit_text,
     journal_trade_from_strategy,
     leg_live_pnl,
     leg_liquidity_grade,
@@ -72,6 +74,7 @@ from tasty_checklist import (
     portfolio_scan_notes,
     quality_if_portfolio_risk_allowed,
     reasonable_greek_options,
+    reconcile_trade_close_from_fills,
     RiskDecision,
     build_parser,
     parse_widths,
@@ -1676,6 +1679,117 @@ def test_open_trade_marked_closed_when_missing(tmp_path):
     assert changed == 1
     assert rows[0].status == "CLOSED"
     assert rows[0].realised_pnl is None
+
+
+def test_long_call_closed_with_matching_sell_to_close_fill_calculates_realised_pnl():
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+    fill = ClosingFill(
+        underlying="F",
+        expiration=date(2026, 6, 19),
+        option_type="call",
+        strike=12,
+        action="Sell to Close",
+        quantity=1,
+        price=0.71,
+    )
+
+    close = reconcile_trade_close_from_fills(trade, [fill], "2026-05-14T12:00:00+00:00")
+
+    assert close is not None
+    assert close.net_closing_cashflow == 71.0
+    assert close.realised_pnl == 18.0
+    assert close.exit_credit == 0.71
+    assert close.source == "FILL_RECONCILED"
+
+
+def test_long_call_closed_without_fill_remains_unknown():
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+
+    assert reconcile_trade_close_from_fills(trade, [], "2026-05-14T12:00:00+00:00") is None
+
+
+def test_credit_spread_closing_fills_calculate_realised_pnl_using_cashflows():
+    strategy = group_open_strategies(
+        [
+            PositionLeg(symbol="SPY  260619P00500000", streamer_symbol=".SPY500P", underlying="SPY", expiration=date(2026, 6, 19), option_type="put", strike=500, quantity=-1, average_open_price=1.20),
+            PositionLeg(symbol="SPY  260619P00495000", streamer_symbol=".SPY495P", underlying="SPY", expiration=date(2026, 6, 19), option_type="put", strike=495, quantity=1, average_open_price=0.40),
+        ]
+    )[0]
+    trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
+    fills = [
+        ClosingFill(underlying="SPY", expiration=date(2026, 6, 19), option_type="put", strike=500, action="Buy to Close", quantity=1, price=0.50),
+        ClosingFill(underlying="SPY", expiration=date(2026, 6, 19), option_type="put", strike=495, action="Sell to Close", quantity=1, price=0.10),
+    ]
+
+    close = reconcile_trade_close_from_fills(trade, fills, "2026-05-14T12:00:00+00:00")
+
+    assert close is not None
+    assert trade.net_opening_cashflow == 80.0
+    assert close.net_closing_cashflow == -40.0
+    assert close.realised_pnl == 40.0
+    assert close.exit_debit == 0.40
+
+
+def test_disappeared_position_is_not_given_fake_pnl_without_close_fill():
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+    closed = checklist_module.trade_with_reconciled_close(trade, None, "2026-05-14T12:00:00+00:00")
+
+    assert closed.status == "CLOSED"
+    assert closed.realised_pnl is None
+    assert closed.realised_pnl_source == "UNKNOWN"
+    assert "closing fill not found" in closed.notes
+
+
+def test_reconciled_close_sets_fill_reconciled_source():
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+    fill = ClosingFill("F", date(2026, 6, 19), "call", 12, "Sell to Close", 1, 0.71)
+    close = reconcile_trade_close_from_fills(trade, [fill], "2026-05-14T12:00:00+00:00")
+    closed = checklist_module.trade_with_reconciled_close(trade, close, "2026-05-14T12:00:00+00:00")
+
+    assert closed.realised_pnl_source == "FILL_RECONCILED"
+    assert closed.realised_pnl == 18.0
+
+
+def test_closed_journal_trade_without_realised_pnl_shows_no_close_fill():
+    trade = sample_journal_trade(trade_id="UNKNOWN", pnl=None, status="CLOSED")
+
+    assert journal_live_pnl_text(trade, {}) == "UNKNOWN [NO CLOSE FILL]"
+
+
+def test_manual_journal_set_exit_updates_realised_pnl(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+    journal_db.upsert_trade(trade, db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    checklist_module.set_journal_exit(SimpleNamespace(trade_id=trade.trade_id, exit_price=0.71, exit_cashflow=None, closed_at="2026-05-14"))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+
+    assert row is not None
+    assert row.status == "CLOSED"
+    assert row.realised_pnl == 18.0
+    assert row.realised_pnl_source == "MANUAL"
+    assert journal_exit_text(row) == "exit credit $0.71"
 
 
 def test_unknown_pricing_persists_without_inventing_values(tmp_path):

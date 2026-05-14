@@ -25,10 +25,14 @@ CREATE TABLE IF NOT EXISTS trades (
     strikes TEXT,
     entry_credit REAL,
     entry_debit REAL,
+    exit_credit REAL,
     exit_debit REAL,
+    net_opening_cashflow REAL,
+    net_closing_cashflow REAL,
     max_risk REAL,
     max_profit REAL,
     realised_pnl REAL,
+    realised_pnl_source TEXT DEFAULT 'UNKNOWN',
     pnl_pct_of_max REAL,
     winner INTEGER,
     status TEXT,
@@ -39,7 +43,8 @@ CREATE TABLE IF NOT EXISTS trades (
     source_account TEXT,
     underlying_price_entry REAL,
     underlying_price_exit REAL,
-    ivr_entry REAL
+    ivr_entry REAL,
+    legs_json TEXT DEFAULT '[]'
 )
 """
 
@@ -56,10 +61,14 @@ MIGRATIONS: dict[str, str] = {
     "strikes": "ALTER TABLE trades ADD COLUMN strikes TEXT",
     "entry_credit": "ALTER TABLE trades ADD COLUMN entry_credit REAL",
     "entry_debit": "ALTER TABLE trades ADD COLUMN entry_debit REAL",
+    "exit_credit": "ALTER TABLE trades ADD COLUMN exit_credit REAL",
     "exit_debit": "ALTER TABLE trades ADD COLUMN exit_debit REAL",
+    "net_opening_cashflow": "ALTER TABLE trades ADD COLUMN net_opening_cashflow REAL",
+    "net_closing_cashflow": "ALTER TABLE trades ADD COLUMN net_closing_cashflow REAL",
     "max_risk": "ALTER TABLE trades ADD COLUMN max_risk REAL",
     "max_profit": "ALTER TABLE trades ADD COLUMN max_profit REAL",
     "realised_pnl": "ALTER TABLE trades ADD COLUMN realised_pnl REAL",
+    "realised_pnl_source": "ALTER TABLE trades ADD COLUMN realised_pnl_source TEXT DEFAULT 'UNKNOWN'",
     "pnl_pct_of_max": "ALTER TABLE trades ADD COLUMN pnl_pct_of_max REAL",
     "winner": "ALTER TABLE trades ADD COLUMN winner INTEGER",
     "status": "ALTER TABLE trades ADD COLUMN status TEXT",
@@ -71,6 +80,7 @@ MIGRATIONS: dict[str, str] = {
     "underlying_price_entry": "ALTER TABLE trades ADD COLUMN underlying_price_entry REAL",
     "underlying_price_exit": "ALTER TABLE trades ADD COLUMN underlying_price_exit REAL",
     "ivr_entry": "ALTER TABLE trades ADD COLUMN ivr_entry REAL",
+    "legs_json": "ALTER TABLE trades ADD COLUMN legs_json TEXT DEFAULT '[]'",
 }
 
 
@@ -107,8 +117,10 @@ def rebuild_trades_table(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> N
             expressions.append("strategy")
         elif column in {"notes", "tags"}:
             expressions.append("''")
-        elif column == "opening_side":
+        elif column in {"opening_side", "realised_pnl_source"}:
             expressions.append("'UNKNOWN'")
+        elif column == "legs_json":
+            expressions.append("'[]'")
         else:
             expressions.append("NULL")
     conn.execute(
@@ -146,6 +158,8 @@ def row_to_trade(row: sqlite3.Row) -> JournalTrade:
     data["tags"] = data["tags"] or ""
     data["status"] = data["status"] or "UNKNOWN"
     data["opening_side"] = data["opening_side"] or "UNKNOWN"
+    data["realised_pnl_source"] = data["realised_pnl_source"] or "UNKNOWN"
+    data["legs_json"] = data["legs_json"] or "[]"
     return JournalTrade(**data)
 
 
@@ -160,9 +174,6 @@ def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
         if "strategy" in existing and "strategy" not in insert_columns:
             insert_columns.append("strategy")
             legacy_values["strategy"] = trade.strategy_type
-        if "legs_json" in existing and "legs_json" not in insert_columns:
-            insert_columns.append("legs_json")
-            legacy_values["legs_json"] = "[]"
         values = [data[column] if column in data else legacy_values[column] for column in insert_columns]
         placeholders = ", ".join("?" for _ in insert_columns)
         updates = ", ".join(f"{column}=excluded.{column}" for column in TRADE_COLUMNS if column != "trade_id")
@@ -223,6 +234,39 @@ def open_trade_ids(source_account: str | None, path: Path = DEFAULT_DB_PATH) -> 
         params.append(source_account)
     with connect(path) as conn:
         return {str(row["trade_id"]) for row in conn.execute(f"SELECT trade_id FROM trades WHERE {where}", params)}
+
+
+def open_trades(source_account: str | None, path: Path = DEFAULT_DB_PATH) -> list[JournalTrade]:
+    init_db(path)
+    where = "status = 'OPEN' AND trade_id IS NOT NULL"
+    params: list[Any] = []
+    if source_account:
+        where += " AND source_account = ?"
+        params.append(source_account)
+    with connect(path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(TRADE_COLUMNS)}
+            FROM trades
+            WHERE {where}
+            """,
+            params,
+        ).fetchall()
+    return [row_to_trade(row) for row in rows]
+
+
+def get_trade(trade_id: str, path: Path = DEFAULT_DB_PATH) -> JournalTrade | None:
+    init_db(path)
+    with connect(path) as conn:
+        row = conn.execute(
+            f"""
+            SELECT {", ".join(TRADE_COLUMNS)}
+            FROM trades
+            WHERE trade_id = ?
+            """,
+            [trade_id],
+        ).fetchone()
+    return row_to_trade(row) if row else None
 
 
 def mark_missing_closed(active_ids: set[str], source_account: str | None, closed_at: str, path: Path = DEFAULT_DB_PATH) -> int:

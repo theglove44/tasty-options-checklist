@@ -28,6 +28,11 @@ class JournalTrade:
     underlying_price_exit: float | None = None
     ivr_entry: float | None = None
     entry_debit: float | None = None
+    exit_credit: float | None = None
+    net_opening_cashflow: float | None = None
+    net_closing_cashflow: float | None = None
+    realised_pnl_source: str = "UNKNOWN"
+    legs_json: str = "[]"
     opening_side: str = "UNKNOWN"
     max_profit: float | None = None
     premium_capture: float | None = None
@@ -45,10 +50,14 @@ TRADE_COLUMNS = [
     "strikes",
     "entry_credit",
     "entry_debit",
+    "exit_credit",
     "exit_debit",
+    "net_opening_cashflow",
+    "net_closing_cashflow",
     "max_risk",
     "max_profit",
     "realised_pnl",
+    "realised_pnl_source",
     "pnl_pct_of_max",
     "winner",
     "status",
@@ -60,4 +69,5 @@ TRADE_COLUMNS = [
     "underlying_price_entry",
     "underlying_price_exit",
     "ivr_entry",
+    "legs_json",
 ]
