@@ -3830,13 +3830,48 @@ def scan_machine_response(command: str, results: list[SymbolScanResult]) -> tupl
     return payload, telegram_candidate_text(best)
 
 
-def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, max_candidates: int = 3) -> tuple[dict[str, Any], str]:
+def monitor_severity_counts(rows: list[MonitorRow]) -> dict[str, int]:
+    urgent_statuses = {"EXPIRY", "EXPIRY RISK", "DEFEND", "TAKE PROFIT", "REVIEW"}
+    urgent_count = sum(1 for row in rows if row.status.upper() in urgent_statuses)
+    watch_count = sum(1 for row in rows if row.status.upper() == "WATCH")
+    hold_count = sum(1 for row in rows if row.status.upper() == "HOLD")
+    review_count = sum(1 for row in rows if row.status.upper() == "REVIEW")
+    return {
+        "urgent_count": urgent_count,
+        "watch_count": watch_count,
+        "hold_count": hold_count,
+        "review_count": review_count,
+    }
+
+
+def monitor_machine_action_reason(rows: list[MonitorRow], counts: dict[str, int]) -> tuple[str, str]:
+    if counts["urgent_count"] > 0:
+        urgent_statuses = {"EXPIRY", "EXPIRY RISK", "DEFEND", "TAKE PROFIT", "REVIEW"}
+        urgent = min((row for row in rows if row.status.upper() in urgent_statuses), key=lambda row: monitor_result_rank(row.status))
+        return f"{urgent.symbol} {urgent.status} - {urgent.action}", urgent.threat
+    if counts["watch_count"] > 0:
+        if counts["watch_count"] == 1:
+            return "No urgent action.", "1 position is on watch but does not require action yet."
+        return "No urgent action.", f"{counts['watch_count']} positions are on watch but do not require action yet."
+    return "No urgent action.", "All positions are holding normally."
+
+
+def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, settings: Settings | None = None, max_candidates: int = 3) -> tuple[dict[str, Any], str]:
     shown = rows[:max_candidates]
-    urgent = [row for row in rows if row.status != "HOLD"]
-    summary = f"{len(rows)} open strategies; {len(urgent)} need attention"
-    action = monitor_next_action(rows, state)
+    settings = settings or Settings()
+    counts = monitor_severity_counts(rows)
+    summary = f"{len(rows)} open strategies; {counts['urgent_count']} urgent, {counts['watch_count']} watch"
+    action, reason = monitor_machine_action_reason(rows, counts)
+    risk_limit = state.net_liq * settings.max_portfolio_risk_pct
     data = {
-        "portfolio": {"status": state.health_status, "risk": state.open_risk, "net_liq": state.net_liq},
+        "portfolio": {
+            "status": state.health_status,
+            "risk": state.open_risk,
+            "risk_limit": risk_limit,
+            "net_liq": state.net_liq,
+            **counts,
+        },
+        "severity": counts,
         "positions": [
             {
                 "symbol": row.symbol,
@@ -3845,17 +3880,27 @@ def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, max_
                 "action": row.action,
                 "reason": row.threat,
                 "risk": row.max_risk,
+                "pnl": row.pnl,
+                "pnl_pct": row.pnl_pct,
                 "data_confidence": "LIVE",
             }
             for row in shown
         ],
     }
-    text_lines = [f"Monitor: {summary}", f"Status: {state.health_status}", f"Action: {action}", "Reason: portfolio monitor snapshot", f"Risk: ${state.open_risk:,.0f}", "Data: LIVE"]
+    text_lines = [
+        f"Monitor: {summary}",
+        f"Status: {state.health_status}",
+        f"Action: {action}",
+        f"Reason: {reason}",
+        f"Risk: ${state.open_risk:,.0f} / ${risk_limit:,.0f}",
+        "Data: LIVE",
+    ]
     for row in shown:
         text_lines.extend(
             [
                 "",
                 f"{row.symbol}: {row.status} {row.strategy}",
+                f"P/L: {pnl_text(row)}",
                 f"Action: {row.action}",
                 f"Reason: {row.threat}",
                 f"Risk: {money_or_unknown(row.max_risk)}",
@@ -5033,7 +5078,7 @@ async def monitor(args: argparse.Namespace) -> None:
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
     if machine_output(args):
-        payload, text = monitor_machine_response(rows, state, int(getattr(args, "max_candidates", 3) or 3))
+        payload, text = monitor_machine_response(rows, state, settings, int(getattr(args, "max_candidates", 3) or 3))
         emit_response(args, payload, text)
         return
     if args.no_rich:

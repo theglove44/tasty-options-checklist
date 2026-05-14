@@ -684,11 +684,58 @@ def test_machine_output_does_not_include_env_secrets(monkeypatch):
 
 def test_monitor_machine_output_includes_action_summary():
     row = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row = row.model_copy(update={"status": "WATCH", "action": "Watch - nearing profit target"})
     payload, text = monitor_machine_response([row], PortfolioState(net_liq=50_000, open_positions=1, open_risk=400))
 
     assert payload["action"]
     assert "Action:" in text
     assert payload["data"]["positions"][0]["action"]
+    assert "1 position is on watch but does not require action yet." in text
+
+
+def test_openclaw_monitor_watch_statuses_are_not_urgent():
+    base = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    iwm = base.model_copy(update={"symbol": "IWM", "status": "WATCH", "action": "Watch - nearing profit target", "threat": "put-side safe (7%)", "pnl": 38.0, "pnl_pct": 0.34, "max_risk": 388.0})
+    qqq = base.model_copy(update={"symbol": "QQQ", "status": "WATCH", "action": "Watch - nearing profit target", "threat": "put-side safe (9%)", "pnl": 24.0, "pnl_pct": 0.22, "max_risk": 276.0})
+    hold = base.model_copy(update={"symbol": "SPY", "status": "HOLD", "action": "Hold - no action", "threat": "put-side safe (18%)"})
+    state = PortfolioState(net_liq=9_025, open_positions=3, open_risk=856)
+
+    payload, text = monitor_machine_response([iwm, qqq, hold], state, Settings(max_portfolio_risk_pct=0.20))
+
+    assert payload["data"]["severity"]["urgent_count"] == 0
+    assert payload["data"]["severity"]["watch_count"] == 2
+    assert "Monitor: 3 open strategies; 0 urgent, 2 watch" in text
+    assert "need attention" not in text
+    assert "Action: No urgent action." in text
+    assert "Reason: 2 positions are on watch but do not require action yet." in text
+    assert "Risk: $856 / $1,805" in text
+    assert "IWM: WATCH put-credit-spread" in text
+    assert "P/L: +$38 (+34%)" in text
+
+
+def test_openclaw_monitor_hold_only_reason_is_normal():
+    row = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row = row.model_copy(update={"status": "HOLD", "action": "Hold - no action"})
+
+    _, text = monitor_machine_response([row], PortfolioState(net_liq=50_000, open_positions=1, open_risk=400), Settings())
+
+    assert "Monitor: 1 open strategies; 0 urgent, 0 watch" in text
+    assert "Action: No urgent action." in text
+    assert "Reason: All positions are holding normally." in text
+
+
+def test_openclaw_monitor_urgent_status_describes_urgent_item():
+    base = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    urgent = base.model_copy(update={"symbol": "IWM", "status": "DEFEND", "action": "Defend - short strike threatened", "threat": "short strike breached"})
+    watch = base.model_copy(update={"symbol": "QQQ", "status": "WATCH", "action": "Watch - nearing profit target", "threat": "put-side safe (9%)"})
+
+    payload, text = monitor_machine_response([watch, urgent], PortfolioState(net_liq=50_000, open_positions=2, open_risk=750), Settings())
+
+    assert payload["data"]["severity"]["urgent_count"] == 1
+    assert payload["action"] == "IWM DEFEND - Defend - short strike threatened"
+    assert "Monitor: 2 open strategies; 1 urgent, 1 watch" in text
+    assert "Action: IWM DEFEND - Defend - short strike threatened" in text
+    assert "Reason: short strike breached" in text
 
 
 def test_scan_machine_output_includes_legs_risk_entry_and_data_confidence():
