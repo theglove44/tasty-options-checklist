@@ -1892,6 +1892,67 @@ def test_sync_journal_handles_long_call_without_entry_credit(monkeypatch, tmp_pa
     assert rows[0].opening_side == "DEBIT"
 
 
+def test_legacy_not_null_entry_credit_schema_is_rebuilt_for_debit_trade(tmp_path):
+    db_path = tmp_path / "legacy.sqlite3"
+    with journal_db.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                expiration TEXT NOT NULL,
+                opened_at TEXT NOT NULL,
+                closed_at TEXT,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                entry_credit REAL NOT NULL,
+                exit_debit REAL,
+                max_risk REAL NOT NULL,
+                legs_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                trade_id TEXT,
+                strategy_type TEXT,
+                dte_at_entry INTEGER,
+                strikes TEXT,
+                realised_pnl REAL,
+                pnl_pct_of_max REAL,
+                winner INTEGER,
+                status TEXT,
+                tags TEXT DEFAULT '',
+                source_account TEXT,
+                underlying_price_entry REAL,
+                underlying_price_exit REAL,
+                ivr_entry REAL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO trades (
+                symbol, strategy, expiration, opened_at, quantity, entry_credit, max_risk,
+                trade_id, strategy_type, status, strikes
+            )
+            VALUES ('SPY', 'put-credit-spread', '2026-06-19', '2026-05-08', 1, 1.0, 400, 'old', 'put-credit-spread', 'OPEN', '500/495P')
+            """
+        )
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.42, mark=0.50)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+
+    journal_db.upsert_trade(trade, db_path)
+    info = {row["name"]: row for row in journal_db.connect(db_path).execute("PRAGMA table_info(trades)").fetchall()}
+    rows = journal_db.list_trades({"limit": 10}, db_path)
+
+    assert int(info["entry_credit"]["notnull"]) == 0
+    assert int(info["max_risk"]["notnull"]) == 0
+    assert any(row.trade_id == "old" for row in rows)
+    debit = next(row for row in rows if row.strategy_type == "long-call")
+    assert debit.entry_credit is None
+    assert debit.entry_debit == 0.42
+
+
 def test_long_call_live_pnl_and_journal_text_uses_debit_basis():
     strategy = group_open_strategies([single_option_leg("call", 1, avg=0.50, mark=0.70)])[0]
     trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))

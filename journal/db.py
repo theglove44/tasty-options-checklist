@@ -80,10 +80,55 @@ def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def table_info(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("PRAGMA table_info(trades)").fetchall()
+
+
+def legacy_constraints_need_rebuild(rows: list[sqlite3.Row]) -> bool:
+    columns = {row["name"]: row for row in rows}
+    nullable_now = {"entry_credit", "entry_debit", "max_risk", "max_profit", "realised_pnl", "pnl_pct_of_max"}
+    return any(columns.get(column) is not None and int(columns[column]["notnull"] or 0) for column in nullable_now)
+
+
+def rebuild_trades_table(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> None:
+    existing = {row["name"] for row in rows}
+    conn.execute("DROP INDEX IF EXISTS idx_trades_trade_id")
+    conn.execute("DROP INDEX IF EXISTS idx_trades_status")
+    conn.execute("DROP INDEX IF EXISTS idx_trades_symbol")
+    conn.execute("DROP INDEX IF EXISTS idx_trades_strategy")
+    conn.execute("ALTER TABLE trades RENAME TO trades_legacy_migration")
+    conn.execute(SCHEMA)
+    legacy_existing = existing
+    expressions: list[str] = []
+    for column in TRADE_COLUMNS:
+        if column in legacy_existing:
+            expressions.append(column)
+        elif column == "strategy_type" and "strategy" in legacy_existing:
+            expressions.append("strategy")
+        elif column in {"notes", "tags"}:
+            expressions.append("''")
+        elif column == "opening_side":
+            expressions.append("'UNKNOWN'")
+        else:
+            expressions.append("NULL")
+    conn.execute(
+        f"""
+        INSERT INTO trades ({", ".join(TRADE_COLUMNS)})
+        SELECT {", ".join(expressions)}
+        FROM trades_legacy_migration
+        """
+    )
+    conn.execute("DROP TABLE trades_legacy_migration")
+
+
 def init_db(path: Path = DEFAULT_DB_PATH) -> None:
     with connect(path) as conn:
         conn.execute(SCHEMA)
-        existing = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+        rows = table_info(conn)
+        if legacy_constraints_need_rebuild(rows):
+            rebuild_trades_table(conn, rows)
+            rows = table_info(conn)
+        existing = {row["name"] for row in rows}
         for column, statement in MIGRATIONS.items():
             if column not in existing:
                 conn.execute(statement)
