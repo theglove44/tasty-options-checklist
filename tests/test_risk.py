@@ -592,9 +592,32 @@ def test_footer_says_no_clean_actionable_when_only_downgraded_candidates(capsys)
     output = capsys.readouterr().out
 
     assert "No clean actionable setup passed." in output
-    assert "Best candidate: SPY put-credit-spread" in output
+    assert "Best non-actionable candidate: SPY put-credit-spread" in output
     assert "Reason: range-risk" in output
     assert "Main reason no trade passed: trade passed" not in output
+    assert "Best setup if portfolio risk allowed" not in output
+
+
+def test_footer_only_mentions_portfolio_risk_for_portfolio_block(capsys):
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(
+        candidate,
+        PortfolioState(net_liq=5_000, open_positions=0, open_risk=900),
+        Settings(max_trade_risk_pct=0.10, max_portfolio_risk_pct=0.20),
+    )
+
+    print_watchlist_results(
+        "Manual symbols",
+        PortfolioState(net_liq=5_000, open_positions=0, open_risk=900),
+        Settings(max_trade_risk_pct=0.10, max_portfolio_risk_pct=0.20),
+        [result],
+        hide_blocked=False,
+    )
+    output = capsys.readouterr().out
+
+    assert result.status == "PORTFOLIO-BLOCK"
+    assert "Best setup if portfolio risk allowed: SPY put-credit-spread" in output
+    assert "Best non-actionable candidate" not in output
 
 
 def test_existing_symbol_open_strategy_blocks_candidate():

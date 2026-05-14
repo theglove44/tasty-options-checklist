@@ -3705,15 +3705,7 @@ def print_watchlist_results(
     actionable = best_actionable_setup(results, allow_fallback_actionable)
     best_candidate = best_candidate_setup(results)
     existing_position_block = best_existing_position_blocked_setup(results)
-    portfolio_allowed = next(
-        (
-            result
-            for result in sorted_results
-            if (quality := quality_if_portfolio_risk_allowed(result, strict_liquidity))
-            and quality.status in {"PASS", "PASS-BUT-SKINNY"}
-        ),
-        None,
-    )
+    portfolio_allowed = best_candidate if best_candidate and best_candidate.status == "PORTFOLIO-BLOCK" else None
     skipped_liquidity = sum(
         1
         for result in results
@@ -3733,16 +3725,15 @@ def print_watchlist_results(
             else "No clean actionable setup passed."
         ),
         (
-            f"Best candidate: {best_candidate.symbol} {best_candidate.strategy}"
-            if best_candidate
-            else "Best candidate: none"
-        ),
-        f"Reason: {best_candidate_reason(best_candidate)}" if best_candidate and not actionable else "",
-        (
             f"Best setup if portfolio risk allowed: {portfolio_allowed.symbol} {portfolio_allowed.strategy}"
             if portfolio_allowed
-            else "Best setup if portfolio risk allowed: none"
+            else f"Best non-actionable candidate: {best_candidate.symbol} {best_candidate.strategy}"
+            if best_candidate and not actionable
+            else "Best non-actionable candidate: none"
+            if not best_candidate and not actionable
+            else ""
         ),
+        f"Reason: {best_candidate_reason(best_candidate)}" if best_candidate and not actionable else "",
         f"Main reason no trade passed: {main_no_trade_reason(results)}" if not best_candidate else "",
         f"Skipped due to IVR: {skipped_ivr}",
         f"Skipped due to liquidity: {skipped_liquidity}",
