@@ -28,6 +28,7 @@ from tasty_checklist import (
     build_candidates,
     candidate_breakevens,
     candidate_entry_guidance,
+    candidate_explanation_lines,
     candidate_legs_line,
     candidate_management_guidance,
     candidate_side_lines,
@@ -60,6 +61,7 @@ from tasty_checklist import (
     main_no_trade_reason,
     MarketDataStatus,
     MarketDataSnapshotCache,
+    MarketContext,
     minimum_account_size_for,
     monitor_row,
     monitor_result_rank,
@@ -396,6 +398,36 @@ def _put_spread_with_credit(short_bid: float, short_ask: float, long_bid: float,
     )
 
 
+def _call_spread_with_credit(short_bid: float, short_ask: float, long_bid: float, long_ask: float) -> StrategyCandidate:
+    exp = date(2026, 5, 29)
+    return StrategyCandidate(
+        strategy=StrategyType.CALL_CREDIT_SPREAD,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_call", occ_symbol="SPY  260529C00760000", streamer_symbol=".C760", option_type="call", strike=760, expiration=exp, quantity=-1, delta=0.2, quote=QuotePoint(symbol=".C760", bid=short_bid, ask=short_ask)),
+            OptionLeg(role="long_call", occ_symbol="SPY  260529C00765000", streamer_symbol=".C765", option_type="call", strike=765, expiration=exp, quantity=1, delta=0.1, quote=QuotePoint(symbol=".C765", bid=long_bid, ask=long_ask)),
+        ],
+    )
+
+
+def _iron_condor_with_credit() -> StrategyCandidate:
+    exp = date(2026, 5, 29)
+    return StrategyCandidate(
+        strategy=StrategyType.IRON_CONDOR,
+        underlying="SPY",
+        expiration=exp,
+        dte=22,
+        legs=[
+            OptionLeg(role="short_put", occ_symbol="SPY P710", streamer_symbol=".P710", option_type="put", strike=710, expiration=exp, quantity=-1, delta=-0.2, quote=QuotePoint(symbol=".P710", bid=0.8, ask=0.82)),
+            OptionLeg(role="long_put", occ_symbol="SPY P705", streamer_symbol=".P705", option_type="put", strike=705, expiration=exp, quantity=1, delta=-0.1, quote=QuotePoint(symbol=".P705", bid=0.2, ask=0.21)),
+            OptionLeg(role="short_call", occ_symbol="SPY C760", streamer_symbol=".C760", option_type="call", strike=760, expiration=exp, quantity=-1, delta=0.2, quote=QuotePoint(symbol=".C760", bid=0.8, ask=0.82)),
+            OptionLeg(role="long_call", occ_symbol="SPY C765", streamer_symbol=".C765", option_type="call", strike=765, expiration=exp, quantity=1, delta=0.1, quote=QuotePoint(symbol=".C765", bid=0.2, ask=0.21)),
+        ],
+    )
+
+
 def _result_for_candidate(candidate: StrategyCandidate, state: PortfolioState, settings: Settings) -> SymbolScanResult:
     decision = check_risk(candidate, state, settings)
     quality = entry_quality(candidate, decision)
@@ -411,6 +443,67 @@ def _result_for_candidate(candidate: StrategyCandidate, state: PortfolioState, s
         quality=quality,
         decision=decision,
     )
+
+
+def test_market_context_prefers_put_spread_in_bullish_trend():
+    state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    settings = Settings()
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=750, low20=700, support=700, resistance=750, trend_state="BULLISH", catalyst_status="NONE")
+    put = _put_spread_with_credit(0.8, 0.85, 0.2, 0.25)
+    call = _call_spread_with_credit(0.8, 0.85, 0.2, 0.25)
+
+    best = checklist_module.best_candidate_for_symbol([call, put], state, settings, market_context=context)
+
+    assert best is not None
+    assert best[0].strategy == StrategyType.PUT_CREDIT_SPREAD
+
+
+def test_extended_trend_marks_iron_condor_confirm_not_pass():
+    candidate = _iron_condor_with_credit()
+    decision = RiskDecision(allowed=True)
+    context = MarketContext(symbol="SPY", current_price=760, ma20=730, ma50=700, high20=760, low20=700, support=700, resistance=760, atr=10, trend_state="EXTENDED_UP", catalyst_status="NONE")
+
+    quality = scored_entry_quality(candidate, decision, market_context=context)
+
+    assert quality.status == "PASS-BUT-CONFIRM"
+    assert "[TREND-RISK]" in quality.liquidity_tags
+    assert "VALID BUT CONFIRM" in verdict_line(candidate, quality)
+
+
+def test_range_risk_tag_when_short_put_is_near_support():
+    candidate = _put_spread_with_credit(0.8, 0.85, 0.2, 0.25)
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=750, low20=711, support=711, resistance=750, atr=4, trend_state="BULLISH", catalyst_status="NONE")
+
+    quality = scored_entry_quality(candidate, RiskDecision(allowed=True), market_context=context)
+
+    assert "[RANGE-RISK]" in quality.liquidity_tags
+    assert "short strike near recent range" in quality.warnings
+
+
+def test_earnings_inside_trade_window_blocks_equity_setup():
+    candidate = _put_spread_with_credit(0.8, 0.85, 0.2, 0.25)
+    context = MarketContext(symbol="AAPL", current_price=735, ma20=725, ma50=700, high20=750, low20=700, support=700, resistance=750, trend_state="BULLISH", earnings_date=date(2026, 5, 20), catalyst_status="EARNINGS_SOON")
+
+    quality = scored_entry_quality(candidate, RiskDecision(allowed=True), market_context=context)
+
+    assert quality.status == "BLOCK"
+    assert "[EARNINGS-RISK]" in quality.liquidity_tags
+
+
+def test_expanded_explanation_lists_strategy_expiry_filters_and_missing_filters():
+    candidate = _iron_condor_with_credit()
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=724, high20=760, low20=700, support=700, resistance=760, trend_state="NEUTRAL", catalyst_status="NONE")
+    quality = scored_entry_quality(candidate, RiskDecision(allowed=True), market_context=context)
+
+    lines = candidate_explanation_lines(candidate, quality, RiskDecision(allowed=True), context, 45, "monthly")
+    text = "\n".join(lines)
+
+    assert "Strategy reason:" in text
+    assert "Strike reason:" in text
+    assert "Expiry reason:" in text
+    assert "Monthly expiry closest to target 45 DTE." in text
+    assert "Filters passed:" in text
+    assert "Not applied:" in text
 
 
 def test_existing_symbol_open_strategy_blocks_candidate():

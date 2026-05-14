@@ -9,6 +9,8 @@ import re
 import sqlite3
 import time
 import traceback
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -50,6 +52,12 @@ DXLINK_QUOTE_TIMEOUT_SECONDS = 10.0
 ExpirationCycle = Literal["monthly", "weekly", "any"]
 MarketDataSource = Literal["DXLINK", "REST", "CACHED", "UNKNOWN"]
 DataConfidence = Literal["LIVE", "FALLBACK", "PARTIAL", "STALE", "MISSING"]
+TrendState = Literal["BULLISH", "BEARISH", "NEUTRAL", "EXTENDED_UP", "EXTENDED_DOWN", "UNKNOWN"]
+CatalystStatus = Literal["NONE", "EARNINGS_SOON", "UNKNOWN"]
+ETF_SYMBOLS = {
+    "DIA", "EEM", "EFA", "EWZ", "GLD", "HYG", "IBIT", "IWM", "KRE", "QQQ", "SLV",
+    "SMH", "SPY", "TLT", "UNG", "USO", "VTI", "XBI", "XLE", "XLF", "XLK", "XLU",
+}
 console = Console()
 
 
@@ -251,6 +259,22 @@ class EntryQuality(BaseModel):
     liquidity_tags: list[str] = Field(default_factory=list)
 
 
+class MarketContext(BaseModel):
+    symbol: str
+    current_price: float | None = None
+    ma20: float | None = None
+    ma50: float | None = None
+    high20: float | None = None
+    low20: float | None = None
+    atr: float | None = None
+    trend_state: TrendState = "UNKNOWN"
+    support: float | None = None
+    resistance: float | None = None
+    earnings_date: date | None = None
+    catalyst_status: CatalystStatus = "UNKNOWN"
+    warnings: list[str] = Field(default_factory=list)
+
+
 class SymbolScanResult(BaseModel):
     symbol: str
     status: str
@@ -265,6 +289,7 @@ class SymbolScanResult(BaseModel):
     decision: RiskDecision | None = None
     target_dte: int | None = None
     expiration_cycle: str = ""
+    market_context: MarketContext | None = None
 
 
 @dataclass(frozen=True)
@@ -668,6 +693,7 @@ def verdict_line(candidate: StrategyCandidate, quality: EntryQuality) -> str:
     verdicts = {
         "PASS": "VALID - trade fits risk and quality rules",
         "PASS-BUT-SKINNY": "VALID BUT OPTIONAL - premium is thin for risk",
+        "PASS-BUT-CONFIRM": "VALID BUT CONFIRM - market context needs review",
         "BLOCK": "NO TRADE - violates risk or quality rules",
     }
     minimum_credit = candidate.max_width * 0.10
@@ -2039,20 +2065,161 @@ def _ivr_from_metric(metric: Any) -> float | None:
 
 
 async def collect_ivrs(session: Any, symbols: list[str]) -> dict[str, float | None]:
+    metrics = await collect_market_metrics(session, symbols)
+    return {symbol.upper(): _ivr_from_metric(metrics.get(symbol.upper())) if metrics.get(symbol.upper()) else None for symbol in symbols}
+
+
+async def collect_market_metrics(session: Any, symbols: list[str]) -> dict[str, Any]:
     from tastytrade.metrics import get_market_metrics
 
-    ivrs = {symbol.upper(): None for symbol in symbols}
+    metrics_by_symbol: dict[str, Any] = {symbol.upper(): None for symbol in symbols}
     if not symbols:
-        return ivrs
+        return metrics_by_symbol
     try:
         metrics = await unwrap_sdk(get_market_metrics(session, symbols))
     except Exception:
-        return ivrs
+        return metrics_by_symbol
     for metric in metrics:
         symbol = str(getattr(metric, "symbol", "")).upper()
         if symbol:
-            ivrs[symbol] = _ivr_from_metric(metric)
+            metrics_by_symbol[symbol] = metric
+    return metrics_by_symbol
+
+
+def ivrs_from_metrics(symbols: list[str], metrics: dict[str, Any]) -> dict[str, float | None]:
+    ivrs = {symbol.upper(): None for symbol in symbols}
+    for symbol in symbols:
+        metric = metrics.get(symbol.upper())
+        if metric:
+            ivrs[symbol.upper()] = _ivr_from_metric(metric)
     return ivrs
+
+
+def yahoo_symbol(symbol: str) -> str:
+    return symbol.upper().replace("/", "-")
+
+
+def fetch_daily_bars(symbol: str, days: int = 90) -> list[dict[str, float]]:
+    params = urllib.parse.urlencode({"range": "6mo", "interval": "1d"})
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(yahoo_symbol(symbol))}?{params}"
+    request = urllib.request.Request(url, headers={"User-Agent": "tasty-options-checklist/1.0"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    result = (payload.get("chart", {}).get("result") or [None])[0]
+    if not result:
+        return []
+    quote = (result.get("indicators", {}).get("quote") or [None])[0] or {}
+    bars: list[dict[str, float]] = []
+    for open_, high, low, close in zip(
+        quote.get("open") or [],
+        quote.get("high") or [],
+        quote.get("low") or [],
+        quote.get("close") or [],
+    ):
+        if None in {open_, high, low, close}:
+            continue
+        bars.append({"open": float(open_), "high": float(high), "low": float(low), "close": float(close)})
+    return bars[-days:]
+
+
+def average(values: list[float]) -> float | None:
+    return round(sum(values) / len(values), 2) if values else None
+
+
+def average_true_range(bars: list[dict[str, float]], period: int = 14) -> float | None:
+    if len(bars) < 2:
+        return None
+    ranges: list[float] = []
+    for idx in range(1, len(bars)):
+        high = bars[idx]["high"]
+        low = bars[idx]["low"]
+        previous_close = bars[idx - 1]["close"]
+        ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
+    return average(ranges[-period:])
+
+
+def trend_state(
+    current: float | None,
+    ma20: float | None,
+    ma50: float | None,
+    high20: float | None,
+    low20: float | None,
+    atr: float | None,
+) -> TrendState:
+    if current is None or ma20 is None or ma50 is None:
+        return "UNKNOWN"
+    extended = atr is not None and atr > 0 and abs(current - ma20) >= 1.5 * atr
+    if current > ma20 > ma50:
+        if extended or (high20 is not None and current >= high20 * 0.995):
+            return "EXTENDED_UP"
+        return "BULLISH"
+    if current < ma20 < ma50:
+        if extended or (low20 is not None and current <= low20 * 1.005):
+            return "EXTENDED_DOWN"
+        return "BEARISH"
+    return "NEUTRAL"
+
+
+def metric_earnings_date(metric: Any) -> date | None:
+    earnings = getattr(metric, "earnings", None)
+    value = getattr(earnings, "expected_report_date", None) if earnings else None
+    return value if isinstance(value, date) else None
+
+
+def catalyst_status(symbol: str, expiration: date, earnings_date: date | None) -> CatalystStatus:
+    if symbol.upper() in ETF_SYMBOLS:
+        return "NONE"
+    if earnings_date is None:
+        return "UNKNOWN"
+    today = date.today()
+    return "EARNINGS_SOON" if today <= earnings_date <= expiration else "NONE"
+
+
+async def collect_market_context(session: Any, symbol: str, expiration: date, metric: Any | None = None) -> MarketContext:
+    symbol = symbol.upper()
+    current_price: float | None = None
+    warnings: list[str] = []
+    try:
+        from tastytrade.market_data import get_market_data
+        from tastytrade.order import InstrumentType
+
+        market_data = await unwrap_sdk(get_market_data(session, symbol, InstrumentType.EQUITY))
+        current_price = _float_or_none(getattr(market_data, "mark", None)) or _float_or_none(getattr(market_data, "last", None))
+    except Exception:
+        warnings.append("[CONTEXT-PRICE-UNKNOWN]")
+    try:
+        bars = await asyncio.to_thread(fetch_daily_bars, symbol, 70)
+    except Exception:
+        bars = []
+        warnings.append("[CONTEXT-HISTORY-UNKNOWN]")
+    closes = [bar["close"] for bar in bars]
+    recent20 = bars[-20:]
+    if current_price is None and closes:
+        current_price = closes[-1]
+    ma20 = average(closes[-20:])
+    ma50 = average(closes[-50:])
+    high20 = round(max((bar["high"] for bar in recent20), default=0), 2) if recent20 else None
+    low20 = round(min((bar["low"] for bar in recent20), default=0), 2) if recent20 else None
+    atr = average_true_range(bars)
+    earnings_date = metric_earnings_date(metric)
+    catalyst = catalyst_status(symbol, expiration, earnings_date)
+    if catalyst == "UNKNOWN":
+        warnings.append("[Catalyst unknown]")
+    return MarketContext(
+        symbol=symbol,
+        current_price=round(current_price, 2) if current_price is not None else None,
+        ma20=ma20,
+        ma50=ma50,
+        high20=high20,
+        low20=low20,
+        atr=atr,
+        trend_state=trend_state(current_price, ma20, ma50, high20, low20, atr),
+        support=low20,
+        resistance=high20,
+        earnings_date=earnings_date,
+        catalyst_status=catalyst,
+        warnings=warnings,
+    )
 
 
 def passes_ivr_filter(ivr: float | None, min_ivr: float, include_no_ivr: bool) -> bool:
@@ -2345,6 +2512,66 @@ def candidate_data_tags(candidate: StrategyCandidate) -> list[str]:
     return tags
 
 
+def short_leg(candidate: StrategyCandidate, option_type: str) -> OptionLeg | None:
+    return next((leg for leg in candidate.legs if leg.option_type == option_type and leg.quantity < 0), None)
+
+
+def market_range_buffer(context: MarketContext) -> float:
+    if context.atr is not None and context.atr > 0:
+        return context.atr * 0.25
+    if context.current_price is not None and context.current_price > 0:
+        return context.current_price * 0.01
+    return 0.0
+
+
+def market_context_tags(candidate: StrategyCandidate, context: MarketContext | None) -> list[str]:
+    if context is None:
+        return []
+    tags: list[str] = []
+    buffer = market_range_buffer(context)
+    short_put = short_leg(candidate, "put")
+    short_call = short_leg(candidate, "call")
+    if context.catalyst_status == "EARNINGS_SOON":
+        tags.append("[EARNINGS-RISK]")
+    elif context.catalyst_status == "UNKNOWN":
+        tags.append("[CATALYST-UNKNOWN]")
+    if candidate.strategy == StrategyType.IRON_CONDOR and context.trend_state in {"EXTENDED_UP", "EXTENDED_DOWN"}:
+        tags.append("[TREND-RISK]")
+    if short_put and context.support is not None and short_put.strike >= context.support - buffer:
+        tags.append("[RANGE-RISK]")
+    if short_call and context.resistance is not None and short_call.strike <= context.resistance + buffer:
+        tags.append("[RANGE-RISK]")
+    return list(dict.fromkeys(tags))
+
+
+def market_preference_rank(candidate: StrategyCandidate, context: MarketContext | None) -> int:
+    if context is None:
+        return 1
+    if context.trend_state in {"BULLISH", "EXTENDED_UP"}:
+        return 0 if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD else 1 if candidate.strategy == StrategyType.IRON_CONDOR else 2
+    if context.trend_state in {"BEARISH", "EXTENDED_DOWN"}:
+        return 0 if candidate.strategy == StrategyType.CALL_CREDIT_SPREAD else 1 if candidate.strategy == StrategyType.IRON_CONDOR else 2
+    if context.trend_state == "NEUTRAL":
+        return 0 if candidate.strategy == StrategyType.IRON_CONDOR else 1
+    return 1
+
+
+def apply_market_context_quality(candidate: StrategyCandidate, quality: EntryQuality, context: MarketContext | None) -> EntryQuality:
+    if context is None:
+        return quality
+    tags = market_context_tags(candidate, context)
+    for tag in tags:
+        if tag not in quality.liquidity_tags:
+            quality.liquidity_tags.append(tag)
+    if "[EARNINGS-RISK]" in tags:
+        quality.status = "BLOCK"
+    elif "[TREND-RISK]" in tags and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
+        quality.status = "PASS-BUT-CONFIRM"
+    if "[RANGE-RISK]" in tags and "short strike near recent range" not in quality.warnings:
+        quality.warnings.append("short strike near recent range")
+    return quality
+
+
 def parse_widths(width_arg: str) -> tuple[bool, list[float]]:
     if width_arg.lower() == "auto":
         return True, AUTO_WIDTHS
@@ -2466,11 +2693,15 @@ def print_candidate_panels(
     strict_liquidity: bool = False,
     target_dte: int | None = None,
     expiration_cycle: str = "",
+    market_context: MarketContext | None = None,
+    explain_all: bool = False,
 ) -> None:
     console.print(Text("Candidates", style="bold"))
-    for candidate in sorted(candidates, key=lambda c: (not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
+    best = best_candidate_for_symbol(candidates, state, settings, strict_liquidity, market_context=market_context)
+    best_candidate = best[0] if best else None
+    for candidate in sorted(candidates, key=lambda c: (market_preference_rank(c, market_context), not c.strategy == StrategyType.IRON_CONDOR, -c.credit_mid)):
         decision = check_risk(candidate, state, settings)
-        quality = scored_entry_quality(candidate, decision, strict_liquidity)
+        quality = scored_entry_quality(candidate, decision, strict_liquidity, market_context=market_context)
         status = watchlist_status(candidate, quality, decision)
         if status == "SETUP-BLOCK" and any(existing_position_reason(reason) for reason in decision.reasons):
             quality.liquidity_tags.append("[EXISTING-POSITION]")
@@ -2503,6 +2734,8 @@ def print_candidate_panels(
         if decision.reasons:
             lines.append("BLOCK: " + ", ".join(decision.reasons))
         lines.append(verdict_line(candidate, quality).strip())
+        if market_context and (explain_all or candidate == best_candidate):
+            lines.extend(candidate_explanation_lines(candidate, quality, decision, market_context, target_dte, expiration_cycle))
         console.print(
             Panel(
                 "\n".join(lines),
@@ -2568,6 +2801,7 @@ def sort_symbol_results(results: list[SymbolScanResult]) -> list[SymbolScanResul
         key=lambda item: (
             result_rank(item.status),
             -(item.ivr if item.ivr is not None else -1),
+            market_preference_rank(item.candidate, item.market_context) if item.candidate else 1,
             fill_rank.get(item.fill_quality, 5),
             -(item.credit_to_width or 0),
             item.max_risk if item.max_risk is not None else float("inf"),
@@ -2604,6 +2838,7 @@ def scored_entry_quality(
     strict_liquidity: bool = False,
     require_live_data: bool = False,
     allow_fallback_actionable: bool = False,
+    market_context: MarketContext | None = None,
 ) -> EntryQuality:
     quality = liquidity_quality(candidate, entry_quality(candidate, decision), strict_liquidity)
     for tag in candidate_data_tags(candidate):
@@ -2615,7 +2850,7 @@ def scored_entry_quality(
         quality.status = "BLOCK"
     elif candidate.data_confidence == "FALLBACK" and not allow_fallback_actionable and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
         quality.status = "PASS-BUT-CONFIRM"
-    return quality
+    return apply_market_context_quality(candidate, quality, market_context)
 
 
 def best_candidate_for_symbol(
@@ -2625,14 +2860,15 @@ def best_candidate_for_symbol(
     strict_liquidity: bool = False,
     require_live_data: bool = False,
     allow_fallback_actionable: bool = False,
+    market_context: MarketContext | None = None,
 ) -> tuple[StrategyCandidate, EntryQuality, RiskDecision] | None:
     scored: list[tuple[StrategyCandidate, EntryQuality, RiskDecision]] = []
     for candidate in candidates:
         decision = check_risk(candidate, state, settings)
-        scored.append((candidate, scored_entry_quality(candidate, decision, strict_liquidity, require_live_data, allow_fallback_actionable), decision))
+        scored.append((candidate, scored_entry_quality(candidate, decision, strict_liquidity, require_live_data, allow_fallback_actionable, market_context), decision))
     if not scored:
         return None
-    return min(scored, key=lambda item: (result_rank(item[1].status), -item[0].credit_to_width, item[0].max_risk))
+    return min(scored, key=lambda item: (result_rank(item[1].status), market_preference_rank(item[0], market_context), -item[0].credit_to_width, item[0].max_risk))
 
 
 def is_portfolio_block_reason(reason: str) -> bool:
@@ -2893,6 +3129,7 @@ async def evaluate_symbol_scan(
     max_greek_age_seconds: float = MAX_GREEK_AGE_SECONDS,
     require_live_data: bool = False,
     allow_fallback_actionable: bool = False,
+    market_metric: Any | None = None,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -2918,9 +3155,10 @@ async def evaluate_symbol_scan(
 
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
+    market_context = await collect_market_context(session, symbol, expiration, market_metric)
     options = normalize_chain(chain, expiration)
     if not options:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
 
     auto_width, widths = parse_widths(width_arg)
     if symbol in {open_symbol.upper() for open_symbol in state.open_strategy_symbols}:
@@ -2932,6 +3170,7 @@ async def evaluate_symbol_scan(
             ivr=ivr,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
+            market_context=market_context,
         )
 
     cache: MarketDataSnapshotCache | None = market_data.cache if market_data else None
@@ -2955,7 +3194,7 @@ async def evaluate_symbol_scan(
             data_status,
         )
     if not greeks:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
 
     if market_data:
         preview: list[StrategyCandidate] = []
@@ -2985,7 +3224,7 @@ async def evaluate_symbol_scan(
         all_candidates = [mark_candidate_live_dxlink(candidate) for candidate in all_candidates]
 
     selected = select_auto_width_candidates(all_candidates, state, settings) if auto_width else all_candidates
-    best = best_candidate_for_symbol(selected, state, settings, strict_liquidity, require_live_data, allow_fallback_actionable)
+    best = best_candidate_for_symbol(selected, state, settings, strict_liquidity, require_live_data, allow_fallback_actionable, market_context)
     if best:
         candidate, quality, decision = best
         status = watchlist_status(candidate, quality, decision)
@@ -3004,6 +3243,7 @@ async def evaluate_symbol_scan(
             decision=decision,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
+            market_context=market_context,
         )
 
     smallest = smallest_available_candidate(all_candidates)
@@ -3016,12 +3256,13 @@ async def evaluate_symbol_scan(
             max_risk=smallest.max_risk,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
+            market_context=market_context,
         )
     no_market_data = data_status and (
         not data_status.dxlink_quotes_available or not data_status.dxlink_greeks_available
     )
     note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
-    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle)
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
 
 
 async def list_watchlists_command() -> None:
@@ -3143,6 +3384,95 @@ def candidate_entry_guidance(candidate: StrategyCandidate, quality: EntryQuality
     return f"NO ENTRY - credit ${candidate.credit_mid:.2f} below minimum ${minimum_credit:.2f}"
 
 
+def moneyish(value: float | None) -> str:
+    return "UNKNOWN" if value is None else f"{value:g}"
+
+
+def strategy_reason(candidate: StrategyCandidate, context: MarketContext) -> str:
+    if candidate.strategy == StrategyType.IRON_CONDOR:
+        return "Iron condor selected because both put and call sides passed target delta, risk, liquidity, and credit rules."
+    if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD:
+        trend = " with bullish trend context" if context.trend_state in {"BULLISH", "EXTENDED_UP"} else ""
+        return f"Put credit spread selected because the put side passed target delta, risk, liquidity, and credit rules{trend}."
+    trend = " with bearish trend context" if context.trend_state in {"BEARISH", "EXTENDED_DOWN"} else ""
+    return f"Call credit spread selected because the call side passed target delta, risk, liquidity, and credit rules{trend}."
+
+
+def strike_reason(candidate: StrategyCandidate) -> str:
+    short_strikes = ", ".join(f"{leg.strike:g}{leg.option_type[0].upper()}" for leg in candidate.legs if leg.quantity < 0)
+    long_strikes = ", ".join(f"{leg.strike:g}{leg.option_type[0].upper()}" for leg in candidate.legs if leg.quantity > 0)
+    return (
+        f"Short strikes {short_strikes} selected nearest target delta. "
+        f"Long strikes {long_strikes} selected by configured width to define risk and fit account constraints."
+    )
+
+
+def market_decision_reason(candidate: StrategyCandidate, context: MarketContext, quality: EntryQuality) -> str:
+    tags = set(quality.liquidity_tags)
+    if "[EARNINGS-RISK]" in tags:
+        return "Setup blocked because earnings appear inside the trade window."
+    if "[TREND-RISK]" in tags:
+        return "Setup needs confirmation because an extended trend increases two-sided short-premium risk."
+    if "[RANGE-RISK]" in tags:
+        return "Setup carries range risk because at least one short strike is inside or near the recent 20-day range."
+    if candidate.strategy == StrategyType.IRON_CONDOR and context.trend_state == "NEUTRAL":
+        return "Iron condor allowed because trend is neutral and both sides satisfy existing scanner filters."
+    if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD and context.trend_state in {"BULLISH", "EXTENDED_UP"}:
+        return "Put spread preferred because trend context is bullish."
+    if candidate.strategy == StrategyType.CALL_CREDIT_SPREAD and context.trend_state in {"BEARISH", "EXTENDED_DOWN"}:
+        return "Call spread preferred because trend context is bearish."
+    return "Market context did not block the setup."
+
+
+def candidate_explanation_lines(
+    candidate: StrategyCandidate,
+    quality: EntryQuality,
+    decision: RiskDecision,
+    context: MarketContext,
+    target_dte: int | None,
+    expiration_cycle: str,
+) -> list[str]:
+    expiry_reason = (
+        f"{expiration_cycle.capitalize()} expiry closest to target {target_dte} DTE."
+        if target_dte is not None and expiration_cycle
+        else "Expiry selected by configured DTE window."
+    )
+    passed = ["target delta", "risk", "liquidity", "credit/width", "data freshness"]
+    if decision.reasons:
+        passed = [item for item in passed if item != "risk"]
+    warnings = context.warnings + [tag for tag in quality.liquidity_tags if tag in {"[TREND-RISK]", "[RANGE-RISK]", "[EARNINGS-RISK]", "[CATALYST-UNKNOWN]"}]
+    return [
+        "",
+        "Market context:",
+        f"Trend: {context.trend_state}",
+        f"Range: {moneyish(context.low20)}-{moneyish(context.high20)}",
+        f"Support: {moneyish(context.support)}",
+        f"Resistance: {moneyish(context.resistance)}",
+        f"Catalyst: {context.catalyst_status}{f' {context.earnings_date.isoformat()}' if context.earnings_date else ''}",
+        "",
+        "Decision:",
+        market_decision_reason(candidate, context, quality),
+        "",
+        "Strategy reason:",
+        strategy_reason(candidate, context),
+        "",
+        "Strike reason:",
+        strike_reason(candidate),
+        "",
+        "Expiry reason:",
+        expiry_reason,
+        "",
+        "Filters passed:",
+        ", ".join(passed),
+        "",
+        "Not applied:",
+        "news ingestion, macro catalysts, full swing structure, analyst/event calendar beyond earnings placeholder",
+        "",
+        "Warnings:",
+        " ".join(dict.fromkeys(warnings)) if warnings else "none",
+    ]
+
+
 def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
     candidate = result.candidate
     if not candidate:
@@ -3179,16 +3509,32 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
         f"entry: {candidate_entry_guidance(candidate, result.quality)}",
         f"management: {candidate_management_guidance(candidate)}",
     ]
+    if result.market_context and result.quality and result.decision:
+        lines.extend(
+            candidate_explanation_lines(
+                candidate,
+                result.quality,
+                result.decision,
+                result.market_context,
+                result.target_dte,
+                result.expiration_cycle,
+            )
+        )
     return Panel("\n".join(lines), title=title, border_style=status_style(result.status).replace("bold ", ""), box=box.ROUNDED)
 
 
-def print_watchlist_expansions(results: list[SymbolScanResult], expand_all: bool, allow_fallback_actionable: bool = False) -> None:
+def print_watchlist_expansions(
+    results: list[SymbolScanResult],
+    expand_all: bool,
+    allow_fallback_actionable: bool = False,
+    explain_all: bool = False,
+) -> None:
     sorted_results = sort_symbol_results(results)
     actionable_statuses = {"PASS", "PASS-BUT-SKINNY"}
     if allow_fallback_actionable:
         actionable_statuses.add("PASS-BUT-CONFIRM")
     actionable = [result for result in sorted_results if result.status in actionable_statuses and result.candidate]
-    if expand_all:
+    if expand_all or explain_all:
         for result in actionable:
             console.print(watchlist_detail_panel(result, f"Setup Details: {result.symbol}"))
         if not actionable:
@@ -3215,6 +3561,7 @@ def print_watchlist_results(
     expand_all: bool = False,
     strict_liquidity: bool = False,
     allow_fallback_actionable: bool = False,
+    explain_all: bool = False,
 ) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
     counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
@@ -3270,7 +3617,7 @@ def print_watchlist_results(
     console.print(table)
     if not filtered:
         console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
-    print_watchlist_expansions(results, expand_all, allow_fallback_actionable)
+    print_watchlist_expansions(results, expand_all, allow_fallback_actionable, explain_all)
     sorted_results = sort_symbol_results(results)
     actionable = best_actionable_setup(results, allow_fallback_actionable)
     existing_position_block = best_existing_position_blocked_setup(results)
@@ -3341,7 +3688,10 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     data_status = MarketDataStatus(debug=args.debug, debug_dxlink=getattr(args, "debug_dxlink", False))
     results: list[SymbolScanResult] = []
     console.print(f"[dim]{limit_message}[/dim]")
-    ivrs = await collect_ivrs(session, symbols)
+    market_metrics = await collect_market_metrics(session, symbols)
+    ivrs = ivrs_from_metrics(symbols, market_metrics)
+    if all(value is None for value in ivrs.values()):
+        ivrs = await collect_ivrs(session, symbols)
     passing_symbols, skipped_ivr_results = prefilter_symbols_by_ivr(
         symbols,
         ivrs,
@@ -3400,6 +3750,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                             max_greek_age_seconds=getattr(args, "max_greek_age_seconds", MAX_GREEK_AGE_SECONDS),
                             require_live_data=getattr(args, "require_live_data", False),
                             allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
+                            market_metric=market_metrics.get(symbol.upper()),
                         )
                     )
         except Exception as exc:
@@ -3427,6 +3778,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                         ivrs.get(symbol.upper()),
                         require_live_data=getattr(args, "require_live_data", False),
                         allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
+                        market_metric=market_metrics.get(symbol.upper()),
                     )
                 )
     else:
@@ -3450,6 +3802,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                     ivrs.get(symbol.upper()),
                     require_live_data=getattr(args, "require_live_data", False),
                     allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
+                    market_metric=market_metrics.get(symbol.upper()),
                 )
             )
     if market_data:
@@ -3468,6 +3821,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         args.expand_all,
         args.strict_liquidity,
         getattr(args, "allow_fallback_actionable", False),
+        getattr(args, "explain_all", False),
     )
 
 
@@ -3477,7 +3831,8 @@ async def scan(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
     chain = await unwrap_sdk(get_option_chain(session, args.symbol.upper()))
-    symbol_ivr = (await collect_ivrs(session, [args.symbol.upper()])).get(args.symbol.upper())
+    symbol_metrics = await collect_market_metrics(session, [args.symbol.upper()])
+    symbol_ivr = ivrs_from_metrics([args.symbol.upper()], symbol_metrics).get(args.symbol.upper())
     today = date.today()
     selected_expiration = select_target_expiration(chain, today, args.dte_min, args.dte_max, args.target_dte, args.expiration_cycle)
     if not selected_expiration:
@@ -3493,6 +3848,7 @@ async def scan(args: argparse.Namespace) -> None:
 
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
+    market_context = await collect_market_context(session, args.symbol.upper(), expiration, symbol_metrics.get(args.symbol.upper()))
     options = normalize_chain(chain, expiration)
     if not options:
         console.print(Panel("No option contracts returned for that expiration.", border_style="yellow"))
@@ -3547,7 +3903,16 @@ async def scan(args: argparse.Namespace) -> None:
         max_trade_risk = state.net_liq * settings.max_trade_risk_pct
     console.print(Panel(account_line, title="Account Checklist", border_style="blue", box=box.ROUNDED))
     if candidates:
-        print_candidate_panels(candidates, state, settings, args.strict_liquidity, args.target_dte, selected_expiration.cycle)
+        print_candidate_panels(
+            candidates,
+            state,
+            settings,
+            args.strict_liquidity,
+            args.target_dte,
+            selected_expiration.cycle,
+            market_context,
+            getattr(args, "explain_all", False),
+        )
     if not candidates:
         print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
 
@@ -4446,6 +4811,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--max-quote-age-seconds", type=float, default=MAX_QUOTE_AGE_SECONDS)
     scan_p.add_argument("--max-greek-age-seconds", type=float, default=MAX_GREEK_AGE_SECONDS)
     scan_p.add_argument("--debug-dxlink", action="store_true")
+    scan_p.add_argument("--explain-all", action="store_true")
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
     scan_p.add_argument("--strict-liquidity", action="store_true")
@@ -4478,6 +4844,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--max-quote-age-seconds", type=float, default=MAX_QUOTE_AGE_SECONDS)
     watch_scan.add_argument("--max-greek-age-seconds", type=float, default=MAX_GREEK_AGE_SECONDS)
     watch_scan.add_argument("--debug-dxlink", action="store_true")
+    watch_scan.add_argument("--explain-all", action="store_true")
     watch_scan.add_argument("--expand-all", action="store_true")
     watch_scan.add_argument("--strict-liquidity", action="store_true")
 
