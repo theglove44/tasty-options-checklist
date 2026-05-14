@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from datetime import date
 from types import SimpleNamespace
@@ -65,6 +66,7 @@ from tasty_checklist import (
     minimum_account_size_for,
     monitor_row,
     monitor_result_rank,
+    monitor_machine_response,
     PositionLeg,
     PortfolioBucket,
     pnl_text,
@@ -78,6 +80,7 @@ from tasty_checklist import (
     reasonable_greek_options,
     reconcile_trade_close_from_fills,
     RiskDecision,
+    scan_machine_response,
     build_parser,
     parse_widths,
     select_auto_width_candidates,
@@ -618,6 +621,87 @@ def test_footer_only_mentions_portfolio_risk_for_portfolio_block(capsys):
     assert result.status == "PORTFOLIO-BLOCK"
     assert "Best setup if portfolio risk allowed: SPY put-credit-spread" in output
     assert "Best non-actionable candidate" not in output
+
+
+def test_openclaw_rejects_unsupported_command(capsys):
+    code = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["rm"]))
+    output = json.loads(capsys.readouterr().out)
+
+    assert code == 2
+    assert output["ok"] is False
+    assert output["error"] == "Unsupported command"
+
+
+def test_openclaw_rejects_unsafe_symbol_input(capsys):
+    code = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["scan", "SPY;date"]))
+    output = json.loads(capsys.readouterr().out)
+
+    assert code == 2
+    assert output["safe_message"] == "That input is not allowed."
+
+
+def test_openclaw_scan_spy_builds_telegram_safe_args():
+    args = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["scan", "SPY"]))
+
+    assert not isinstance(args, int)
+    assert args.command == "scan"
+    assert args.symbol == "SPY"
+    assert args.telegram is True
+
+
+def test_json_output_schema_is_valid_json(capsys):
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    payload, text = scan_machine_response("scan", [result])
+
+    checklist_module.emit_response(SimpleNamespace(json=True, telegram=False), payload, text)
+    parsed = json.loads(capsys.readouterr().out)
+
+    assert parsed["ok"] is True
+    assert parsed["command"] == "scan"
+    assert "summary" in parsed
+
+
+def test_telegram_output_has_no_rich_or_ansi_markup():
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    _, text = scan_machine_response("scan", [result])
+
+    assert "\x1b[" not in text
+    assert "[bold" not in text
+    assert "╭" not in text
+
+
+def test_machine_output_does_not_include_env_secrets(monkeypatch):
+    monkeypatch.setenv("TASTYTRADE_CLIENT_SECRET", "super-secret-value")
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    payload, text = scan_machine_response("scan", [result])
+    blob = json.dumps(payload) + text
+
+    assert "super-secret-value" not in blob
+
+
+def test_monitor_machine_output_includes_action_summary():
+    row = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    payload, text = monitor_machine_response([row], PortfolioState(net_liq=50_000, open_positions=1, open_risk=400))
+
+    assert payload["action"]
+    assert "Action:" in text
+    assert payload["data"]["positions"][0]["action"]
+
+
+def test_scan_machine_output_includes_legs_risk_entry_and_data_confidence():
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    payload, text = scan_machine_response("scan", [result])
+    best = payload["data"]["best"]
+
+    assert best["legs"]
+    assert best["risk"] is not None
+    assert best["entry"]
+    assert best["data_confidence"] == "LIVE"
+    assert "legs:" in text
 
 
 def test_existing_symbol_open_strategy_blocks_candidate():

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import traceback
 import urllib.parse
@@ -3744,6 +3745,163 @@ def print_watchlist_results(
         print_data_quality(data_status)
 
 
+def machine_output(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "json", False) or getattr(args, "telegram", False))
+
+
+def response_json(command: str, summary: str, action: str, warnings: list[str] | None = None, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"ok": True, "command": command, "summary": summary, "action": action, "warnings": warnings or [], "data": data or {}}
+
+
+def error_json(error: str, safe_message: str) -> dict[str, Any]:
+    return {"ok": False, "error": error, "safe_message": safe_message}
+
+
+def emit_response(args: argparse.Namespace, payload: dict[str, Any], telegram_text: str) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(payload, default=str, separators=(",", ":")))
+    elif getattr(args, "telegram", False):
+        print(telegram_text)
+
+
+def candidate_payload(candidate: StrategyCandidate | None, quality: EntryQuality | None = None, status: str = "") -> dict[str, Any]:
+    if not candidate:
+        return {}
+    return {
+        "symbol": candidate.underlying,
+        "status": status,
+        "strategy": candidate.strategy.value,
+        "expiration": candidate.expiration.isoformat(),
+        "dte": candidate.dte,
+        "legs": [formatted_leg(leg) for leg in ordered_option_legs(candidate.legs)],
+        "credit": candidate.credit_mid,
+        "risk": candidate.max_risk,
+        "entry": candidate_entry_guidance(candidate, quality),
+        "data_confidence": candidate.data_confidence,
+        "tags": quality.liquidity_tags if quality else [],
+    }
+
+
+def telegram_candidate_text(result: SymbolScanResult) -> str:
+    candidate = result.candidate
+    if not candidate:
+        return f"{result.symbol}: {result.status}\nAction: no trade\nReason: {result.note or 'no candidate'}\nRisk: n/a\nData: UNKNOWN"
+    reason = best_candidate_reason(result)
+    clean = is_clean_actionable(result)
+    action = "Review candidate" if not clean else "Actionable candidate"
+    return "\n".join(
+        [
+            f"{result.symbol}: {result.status} {candidate.strategy.value}",
+            f"Action: {action}",
+            f"Reason: {reason}",
+            f"Risk: ${candidate.max_risk:,.0f}",
+            f"Entry: {candidate_entry_guidance(candidate, result.quality)}",
+            f"Data: {candidate.data_confidence}",
+            candidate_legs_line(candidate),
+        ]
+    )
+
+
+def scan_machine_response(command: str, results: list[SymbolScanResult]) -> tuple[dict[str, Any], str]:
+    actionable = best_actionable_setup(results)
+    best = actionable or best_candidate_setup(results) or next((result for result in results if result.candidate), None)
+    if not best:
+        summary = "No candidate found."
+        payload = response_json(command, summary, "No trade", ["no candidate"], {"results": [result.model_dump(mode="json") for result in results[:3]]})
+        return payload, f"NO TRADE\nAction: no trade\nReason: no candidate\nRisk: n/a\nData: UNKNOWN"
+    clean = is_clean_actionable(best)
+    summary = (
+        f"Best actionable setup: {best.symbol} {best.strategy}"
+        if clean
+        else f"Best non-actionable candidate: {best.symbol} {best.strategy}"
+    )
+    action = "Actionable candidate" if clean else "Review only"
+    warnings = list(result_tags(best))
+    payload = response_json(
+        command,
+        summary,
+        action,
+        warnings,
+        {
+            "best": candidate_payload(best.candidate, best.quality, best.status),
+            "results": [candidate_payload(result.candidate, result.quality, result.status) for result in results[:3] if result.candidate],
+        },
+    )
+    return payload, telegram_candidate_text(best)
+
+
+def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, max_candidates: int = 3) -> tuple[dict[str, Any], str]:
+    shown = rows[:max_candidates]
+    urgent = [row for row in rows if row.status != "HOLD"]
+    summary = f"{len(rows)} open strategies; {len(urgent)} need attention"
+    action = monitor_next_action(rows, state)
+    data = {
+        "portfolio": {"status": state.health_status, "risk": state.open_risk, "net_liq": state.net_liq},
+        "positions": [
+            {
+                "symbol": row.symbol,
+                "strategy": row.strategy,
+                "status": row.status,
+                "action": row.action,
+                "reason": row.threat,
+                "risk": row.max_risk,
+                "data_confidence": "LIVE",
+            }
+            for row in shown
+        ],
+    }
+    text_lines = [f"Monitor: {summary}", f"Status: {state.health_status}", f"Action: {action}", "Reason: portfolio monitor snapshot", f"Risk: ${state.open_risk:,.0f}", "Data: LIVE"]
+    for row in shown:
+        text_lines.extend(
+            [
+                "",
+                f"{row.symbol}: {row.status} {row.strategy}",
+                f"Action: {row.action}",
+                f"Reason: {row.threat}",
+                f"Risk: {money_or_unknown(row.max_risk)}",
+                "Data: LIVE",
+            ]
+        )
+    return response_json("monitor", summary, action, [], data), "\n".join(text_lines)
+
+
+def journal_machine_response(trades: list[JournalTrade], command: str = "journal", max_candidates: int = 3) -> tuple[dict[str, Any], str]:
+    shown = trades[:max_candidates]
+    open_count = sum(1 for trade in trades if trade.status == "OPEN")
+    summary = f"{open_count} open trades; {len(trades) - open_count} closed in result set"
+    data = {
+        "trades": [
+            {
+                "symbol": trade.symbol,
+                "strategy": trade.strategy_type,
+                "status": trade.status,
+                "entry": journal_entry_text(trade),
+                "exit": journal_exit_text(trade),
+                "risk": trade.max_risk,
+                "realised_pnl": trade.realised_pnl,
+            }
+            for trade in shown
+        ]
+    }
+    lines = [f"Journal: {summary}", "Status: OK", "Action: review journal", "Reason: journal snapshot", "Risk: per trade below", "Data: journal"]
+    for trade in shown:
+        lines.append(f"{trade.symbol}: {trade.status} {trade.strategy_type} | Risk {money_or_unknown(trade.max_risk)} | Data: journal")
+    return response_json(command, summary, "Review journal", [], data), "\n".join(lines)
+
+
+def stats_machine_response(trades: list[JournalTrade]) -> tuple[dict[str, Any], str]:
+    block = stat_block(trades)
+    summary = f"{block.trades} trades; realised {format_money(block.total_realised_pnl)}"
+    data = {
+        "trades": block.trades,
+        "open_trades": block.open_trades,
+        "closed_trades": block.closed_trades,
+        "win_rate": block.win_rate,
+        "realised_pnl": block.total_realised_pnl,
+    }
+    return response_json("stats", summary, "Review stats", [], data), f"Stats: {summary}\nStatus: OK\nAction: review stats\nReason: journal statistics\nRisk: n/a\nData: journal"
+
+
 def limited_symbols(symbols: list[str], max_symbols: int) -> tuple[list[str], str]:
     total = len(symbols)
     if max_symbols == 0:
@@ -3772,7 +3930,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     symbols, limit_message = limited_symbols(symbols, args.max_symbols)
     data_status = MarketDataStatus(debug=args.debug, debug_dxlink=getattr(args, "debug_dxlink", False))
     results: list[SymbolScanResult] = []
-    console.print(f"[dim]{limit_message}[/dim]")
+    if not machine_output(args):
+        console.print(f"[dim]{limit_message}[/dim]")
     market_metrics = await collect_market_metrics(session, symbols)
     ivrs = ivrs_from_metrics(symbols, market_metrics)
     if all(value is None for value in ivrs.values()):
@@ -3785,15 +3944,16 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     )
     results.extend(skipped_ivr_results)
     removed_count = len(skipped_ivr_results)
-    console.print(f"[dim]Watchlist has {total_symbols} symbols[/dim]")
-    console.print(f"[dim]IVR filter >= {args.min_ivr:g} removed {removed_count}[/dim]")
-    console.print(f"[dim]Scanning {len(passing_symbols)} symbols after pre-filter[/dim]")
+    if not machine_output(args):
+        console.print(f"[dim]Watchlist has {total_symbols} symbols[/dim]")
+        console.print(f"[dim]IVR filter >= {args.min_ivr:g} removed {removed_count}[/dim]")
+        console.print(f"[dim]Scanning {len(passing_symbols)} symbols after pre-filter[/dim]")
     state = (
         await live_portfolio_state(session, settings, args.account, args.quote_timeout)
         if passing_symbols
         else classify_portfolio_health(open_portfolio_state(settings.fallback_net_liq), settings)
     )
-    if not passing_symbols and removed_count:
+    if not machine_output(args) and not passing_symbols and removed_count:
         console.print(Panel("No symbols passed IVR filter.", border_style="yellow"))
     cache = MarketDataSnapshotCache()
     market_data: DXLinkScanMarketData | None = None
@@ -3896,6 +4056,11 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
             getattr(args, "max_quote_age_seconds", MAX_QUOTE_AGE_SECONDS),
             getattr(args, "max_greek_age_seconds", MAX_GREEK_AGE_SECONDS),
         )
+    if machine_output(args):
+        max_candidates = int(getattr(args, "max_candidates", 3) or 3)
+        payload, text = scan_machine_response("scan-watchlist", sort_symbol_results(results)[:max_candidates])
+        emit_response(args, payload, text)
+        return
     print_watchlist_results(
         title,
         state,
@@ -3928,6 +4093,10 @@ async def scan(args: argparse.Namespace) -> None:
         nearest = nearest_expiration_summary(chain, today, args.expiration_cycle).lstrip("; ")
         if nearest:
             lines.append(nearest)
+        if machine_output(args):
+            payload = error_json("No expiration", "No expiration matched the requested DTE window.")
+            emit_response(args, payload, "NO TRADE\nAction: no trade\nReason: no expiration\nRisk: n/a\nData: UNKNOWN")
+            return
         console.print(Panel("\n".join(lines), border_style="yellow"))
         return
 
@@ -3936,21 +4105,31 @@ async def scan(args: argparse.Namespace) -> None:
     market_context = await collect_market_context(session, args.symbol.upper(), expiration, symbol_metrics.get(args.symbol.upper()))
     options = normalize_chain(chain, expiration)
     if not options:
+        if machine_output(args):
+            payload = error_json("No option contracts", "No option contracts returned for that expiration.")
+            emit_response(args, payload, "NO TRADE\nAction: no trade\nReason: no option contracts\nRisk: n/a\nData: UNKNOWN")
+            return
         console.print(Panel("No option contracts returned for that expiration.", border_style="yellow"))
         return
 
-    console.print(
-        Panel(
-            f"{args.symbol.upper()} expiry {expiration.isoformat()} ({dte} DTE, target {args.target_dte}, {selected_expiration.cycle})",
-            title="Checklist Scan",
-            border_style="cyan",
+    if not machine_output(args):
+        console.print(
+            Panel(
+                f"{args.symbol.upper()} expiry {expiration.isoformat()} ({dte} DTE, target {args.target_dte}, {selected_expiration.cycle})",
+                title="Checklist Scan",
+                border_style="cyan",
+            )
         )
-    )
-    if args.show_ivr or symbol_ivr is not None:
+    if not machine_output(args) and (args.show_ivr or symbol_ivr is not None):
         console.print(f"[dim]IVR: {symbol_ivr:g}[/dim]" if symbol_ivr is not None else "[dim]IVR: unavailable[/dim]")
-    console.print(f"[dim]Collecting DXLink greeks for {len(options)} contracts...[/dim]")
+    if not machine_output(args):
+        console.print(f"[dim]Collecting DXLink greeks for {len(options)} contracts...[/dim]")
     greeks = await collect_greeks(session, [o.streamer_symbol for o in options], args.greeks_timeout)
     if not greeks:
+        if machine_output(args):
+            payload = error_json("No greeks", "No greeks received from market data.")
+            emit_response(args, payload, "NO TRADE\nAction: no trade\nReason: no greeks\nRisk: n/a\nData: MISSING")
+            return
         console.print(Panel("No greeks received from DXLink.", border_style="red"))
         return
 
@@ -3963,7 +4142,8 @@ async def scan(args: argparse.Namespace) -> None:
             )
         )
     quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
-    console.print(f"[dim]Collecting DXLink quotes for {len(quote_symbols)} candidate legs...[/dim]")
+    if not machine_output(args):
+        console.print(f"[dim]Collecting DXLink quotes for {len(quote_symbols)} candidate legs...[/dim]")
     quotes = await collect_quotes(session, quote_symbols, args.quote_timeout)
     state = await live_portfolio_state(session, settings, args.account, args.quote_timeout)
     if args.net_liq:
@@ -3979,6 +4159,33 @@ async def scan(args: argparse.Namespace) -> None:
     smallest_candidate = smallest_available_candidate(candidates)
     if auto_width:
         candidates = select_auto_width_candidates(candidates, state, settings)
+    if machine_output(args):
+        selected = select_auto_width_candidates(candidates, state, settings) if auto_width else candidates
+        best = best_candidate_for_symbol(selected, state, settings, args.strict_liquidity, market_context=market_context)
+        results: list[SymbolScanResult] = []
+        if best:
+            candidate, quality, decision = best
+            results.append(
+                SymbolScanResult(
+                    symbol=args.symbol.upper(),
+                    status=watchlist_status(candidate, quality, decision),
+                    strategy=candidate.strategy.value,
+                    ivr=symbol_ivr,
+                    credit_to_width=candidate.credit_to_width,
+                    max_risk=candidate.max_risk,
+                    fill_quality=quality.fill_quality,
+                    note=" ".join(compact_tags(candidate, quality, decision)),
+                    candidate=candidate,
+                    quality=quality,
+                    decision=decision,
+                    target_dte=args.target_dte,
+                    expiration_cycle=selected_expiration.cycle,
+                    market_context=market_context,
+                )
+            )
+        payload, text = scan_machine_response("ticket" if getattr(args, "ticket_mode", False) else "scan", results)
+        emit_response(args, payload, text)
+        return
     print_portfolio_snapshot(state, settings)
     account_line = f"net liq ${state.net_liq:,.0f} | open risk ${state.open_risk:,.0f} | open positions {state.open_positions}"
     if auto_width:
@@ -4695,6 +4902,10 @@ def journal_filters(args: argparse.Namespace) -> dict[str, Any]:
 async def show_journal(args: argparse.Namespace) -> None:
     trades = journal_db.list_trades(journal_filters(args), DB_PATH)
     all_trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    if machine_output(args):
+        payload, text = journal_machine_response(trades, "journal", int(getattr(args, "max_candidates", 3) or 3))
+        emit_response(args, payload, text)
+        return
     summary = stat_block(all_trades)
     live_rows: dict[str, JournalLivePnl] = {}
     if any(trade.status == "OPEN" for trade in trades):
@@ -4761,6 +4972,10 @@ def show_stats(args: argparse.Namespace) -> None:
         },
         DB_PATH,
     )
+    if machine_output(args):
+        payload, text = stats_machine_response(trades)
+        emit_response(args, payload, text)
+        return
     overall = stat_block(trades)
     console.print(Panel("Statistics", border_style="cyan", box=box.ROUNDED))
     overall_table = Table(title="Overall", box=box.SIMPLE_HEAVY)
@@ -4817,6 +5032,10 @@ async def monitor(args: argparse.Namespace) -> None:
         for strategy in strategies
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
+    if machine_output(args):
+        payload, text = monitor_machine_response(rows, state, int(getattr(args, "max_candidates", 3) or 3))
+        emit_response(args, payload, text)
+        return
     if args.no_rich:
         print_monitor_plain(rows, state, settings, args.include_legs, args.only_alerts)
     else:
@@ -4862,6 +5081,166 @@ def env_float(name: str, default: float) -> float:
     return float(value)
 
 
+SAFE_SYMBOL_RE = re.compile(r"^[A-Z]{1,6}$")
+UNSAFE_OPENCLAW_CHARS = set(";|&`$<>\\\n\r")
+
+
+def validate_openclaw_token(token: str) -> bool:
+    return bool(token) and not any(char in token for char in UNSAFE_OPENCLAW_CHARS)
+
+
+def validate_openclaw_symbol(symbol: str) -> bool:
+    return bool(SAFE_SYMBOL_RE.fullmatch(symbol))
+
+
+def openclaw_error(error: str, safe_message: str) -> int:
+    print(json.dumps(error_json(error, safe_message), separators=(",", ":")))
+    return 2
+
+
+def openclaw_max_candidates() -> int:
+    try:
+        return max(1, min(int(os.getenv("OPENCLAW_MAX_CANDIDATES", "3")), 10))
+    except ValueError:
+        return 3
+
+
+def openclaw_watchlist(default: str) -> str:
+    value = os.getenv("OPENCLAW_DEFAULT_WATCHLIST", default).strip()
+    return value or default
+
+
+def build_openclaw_args(args: argparse.Namespace) -> argparse.Namespace | int:
+    raw = list(getattr(args, "openclaw_args", []) or [])
+    if not raw:
+        return openclaw_error("Missing command", "Use openclaw help for available commands.")
+    if any(not validate_openclaw_token(token) for token in raw):
+        return openclaw_error("Unsafe input", "That input is not allowed.")
+    command = raw[0]
+    max_candidates = openclaw_max_candidates()
+    common = {
+        "telegram": True,
+        "json": False,
+        "account": None,
+        "quote_timeout": 4,
+        "debug": False,
+        "max_candidates": max_candidates,
+    }
+    if command == "help":
+        return argparse.Namespace(command="openclaw-help", **common)
+    if command in {"monitor", "portfolio"}:
+        if len(raw) != 1:
+            return openclaw_error("Unsupported arguments", "That command does not accept extra arguments.")
+        return argparse.Namespace(
+            command="monitor",
+            proximity_pct=0.02,
+            no_rich=True,
+            include_legs=False,
+            only_alerts=False,
+            debug_live_pnl=False,
+            **common,
+        )
+    if command in {"scan", "ticket"}:
+        if len(raw) != 2 or not validate_openclaw_symbol(raw[1]):
+            return openclaw_error("Invalid symbol", "Use an uppercase symbol, 1-6 letters.")
+        return argparse.Namespace(
+            command="scan",
+            symbol=raw[1],
+            dte_min=DEFAULT_DTE_MIN,
+            dte_max=DEFAULT_DTE_MAX,
+            target_dte=DEFAULT_TARGET_DTE,
+            expiration_cycle="monthly",
+            width="auto",
+            target_delta=0.20,
+            min_ivr=DEFAULT_MIN_IVR,
+            preferred_ivr=DEFAULT_PREFERRED_IVR,
+            show_ivr=False,
+            include_no_ivr=False,
+            greeks_timeout=6,
+            require_live_data=False,
+            allow_fallback_actionable=False,
+            dxlink_chunk_size=DXLINK_CHUNK_SIZE,
+            dxlink_greek_timeout_seconds=DXLINK_GREEK_TIMEOUT_SECONDS,
+            dxlink_quote_timeout_seconds=DXLINK_QUOTE_TIMEOUT_SECONDS,
+            max_quote_age_seconds=MAX_QUOTE_AGE_SECONDS,
+            max_greek_age_seconds=MAX_GREEK_AGE_SECONDS,
+            debug_dxlink=False,
+            explain=False,
+            explain_all=False,
+            net_liq=None,
+            strict_liquidity=False,
+            ticket_mode=command == "ticket",
+            **common,
+        )
+    if command in {"scan-high-volume", "scan-chris"}:
+        if len(raw) != 1:
+            return openclaw_error("Unsupported arguments", "That command does not accept extra arguments.")
+        watchlist = "High Options Volume" if command == "scan-high-volume" else openclaw_watchlist("Chris")
+        return argparse.Namespace(
+            command="scan-watchlist",
+            symbols=[],
+            watchlist=watchlist,
+            max_symbols=max_candidates,
+            include_blocked=False,
+            hide_blocked=False,
+            dte_min=DEFAULT_DTE_MIN,
+            dte_max=DEFAULT_DTE_MAX,
+            target_dte=DEFAULT_TARGET_DTE,
+            expiration_cycle="monthly",
+            width="auto",
+            target_delta=0.20,
+            min_ivr=DEFAULT_MIN_IVR,
+            preferred_ivr=DEFAULT_PREFERRED_IVR,
+            show_ivr=False,
+            include_no_ivr=False,
+            greeks_timeout=4,
+            require_live_data=False,
+            allow_fallback_actionable=False,
+            dxlink_chunk_size=DXLINK_CHUNK_SIZE,
+            dxlink_greek_timeout_seconds=DXLINK_GREEK_TIMEOUT_SECONDS,
+            dxlink_quote_timeout_seconds=DXLINK_QUOTE_TIMEOUT_SECONDS,
+            max_quote_age_seconds=MAX_QUOTE_AGE_SECONDS,
+            max_greek_age_seconds=MAX_GREEK_AGE_SECONDS,
+            debug_dxlink=False,
+            explain=False,
+            explain_all=False,
+            expand_all=False,
+            strict_liquidity=False,
+            **common,
+        )
+    if command == "journal":
+        if len(raw) != 1:
+            return openclaw_error("Unsupported arguments", "That command does not accept extra arguments.")
+        return argparse.Namespace(command="journal", open=True, closed=False, symbol=None, strategy=None, days=None, limit=max_candidates, only_winners=False, only_losers=False, debug_live_pnl=False, **common)
+    if command == "stats":
+        if len(raw) != 1:
+            return openclaw_error("Unsupported arguments", "That command does not accept extra arguments.")
+        return argparse.Namespace(command="stats", symbol=None, strategy=None, days=None, **common)
+    return openclaw_error("Unsupported command", "That command is not available.")
+
+
+async def run_openclaw(args: argparse.Namespace) -> int:
+    read_only = os.getenv("OPENCLAW_READ_ONLY", "true").lower() != "false"
+    if not read_only:
+        return openclaw_error("Unsafe configuration", "OpenClaw mode must remain read-only.")
+    allowed_users = {item.strip() for item in os.getenv("OPENCLAW_ALLOWED_TELEGRAM_USER_IDS", "").split(",") if item.strip()}
+    telegram_user_id = getattr(args, "telegram_user_id", None)
+    if allowed_users and telegram_user_id not in allowed_users:
+        return openclaw_error("Unauthorized user", "You are not allowed to use this command.")
+    built = build_openclaw_args(args)
+    if isinstance(built, int):
+        return built
+    if built.command == "openclaw-help":
+        print("Available: portfolio, monitor, scan SYMBOL, scan-high-volume, scan-chris, ticket SYMBOL, journal, stats, help")
+        return 0
+    try:
+        await asyncio.wait_for(dispatch_command(built), timeout=45)
+    except Exception:
+        print(json.dumps(error_json("Command failed", "The command could not complete safely."), separators=(",", ":")))
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     load_dotenv()
     default_target_dte = env_int("TARGET_DTE", DEFAULT_TARGET_DTE)
@@ -4874,6 +5253,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("auth-check")
     sub.add_parser("watchlists")
+
+    openclaw_p = sub.add_parser("openclaw")
+    openclaw_p.add_argument("--telegram-user-id")
+    openclaw_p.add_argument("openclaw_args", nargs=argparse.REMAINDER)
 
     scan_p = sub.add_parser("scan")
     scan_p.add_argument("symbol")
@@ -4902,6 +5285,41 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
     scan_p.add_argument("--strict-liquidity", action="store_true")
+    scan_p.add_argument("--json", action="store_true")
+    scan_p.add_argument("--telegram", action="store_true")
+
+    ticket_p = sub.add_parser("ticket")
+    ticket_p.add_argument("symbol")
+    ticket_p.add_argument("--json", action="store_true")
+    ticket_p.add_argument("--telegram", action="store_true")
+    ticket_p.add_argument("--dte-min", type=int, default=default_dte_min)
+    ticket_p.add_argument("--dte-max", type=int, default=default_dte_max)
+    ticket_p.add_argument("--target-dte", type=int, default=default_target_dte)
+    ticket_p.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
+    ticket_p.add_argument("--width", default="auto")
+    ticket_p.add_argument("--target-delta", type=float, default=0.20)
+    ticket_p.add_argument("--greeks-timeout", type=float, default=8)
+    ticket_p.add_argument("--quote-timeout", type=float, default=5)
+    ticket_p.add_argument("--account")
+    ticket_p.add_argument("--net-liq", type=float)
+    ticket_p.add_argument("--strict-liquidity", action="store_true")
+    ticket_p.add_argument("--ticket-mode", action="store_true", default=True)
+    ticket_p.set_defaults(
+        min_ivr=default_min_ivr,
+        preferred_ivr=default_preferred_ivr,
+        show_ivr=False,
+        include_no_ivr=False,
+        require_live_data=False,
+        allow_fallback_actionable=False,
+        dxlink_chunk_size=DXLINK_CHUNK_SIZE,
+        dxlink_greek_timeout_seconds=DXLINK_GREEK_TIMEOUT_SECONDS,
+        dxlink_quote_timeout_seconds=DXLINK_QUOTE_TIMEOUT_SECONDS,
+        max_quote_age_seconds=MAX_QUOTE_AGE_SECONDS,
+        max_greek_age_seconds=MAX_GREEK_AGE_SECONDS,
+        debug_dxlink=False,
+        explain=False,
+        explain_all=False,
+    )
 
     watch_scan = sub.add_parser("scan-watchlist")
     watch_scan.add_argument("symbols", nargs="*")
@@ -4935,6 +5353,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--explain-all", action="store_true", help="Expand every setup with verbose explanation")
     watch_scan.add_argument("--expand-all", action="store_true")
     watch_scan.add_argument("--strict-liquidity", action="store_true")
+    watch_scan.add_argument("--json", action="store_true")
+    watch_scan.add_argument("--telegram", action="store_true")
 
     monitor_p = sub.add_parser("monitor")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)
@@ -4945,6 +5365,8 @@ def build_parser() -> argparse.ArgumentParser:
     monitor_p.add_argument("--only-alerts", action="store_true")
     monitor_p.add_argument("--debug", action="store_true")
     monitor_p.add_argument("--debug-live-pnl", action="store_true")
+    monitor_p.add_argument("--json", action="store_true")
+    monitor_p.add_argument("--telegram", action="store_true")
 
     sync_p = sub.add_parser("sync-journal")
     sync_p.add_argument("--account")
@@ -4969,35 +5391,48 @@ def build_parser() -> argparse.ArgumentParser:
     journal.add_argument("--account")
     journal.add_argument("--quote-timeout", type=float, default=6)
     journal.add_argument("--debug-live-pnl", action="store_true")
+    journal.add_argument("--json", action="store_true")
+    journal.add_argument("--telegram", action="store_true")
 
     stats_p = sub.add_parser("stats")
     stats_p.add_argument("--symbol")
     stats_p.add_argument("--strategy")
     stats_p.add_argument("--days", type=int)
+    stats_p.add_argument("--json", action="store_true")
+    stats_p.add_argument("--telegram", action="store_true")
     return parser
+
+
+async def dispatch_command(args: argparse.Namespace) -> None:
+    if args.command == "auth-check":
+        await auth_check()
+    elif args.command == "watchlists":
+        await list_watchlists_command()
+    elif args.command in {"scan", "ticket"}:
+        if args.command == "ticket":
+            args.ticket_mode = True
+            args.telegram = True if not getattr(args, "json", False) else getattr(args, "telegram", False)
+        await scan(args)
+    elif args.command == "scan-watchlist":
+        await scan_watchlist(args)
+    elif args.command == "monitor":
+        await monitor(args)
+    elif args.command == "sync-journal":
+        await sync_journal(args)
+    elif args.command == "journal-set-exit":
+        set_journal_exit(args)
+    elif args.command == "journal":
+        await show_journal(args)
+    elif args.command == "stats":
+        show_stats(args)
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    if args.command == "auth-check":
-        asyncio.run(auth_check())
-    elif args.command == "watchlists":
-        asyncio.run(list_watchlists_command())
-    elif args.command == "scan":
-        asyncio.run(scan(args))
-    elif args.command == "scan-watchlist":
-        asyncio.run(scan_watchlist(args))
-    elif args.command == "monitor":
-        asyncio.run(monitor(args))
-    elif args.command == "sync-journal":
-        asyncio.run(sync_journal(args))
-    elif args.command == "journal-set-exit":
-        set_journal_exit(args)
-    elif args.command == "journal":
-        asyncio.run(show_journal(args))
-    elif args.command == "stats":
-        show_stats(args)
+    if args.command == "openclaw":
+        raise SystemExit(asyncio.run(run_openclaw(args)))
+    asyncio.run(dispatch_command(args))
 
 
 if __name__ == "__main__":
