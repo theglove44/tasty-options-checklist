@@ -2567,6 +2567,8 @@ def apply_market_context_quality(candidate: StrategyCandidate, quality: EntryQua
         quality.status = "BLOCK"
     elif "[TREND-RISK]" in tags and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
         quality.status = "PASS-BUT-CONFIRM"
+    elif "[RANGE-RISK]" in tags and quality.status == "PASS":
+        quality.status = "PASS-BUT-CONFIRM"
     if "[RANGE-RISK]" in tags and "short strike near recent range" not in quality.warnings:
         quality.warnings.append("short strike near recent range")
     return quality
@@ -2695,6 +2697,7 @@ def print_candidate_panels(
     expiration_cycle: str = "",
     market_context: MarketContext | None = None,
     explain_all: bool = False,
+    verbose_explain: bool = False,
 ) -> None:
     console.print(Text("Candidates", style="bold"))
     best = best_candidate_for_symbol(candidates, state, settings, strict_liquidity, market_context=market_context)
@@ -2735,7 +2738,7 @@ def print_candidate_panels(
             lines.append("BLOCK: " + ", ".join(decision.reasons))
         lines.append(verdict_line(candidate, quality).strip())
         if market_context and (explain_all or candidate == best_candidate):
-            lines.extend(candidate_explanation_lines(candidate, quality, decision, market_context, target_dte, expiration_cycle))
+            lines.extend(candidate_explanation_lines(candidate, quality, decision, market_context, target_dte, expiration_cycle, verbose_explain))
         console.print(
             Panel(
                 "\n".join(lines),
@@ -2822,14 +2825,63 @@ def best_existing_position_blocked_setup(results: list[SymbolScanResult]) -> Sym
     return best_raw if existing_position_blocked(best_raw) else None
 
 
+def entry_is_ok(candidate: StrategyCandidate) -> bool:
+    return candidate.credit_mid >= candidate.max_width * 0.15
+
+
+def result_tags(result: SymbolScanResult) -> set[str]:
+    tags = set(re.findall(r"\[[A-Z0-9-]+\]", result.note or ""))
+    if result.quality:
+        tags.update(result.quality.liquidity_tags)
+    if result.candidate:
+        tags.update(candidate_data_tags(result.candidate))
+    return tags
+
+
+def is_clean_actionable(result: SymbolScanResult) -> bool:
+    if result.status != "PASS" or not result.candidate:
+        return False
+    if not entry_is_ok(result.candidate):
+        return False
+    if result.candidate.data_confidence != "LIVE":
+        return False
+    blocked_tags = {"[RANGE-RISK]", "[LOW-CR]", "[WIDE]", "[FALLBACK-DATA]", "[EXISTING-POSITION]"}
+    return not (result_tags(result) & blocked_tags)
+
+
 def best_actionable_setup(results: list[SymbolScanResult], allow_fallback_actionable: bool = False) -> SymbolScanResult | None:
-    actionable_statuses = {"PASS", "PASS-BUT-SKINNY"}
-    if allow_fallback_actionable:
-        actionable_statuses.add("PASS-BUT-CONFIRM")
     return next(
-        (result for result in sort_symbol_results(results) if result.status in actionable_statuses and result.candidate),
+        (result for result in sort_symbol_results(results) if is_clean_actionable(result)),
         None,
     )
+
+
+def best_candidate_setup(results: list[SymbolScanResult]) -> SymbolScanResult | None:
+    candidate_statuses = {"PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM", "PORTFOLIO-BLOCK"}
+    return next(
+        (result for result in sort_symbol_results(results) if result.status in candidate_statuses and result.candidate),
+        None,
+    )
+
+
+def best_candidate_reason(result: SymbolScanResult | None) -> str:
+    if not result or not result.candidate:
+        return "none"
+    reasons: list[str] = []
+    if not entry_is_ok(result.candidate):
+        reasons.append("entry optional")
+    tags = result_tags(result)
+    if "[RANGE-RISK]" in tags:
+        reasons.append("range-risk")
+    if "[LOW-CR]" in tags:
+        reasons.append("low credit")
+    if "[WIDE]" in tags:
+        reasons.append("wide market")
+    if result.candidate.data_confidence != "LIVE":
+        reasons.append(result.candidate.data_confidence.lower() + " data")
+    if result.status == "PORTFOLIO-BLOCK":
+        reasons.append("portfolio risk")
+    return " / ".join(reasons) if reasons else "clean"
 
 
 def scored_entry_quality(
@@ -2937,8 +2989,10 @@ def quality_if_portfolio_risk_allowed(result: SymbolScanResult, strict_liquidity
 
 
 def main_no_trade_reason(results: list[SymbolScanResult]) -> str:
-    if any(result.status == "PASS" for result in results):
+    if best_actionable_setup(results):
         return "trade passed"
+    if any(result.candidate for result in results):
+        return "no clean actionable setup passed"
     if any(result.status == "PASS-BUT-SKINNY" for result in results):
         return "only thin premium passed"
     counts: dict[str, int] = {}
@@ -3424,6 +3478,33 @@ def market_decision_reason(candidate: StrategyCandidate, context: MarketContext,
     return "Market context did not block the setup."
 
 
+def preferred_structure(context: MarketContext) -> str:
+    if context.trend_state in {"BULLISH", "EXTENDED_UP"}:
+        return StrategyType.PUT_CREDIT_SPREAD.value
+    if context.trend_state in {"BEARISH", "EXTENDED_DOWN"}:
+        return StrategyType.CALL_CREDIT_SPREAD.value
+    if context.trend_state == "NEUTRAL":
+        return StrategyType.IRON_CONDOR.value
+    return "UNKNOWN"
+
+
+def compact_market_warning(candidate: StrategyCandidate, quality: EntryQuality) -> str:
+    tags = set(quality.liquidity_tags)
+    if "[EARNINGS-RISK]" in tags:
+        return "earnings inside trade window"
+    if "[RANGE-RISK]" in tags:
+        if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD:
+            return "short put is inside or near recent range"
+        if candidate.strategy == StrategyType.CALL_CREDIT_SPREAD:
+            return "short call is inside or near recent range"
+        return "short strike is inside or near recent range"
+    if "[TREND-RISK]" in tags:
+        return "extended trend raises two-sided premium risk"
+    if "[CATALYST-UNKNOWN]" in tags:
+        return "catalyst unknown"
+    return "none"
+
+
 def candidate_explanation_lines(
     candidate: StrategyCandidate,
     quality: EntryQuality,
@@ -3431,6 +3512,7 @@ def candidate_explanation_lines(
     context: MarketContext,
     target_dte: int | None,
     expiration_cycle: str,
+    verbose: bool = False,
 ) -> list[str]:
     expiry_reason = (
         f"{expiration_cycle.capitalize()} expiry closest to target {target_dte} DTE."
@@ -3441,26 +3523,31 @@ def candidate_explanation_lines(
     if decision.reasons:
         passed = [item for item in passed if item != "risk"]
     warnings = context.warnings + [tag for tag in quality.liquidity_tags if tag in {"[TREND-RISK]", "[RANGE-RISK]", "[EARNINGS-RISK]", "[CATALYST-UNKNOWN]"}]
-    return [
+    compact = [
         "",
-        "Market context:",
+        "Thesis:",
         f"Trend: {context.trend_state}",
+        f"Preferred structure: {preferred_structure(context)}",
+        f"Warning: {compact_market_warning(candidate, quality)}",
+        "",
+        "Why:",
+        f"- expiry selected: {expiry_reason[0].lower() + expiry_reason[1:]}",
+        "- short strike selected: nearest target delta",
+        "- long strike selected: auto width to fit account risk",
+    ]
+    if not verbose:
+        return compact
+    return compact + [
+        "",
+        "Details:",
+        f"Decision: {market_decision_reason(candidate, context, quality)}",
+        f"Strategy reason: {strategy_reason(candidate, context)}",
+        f"Strike reason: {strike_reason(candidate)}",
+        f"Expiry reason: {expiry_reason}",
         f"Range: {moneyish(context.low20)}-{moneyish(context.high20)}",
         f"Support: {moneyish(context.support)}",
         f"Resistance: {moneyish(context.resistance)}",
         f"Catalyst: {context.catalyst_status}{f' {context.earnings_date.isoformat()}' if context.earnings_date else ''}",
-        "",
-        "Decision:",
-        market_decision_reason(candidate, context, quality),
-        "",
-        "Strategy reason:",
-        strategy_reason(candidate, context),
-        "",
-        "Strike reason:",
-        strike_reason(candidate),
-        "",
-        "Expiry reason:",
-        expiry_reason,
         "",
         "Filters passed:",
         ", ".join(passed),
@@ -3473,7 +3560,7 @@ def candidate_explanation_lines(
     ]
 
 
-def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
+def watchlist_detail_panel(result: SymbolScanResult, title: str, verbose_explain: bool = False) -> Panel:
     candidate = result.candidate
     if not candidate:
         return Panel(f"{result.symbol}: no candidate details available.", title=title, border_style="yellow", box=box.ROUNDED)
@@ -3518,6 +3605,7 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str) -> Panel:
                 result.market_context,
                 result.target_dte,
                 result.expiration_cycle,
+                verbose_explain,
             )
         )
     return Panel("\n".join(lines), title=title, border_style=status_style(result.status).replace("bold ", ""), box=box.ROUNDED)
@@ -3527,28 +3615,23 @@ def print_watchlist_expansions(
     results: list[SymbolScanResult],
     expand_all: bool,
     allow_fallback_actionable: bool = False,
-    explain_all: bool = False,
+    verbose_explain: bool = False,
 ) -> None:
     sorted_results = sort_symbol_results(results)
-    actionable_statuses = {"PASS", "PASS-BUT-SKINNY"}
-    if allow_fallback_actionable:
-        actionable_statuses.add("PASS-BUT-CONFIRM")
-    actionable = [result for result in sorted_results if result.status in actionable_statuses and result.candidate]
-    if expand_all or explain_all:
-        for result in actionable:
-            console.print(watchlist_detail_panel(result, f"Setup Details: {result.symbol}"))
-        if not actionable:
+    candidate_statuses = {"PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM"}
+    candidates = [result for result in sorted_results if result.status in candidate_statuses and result.candidate]
+    if expand_all:
+        for result in candidates:
+            console.print(watchlist_detail_panel(result, f"Setup Details: {result.symbol}", verbose_explain))
+        if not candidates:
             fallback = next((result for result in sorted_results if result.status == "PORTFOLIO-BLOCK" and result.candidate), None)
             if fallback:
-                console.print(watchlist_detail_panel(fallback, f"Setup Details: {fallback.symbol}"))
+                console.print(watchlist_detail_panel(fallback, f"Setup Details: {fallback.symbol}", verbose_explain))
         return
-    selected = best_actionable_setup(results, allow_fallback_actionable) or next(
-        (result for result in sorted_results if result.status == "PORTFOLIO-BLOCK" and result.candidate),
-        None,
-    )
+    selected = best_actionable_setup(results, allow_fallback_actionable) or best_candidate_setup(results)
     if selected:
-        title = "Best Actionable Setup" if selected.status in actionable_statuses else "Best Setup If Portfolio Risk Allowed"
-        console.print(watchlist_detail_panel(selected, title))
+        title = "Best Actionable Setup" if is_clean_actionable(selected) else "Best Candidate"
+        console.print(watchlist_detail_panel(selected, title, verbose_explain))
 
 
 def print_watchlist_results(
@@ -3561,7 +3644,7 @@ def print_watchlist_results(
     expand_all: bool = False,
     strict_liquidity: bool = False,
     allow_fallback_actionable: bool = False,
-    explain_all: bool = False,
+    verbose_explain: bool = False,
 ) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
     counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
@@ -3617,9 +3700,10 @@ def print_watchlist_results(
     console.print(table)
     if not filtered:
         console.print(Panel("No rows to show after filters.", border_style="yellow", box=box.ROUNDED))
-    print_watchlist_expansions(results, expand_all, allow_fallback_actionable, explain_all)
+    print_watchlist_expansions(results, expand_all, allow_fallback_actionable, verbose_explain)
     sorted_results = sort_symbol_results(results)
     actionable = best_actionable_setup(results, allow_fallback_actionable)
+    best_candidate = best_candidate_setup(results)
     existing_position_block = best_existing_position_blocked_setup(results)
     portfolio_allowed = next(
         (
@@ -3643,13 +3727,23 @@ def print_watchlist_results(
             if existing_position_block
             else ""
         ),
-        f"Best actionable setup: {actionable.symbol} {actionable.strategy}" if actionable else "Best actionable setup: none",
+        (
+            f"Best actionable setup: {actionable.symbol} {actionable.strategy}"
+            if actionable
+            else "No clean actionable setup passed."
+        ),
+        (
+            f"Best candidate: {best_candidate.symbol} {best_candidate.strategy}"
+            if best_candidate
+            else "Best candidate: none"
+        ),
+        f"Reason: {best_candidate_reason(best_candidate)}" if best_candidate and not actionable else "",
         (
             f"Best setup if portfolio risk allowed: {portfolio_allowed.symbol} {portfolio_allowed.strategy}"
             if portfolio_allowed
             else "Best setup if portfolio risk allowed: none"
         ),
-        f"Main reason no trade passed: {main_no_trade_reason(results)}",
+        f"Main reason no trade passed: {main_no_trade_reason(results)}" if not best_candidate else "",
         f"Skipped due to IVR: {skipped_ivr}",
         f"Skipped due to liquidity: {skipped_liquidity}",
     ]
@@ -3818,10 +3912,10 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         results,
         args.hide_blocked and not args.include_blocked,
         data_status if passing_symbols else None,
-        args.expand_all,
+        args.expand_all or getattr(args, "explain_all", False),
         args.strict_liquidity,
         getattr(args, "allow_fallback_actionable", False),
-        getattr(args, "explain_all", False),
+        getattr(args, "explain", False) or getattr(args, "explain_all", False),
     )
 
 
@@ -3912,6 +4006,7 @@ async def scan(args: argparse.Namespace) -> None:
             selected_expiration.cycle,
             market_context,
             getattr(args, "explain_all", False),
+            getattr(args, "explain", False) or getattr(args, "explain_all", False),
         )
     if not candidates:
         print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
@@ -4811,7 +4906,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--max-quote-age-seconds", type=float, default=MAX_QUOTE_AGE_SECONDS)
     scan_p.add_argument("--max-greek-age-seconds", type=float, default=MAX_GREEK_AGE_SECONDS)
     scan_p.add_argument("--debug-dxlink", action="store_true")
-    scan_p.add_argument("--explain-all", action="store_true")
+    scan_p.add_argument("--explain", action="store_true")
+    scan_p.add_argument("--explain-all", action="store_true", help="Show verbose explanation for every candidate")
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
     scan_p.add_argument("--strict-liquidity", action="store_true")
@@ -4844,7 +4940,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--max-quote-age-seconds", type=float, default=MAX_QUOTE_AGE_SECONDS)
     watch_scan.add_argument("--max-greek-age-seconds", type=float, default=MAX_GREEK_AGE_SECONDS)
     watch_scan.add_argument("--debug-dxlink", action="store_true")
-    watch_scan.add_argument("--explain-all", action="store_true")
+    watch_scan.add_argument("--explain", action="store_true")
+    watch_scan.add_argument("--explain-all", action="store_true", help="Expand every setup with verbose explanation")
     watch_scan.add_argument("--expand-all", action="store_true")
     watch_scan.add_argument("--strict-liquidity", action="store_true")
 

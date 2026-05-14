@@ -495,7 +495,7 @@ def test_expanded_explanation_lists_strategy_expiry_filters_and_missing_filters(
     context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=724, high20=760, low20=700, support=700, resistance=760, trend_state="NEUTRAL", catalyst_status="NONE")
     quality = scored_entry_quality(candidate, RiskDecision(allowed=True), market_context=context)
 
-    lines = candidate_explanation_lines(candidate, quality, RiskDecision(allowed=True), context, 45, "monthly")
+    lines = candidate_explanation_lines(candidate, quality, RiskDecision(allowed=True), context, 45, "monthly", verbose=True)
     text = "\n".join(lines)
 
     assert "Strategy reason:" in text
@@ -504,6 +504,97 @@ def test_expanded_explanation_lists_strategy_expiry_filters_and_missing_filters(
     assert "Monthly expiry closest to target 45 DTE." in text
     assert "Filters passed:" in text
     assert "Not applied:" in text
+
+
+def _market_result(candidate: StrategyCandidate, context: MarketContext, state: PortfolioState | None = None) -> SymbolScanResult:
+    state = state or PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
+    decision = check_risk(candidate, state, Settings())
+    quality = scored_entry_quality(candidate, decision, market_context=context)
+    return SymbolScanResult(
+        symbol=candidate.underlying,
+        status=watchlist_status(candidate, quality, decision),
+        strategy=candidate.strategy.value,
+        credit_to_width=candidate.credit_to_width,
+        max_risk=candidate.max_risk,
+        fill_quality=quality.fill_quality,
+        note=" ".join(compact_tags(candidate, quality, decision)),
+        candidate=candidate,
+        quality=quality,
+        decision=decision,
+        target_dte=45,
+        expiration_cycle="monthly",
+        market_context=context,
+    )
+
+
+def test_range_risk_setup_is_not_labelled_best_actionable(capsys):
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=760, low20=700, support=700, resistance=760, trend_state="BULLISH", catalyst_status="NONE")
+    result = _market_result(candidate, context)
+
+    print_watchlist_results("Manual symbols", PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings(), [result], hide_blocked=False)
+    output = capsys.readouterr().out
+
+    assert result.status == "PASS-BUT-CONFIRM"
+    assert "[RANGE-RISK]" in result.note
+    assert "Best Candidate" in output
+    assert "Best Actionable Setup" not in output
+
+
+def test_wait_optional_setup_is_not_labelled_best_actionable(capsys):
+    candidate = _put_spread_with_credit(0.80, 0.85, 0.30, 0.35)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+
+    print_watchlist_results("Manual symbols", PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings(), [result], hide_blocked=False)
+    output = capsys.readouterr().out
+
+    assert result.status == "PASS-BUT-SKINNY"
+    assert "Best Candidate" in output
+    assert "Best Actionable Setup" not in output
+
+
+def test_clean_pass_setup_can_be_labelled_best_actionable(capsys):
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=760, low20=720, support=720, resistance=760, trend_state="BULLISH", catalyst_status="NONE")
+    result = _market_result(candidate, context)
+
+    print_watchlist_results("Manual symbols", PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings(), [result], hide_blocked=False)
+    output = capsys.readouterr().out
+
+    assert result.status == "PASS"
+    assert "Best Actionable Setup" in output
+
+
+def test_put_spread_short_strike_inside_range_adds_range_risk():
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=760, low20=700, support=700, resistance=760, trend_state="BULLISH", catalyst_status="NONE")
+    result = _market_result(candidate, context)
+
+    assert "[RANGE-RISK]" in result.note
+    assert result.status == "PASS-BUT-CONFIRM"
+
+
+def test_iron_condor_with_either_short_strike_inside_range_adds_range_risk():
+    candidate = _iron_condor_with_credit()
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=724, high20=750, low20=700, support=700, resistance=750, trend_state="NEUTRAL", catalyst_status="NONE")
+    result = _market_result(candidate, context)
+
+    assert "[RANGE-RISK]" in result.note
+    assert result.status == "PASS-BUT-CONFIRM"
+
+
+def test_footer_says_no_clean_actionable_when_only_downgraded_candidates(capsys):
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=760, low20=700, support=700, resistance=760, trend_state="BULLISH", catalyst_status="NONE")
+    result = _market_result(candidate, context)
+
+    print_watchlist_results("Manual symbols", PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings(), [result], hide_blocked=False)
+    output = capsys.readouterr().out
+
+    assert "No clean actionable setup passed." in output
+    assert "Best candidate: SPY put-credit-spread" in output
+    assert "Reason: range-risk" in output
+    assert "Main reason no trade passed: trade passed" not in output
 
 
 def test_existing_symbol_open_strategy_blocks_candidate():
@@ -531,7 +622,7 @@ def test_existing_symbol_guardrail_does_not_block_unheld_symbol():
 def test_existing_position_block_is_excluded_from_best_actionable_setup():
     settings = Settings()
     blocked_candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
-    pass_candidate = _put_spread_with_credit(0.80, 0.85, 0.30, 0.35)
+    pass_candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
     pass_candidate.underlying = "QQQ"
     blocked = _result_for_candidate(
         blocked_candidate,
@@ -552,7 +643,7 @@ def test_existing_position_block_is_excluded_from_best_actionable_setup():
 def test_watchlist_footer_moves_to_next_candidate_when_top_setup_has_existing_position(capsys):
     settings = Settings()
     blocked_candidate = _put_spread_with_credit(1.10, 1.20, 0.20, 0.30)
-    next_candidate = _put_spread_with_credit(0.80, 0.85, 0.30, 0.35)
+    next_candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
     next_candidate.underlying = "QQQ"
     blocked = _result_for_candidate(
         blocked_candidate,
@@ -1365,7 +1456,7 @@ def test_missing_market_data_blocks_pass():
 def test_fallback_data_is_not_best_actionable_by_default():
     fallback_candidate = _put_spread_with_credit(1.10, 1.11, 0.20, 0.21)
     fallback_candidate.data_confidence = "FALLBACK"
-    live_candidate = _put_spread_with_credit(0.80, 0.81, 0.30, 0.31)
+    live_candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
     live_candidate.underlying = "QQQ"
     state = PortfolioState(net_liq=50_000, open_positions=0, open_risk=0)
     fallback_result = _result_for_candidate(fallback_candidate, state, Settings())
@@ -1377,7 +1468,7 @@ def test_fallback_data_is_not_best_actionable_by_default():
     assert fallback_result.status == "PASS-BUT-CONFIRM"
     assert best_actionable_setup([fallback_result]) is None
     assert best_actionable_setup([fallback_result, live_result]) == live_result
-    assert best_actionable_setup([fallback_result], allow_fallback_actionable=True) == fallback_result
+    assert best_actionable_setup([fallback_result], allow_fallback_actionable=True) is None
 
 
 def test_watchlist_scan_reuses_one_streamer(monkeypatch, capsys):
