@@ -291,6 +291,7 @@ class SymbolScanResult(BaseModel):
     target_dte: int | None = None
     expiration_cycle: str = ""
     market_context: MarketContext | None = None
+    dte_off_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,7 @@ class ExpirationSelection:
     dte: int
     target_dte: int
     cycle: str
+    off_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -1690,6 +1692,7 @@ def select_target_expiration(
     dte_max: int,
     target_dte: int,
     expiration_cycle: ExpirationCycle = "any",
+    strict_dte_window: bool = False,
 ) -> ExpirationSelection | None:
     if isinstance(chain_or_expirations, dict):
         expiration_infos = infer_expiration_infos(chain_or_expirations)
@@ -1702,20 +1705,39 @@ def select_target_expiration(
             for expiration in chain_or_expirations
             if isinstance(expiration, date)
         ]
+    cycle_matched_infos = [
+        info for info in expiration_infos
+        if expiration_cycle == "any" or info.cycle == expiration_cycle
+    ]
     in_range = [
         ExpirationSelection(
             expiration=info.expiration,
             dte=(info.expiration - today).days,
             target_dte=target_dte,
             cycle=info.cycle,
+            off_target=False,
         )
-        for info in expiration_infos
-        if (expiration_cycle == "any" or info.cycle == expiration_cycle)
-        and dte_min <= (info.expiration - today).days <= dte_max
+        for info in cycle_matched_infos
+        if dte_min <= (info.expiration - today).days <= dte_max
     ]
-    if not in_range:
+    if in_range:
+        return min(in_range, key=lambda s: (abs(s.dte - target_dte), s.expiration))
+    if expiration_cycle != "monthly" or strict_dte_window:
         return None
-    return min(in_range, key=lambda selection: (abs(selection.dte - target_dte), selection.expiration))
+    future_monthlies = [
+        info for info in cycle_matched_infos
+        if (info.expiration - today).days >= 1
+    ]
+    if not future_monthlies:
+        return None
+    selected_info = min(future_monthlies, key=lambda info: (abs((info.expiration - today).days - target_dte), info.expiration))
+    return ExpirationSelection(
+        expiration=selected_info.expiration,
+        dte=(selected_info.expiration - today).days,
+        target_dte=target_dte,
+        cycle=selected_info.cycle,
+        off_target=True,
+    )
 
 
 def nearest_expiration_summary(chain_or_expirations: Any, today: date, expiration_cycle: ExpirationCycle = "any") -> str:
@@ -2842,11 +2864,13 @@ def result_tags(result: SymbolScanResult) -> set[str]:
 def is_clean_actionable(result: SymbolScanResult) -> bool:
     if result.status != "PASS" or not result.candidate:
         return False
+    if result.dte_off_target:
+        return False
     if not entry_is_ok(result.candidate):
         return False
     if result.candidate.data_confidence != "LIVE":
         return False
-    blocked_tags = {"[RANGE-RISK]", "[LOW-CR]", "[WIDE]", "[FALLBACK-DATA]", "[EXISTING-POSITION]"}
+    blocked_tags = {"[RANGE-RISK]", "[LOW-CR]", "[WIDE]", "[FALLBACK-DATA]", "[EXISTING-POSITION]", "[DTE-OFF-TARGET]"}
     return not (result_tags(result) & blocked_tags)
 
 
@@ -2878,6 +2902,8 @@ def best_candidate_reason(result: SymbolScanResult | None) -> str:
         reasons.append("low credit")
     if "[WIDE]" in tags:
         reasons.append("wide market")
+    if result.dte_off_target or "[DTE-OFF-TARGET]" in tags:
+        reasons.append("expiration off target")
     if result.candidate.data_confidence != "LIVE":
         reasons.append(result.candidate.data_confidence.lower() + " data")
     if result.status == "PORTFOLIO-BLOCK":
@@ -3185,6 +3211,7 @@ async def evaluate_symbol_scan(
     require_live_data: bool = False,
     allow_fallback_actionable: bool = False,
     market_metric: Any | None = None,
+    strict_dte_window: bool = False,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -3202,18 +3229,23 @@ async def evaluate_symbol_scan(
         )
 
     today = date.today()
-    selected_expiration = select_target_expiration(chain, today, dte_min, dte_max, target_dte, expiration_cycle)
+    selected_expiration = select_target_expiration(chain, today, dte_min, dte_max, target_dte, expiration_cycle, strict_dte_window=strict_dte_window)
     if not selected_expiration:
-        note = f"{cycle_no_exp_tag(expiration_cycle)} no {cycle_expiration_label(expiration_cycle)} in {dte_min}-{dte_max} DTE window"
+        if strict_dte_window:
+            note = f"{cycle_no_exp_tag(expiration_cycle)} no {cycle_expiration_label(expiration_cycle)} in {dte_min}-{dte_max} DTE window"
+        else:
+            note = f"{cycle_no_exp_tag(expiration_cycle)} no future {cycle_expiration_label(expiration_cycle)} available"
         note += nearest_expiration_summary(chain, today, expiration_cycle)
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=expiration_cycle)
 
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
+    dte_off_target = selected_expiration.off_target
+    off_target_prefix = "[DTE-OFF-TARGET] " if dte_off_target else ""
     market_context = await collect_market_context(session, symbol, expiration, market_metric)
     options = normalize_chain(chain, expiration)
     if not options:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=f"{off_target_prefix}no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context, dte_off_target=dte_off_target)
 
     auto_width, widths = parse_widths(width_arg)
     if symbol in {open_symbol.upper() for open_symbol in state.open_strategy_symbols}:
@@ -3221,11 +3253,12 @@ async def evaluate_symbol_scan(
             symbol=symbol,
             status="SETUP-BLOCK",
             strategy="existing-position",
-            note="[EXISTING-POSITION]",
+            note=f"{off_target_prefix}[EXISTING-POSITION]",
             ivr=ivr,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
             market_context=market_context,
+            dte_off_target=dte_off_target,
         )
 
     cache: MarketDataSnapshotCache | None = market_data.cache if market_data else None
@@ -3249,7 +3282,7 @@ async def evaluate_symbol_scan(
             data_status,
         )
     if not greeks:
-        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
+        return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=f"{off_target_prefix}[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context, dte_off_target=dte_off_target)
 
     if market_data:
         preview: list[StrategyCandidate] = []
@@ -3292,13 +3325,14 @@ async def evaluate_symbol_scan(
             credit_to_width=candidate.credit_to_width,
             max_risk=candidate.max_risk,
             fill_quality=quality.fill_quality,
-            note=" ".join(notes),
+            note=(off_target_prefix + " ".join(notes)).strip(),
             candidate=candidate,
             quality=quality,
             decision=decision,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
             market_context=market_context,
+            dte_off_target=dte_off_target,
         )
 
     smallest = smallest_available_candidate(all_candidates)
@@ -3306,18 +3340,19 @@ async def evaluate_symbol_scan(
         return SymbolScanResult(
             symbol=symbol,
             status="NO-TRADE",
-            note=f"[ACCT-SIZE] min acct ${minimum_account_size_for(smallest, settings):,.0f}",
+            note=f"{off_target_prefix}[ACCT-SIZE] min acct ${minimum_account_size_for(smallest, settings):,.0f}",
             ivr=ivr,
             max_risk=smallest.max_risk,
             target_dte=target_dte,
             expiration_cycle=selected_expiration.cycle,
             market_context=market_context,
+            dte_off_target=dte_off_target,
         )
     no_market_data = data_status and (
         not data_status.dxlink_quotes_available or not data_status.dxlink_greeks_available
     )
     note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
-    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
+    return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=f"{off_target_prefix}{note}", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context, dte_off_target=dte_off_target)
 
 
 async def list_watchlists_command() -> None:
@@ -3782,24 +3817,80 @@ def candidate_payload(candidate: StrategyCandidate | None, quality: EntryQuality
     }
 
 
+def _strategy_display_name(strategy: StrategyType) -> str:
+    return {
+        StrategyType.PUT_CREDIT_SPREAD: "Put credit spread",
+        StrategyType.CALL_CREDIT_SPREAD: "Call credit spread",
+        StrategyType.IRON_CONDOR: "Iron condor",
+    }.get(strategy, strategy.value)
+
+
+def _telegram_status_label(result: SymbolScanResult, clean: bool) -> str:
+    if clean:
+        return "ACTIONABLE ✅"
+    if result.status in {"SETUP-BLOCK", "PORTFOLIO-BLOCK", "BLOCK"}:
+        return "BLOCKED ❌"
+    if result.candidate:
+        return "CANDIDATE ⚠️"
+    return "NO TRADE ❌"
+
+
+def _telegram_no_trade_data(result: SymbolScanResult) -> str:
+    note = (result.note or "").upper()
+    if any(token in note for token in ["NO-DATA", "MISSING", "NO GREEKS", "NO USABLE MARKET DATA"]):
+        return "MISSING"
+    return "LIVE"
+
+
+def _scan_no_candidate_reason(results: list[SymbolScanResult]) -> str:
+    noted = next((result.note for result in results if result.note), None)
+    return noted or main_no_trade_reason(results) or "no clean setup passed"
+
+
+def _scan_no_candidate_data(results: list[SymbolScanResult]) -> str:
+    if not results:
+        return "UNKNOWN"
+    if any(_telegram_no_trade_data(result) == "MISSING" for result in results):
+        return "MISSING"
+    return "LIVE"
+
+
+def _telegram_action(result: SymbolScanResult, clean: bool) -> str:
+    if clean:
+        return "CONFIRM"
+    if result.status in {"SETUP-BLOCK", "PORTFOLIO-BLOCK", "BLOCK"}:
+        return "DO NOTHING"
+    return "WAIT / CONFIRM"
+
+
 def telegram_candidate_text(result: SymbolScanResult) -> str:
     candidate = result.candidate
     if not candidate:
-        return f"{result.symbol}: {result.status}\nAction: no trade\nReason: {result.note or 'no candidate'}\nRisk: n/a\nData: UNKNOWN"
-    reason = best_candidate_reason(result)
-    clean = is_clean_actionable(result)
-    action = "Review candidate" if not clean else "Actionable candidate"
-    return "\n".join(
-        [
-            f"{result.symbol}: {result.status} {candidate.strategy.value}",
-            f"Action: {action}",
-            f"Reason: {reason}",
-            f"Risk: ${candidate.max_risk:,.0f}",
-            f"Entry: {candidate_entry_guidance(candidate, result.quality)}",
-            f"Data: {candidate.data_confidence}",
-            candidate_legs_line(candidate),
-        ]
-    )
+        clean = False
+        return "\n".join([
+            f"{result.symbol} scan — {_telegram_status_label(result, clean)}",
+            "",
+            "Action: DO NOTHING",
+            f"Reason: {result.note or 'no clean setup passed'}",
+            f"Data: {_telegram_no_trade_data(result)}",
+        ])
+    clean = is_clean_actionable(result) and not result.dte_off_target
+    status_label = _telegram_status_label(result, clean)
+    action = _telegram_action(result, clean)
+    dte_off_target = bool(result.dte_off_target)
+    expiry_suffix = " ⚠️ off target" if dte_off_target else ""
+    human_date = f"{candidate.expiration.day} {candidate.expiration.strftime('%b')} {candidate.expiration.year}"
+    roc_pct = candidate.credit_mid * 100 / candidate.max_risk * 100 if candidate.max_risk else 0
+    legs = " / ".join(formatted_leg(leg).title() for leg in ordered_option_legs(candidate.legs))
+    return "\n".join([
+        f"{result.symbol} scan — {status_label}",
+        "",
+        f"{_strategy_display_name(candidate.strategy)}: {legs}",
+        f"Credit: ${candidate.credit_mid:.2f} | Risk: ${candidate.max_risk:,.0f} | ROC: {roc_pct:.1f}%",
+        f"Expiry: {human_date} | {candidate.dte} DTE{expiry_suffix}",
+        f"Action: {action}",
+        f"Data: {candidate.data_confidence}",
+    ])
 
 
 def scan_machine_response(command: str, results: list[SymbolScanResult]) -> tuple[dict[str, Any], str]:
@@ -3808,7 +3899,9 @@ def scan_machine_response(command: str, results: list[SymbolScanResult]) -> tupl
     if not best:
         summary = "No candidate found."
         payload = response_json(command, summary, "No trade", ["no candidate"], {"results": [result.model_dump(mode="json") for result in results[:3]]})
-        return payload, f"NO TRADE\nAction: no trade\nReason: no candidate\nRisk: n/a\nData: UNKNOWN"
+        reason = _scan_no_candidate_reason(results)
+        data = _scan_no_candidate_data(results)
+        return payload, f"scan — NO TRADE ❌\n\nAction: DO NOTHING\nReason: {reason}\nData: {data}"
     clean = is_clean_actionable(best)
     summary = (
         f"Best actionable setup: {best.symbol} {best.strategy}"
@@ -3863,12 +3956,15 @@ def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, sett
     summary = f"{len(rows)} open strategies; {counts['urgent_count']} urgent, {counts['watch_count']} watch"
     action, reason = monitor_machine_action_reason(rows, counts)
     risk_limit = state.net_liq * settings.max_portfolio_risk_pct
+    pnl_values = [row.pnl for row in rows if row.pnl is not None]
+    total_pnl_text = format_money(sum(pnl_values)) if pnl_values else "unknown"
     data = {
         "portfolio": {
             "status": state.health_status,
             "risk": state.open_risk,
             "risk_limit": risk_limit,
             "net_liq": state.net_liq,
+            "total_pnl": sum(pnl_values) if pnl_values else None,
             **counts,
         },
         "severity": counts,
@@ -3890,6 +3986,7 @@ def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, sett
     text_lines = [
         f"Monitor: {summary}",
         f"Status: {state.health_status}",
+        f"Open P/L: {total_pnl_text}",
         f"Action: {action}",
         f"Reason: {reason}",
         f"Risk: ${state.open_risk:,.0f} / ${risk_limit:,.0f}",
@@ -3910,10 +4007,11 @@ def monitor_machine_response(rows: list[MonitorRow], state: PortfolioState, sett
     return response_json("monitor", summary, action, [], data), "\n".join(text_lines)
 
 
-def journal_machine_response(trades: list[JournalTrade], command: str = "journal", max_candidates: int = 3) -> tuple[dict[str, Any], str]:
+def journal_machine_response(trades: list[JournalTrade], command: str = "journal", max_candidates: int = 3, live_rows: dict[str, "JournalLivePnl"] | None = None) -> tuple[dict[str, Any], str]:
     shown = trades[:max_candidates]
     open_count = sum(1 for trade in trades if trade.status == "OPEN")
     summary = f"{open_count} open trades; {len(trades) - open_count} closed in result set"
+    data_source = "journal + live monitor" if live_rows is not None else "journal"
     data = {
         "trades": [
             {
@@ -3924,13 +4022,14 @@ def journal_machine_response(trades: list[JournalTrade], command: str = "journal
                 "exit": journal_exit_text(trade),
                 "risk": trade.max_risk,
                 "realised_pnl": trade.realised_pnl,
+                "pnl": journal_live_pnl_text(trade, live_rows or {}),
             }
             for trade in shown
         ]
     }
-    lines = [f"Journal: {summary}", "Status: OK", "Action: review journal", "Reason: journal snapshot", "Risk: per trade below", "Data: journal"]
+    lines = [f"Journal: {summary}", "Status: OK", "Action: review journal", "Reason: journal snapshot", "Risk: per trade below", f"Data: {data_source}"]
     for trade in shown:
-        lines.append(f"{trade.symbol}: {trade.status} {trade.strategy_type} | Risk {money_or_unknown(trade.max_risk)} | Data: journal")
+        lines.append(f"{trade.symbol}: {trade.status} {journal_live_pnl_text(trade, live_rows or {})} | Risk {money_or_unknown(trade.max_risk)}")
     return response_json(command, summary, "Review journal", [], data), "\n".join(lines)
 
 
@@ -3942,9 +4041,17 @@ def stats_machine_response(trades: list[JournalTrade]) -> tuple[dict[str, Any], 
         "open_trades": block.open_trades,
         "closed_trades": block.closed_trades,
         "win_rate": block.win_rate,
+        "expectancy": block.expectancy,
         "realised_pnl": block.total_realised_pnl,
     }
-    return response_json("stats", summary, "Review stats", [], data), f"Stats: {summary}\nStatus: OK\nAction: review stats\nReason: journal statistics\nRisk: n/a\nData: journal"
+    if block.closed_trades == 0 or block.win_rate is None:
+        insight = "Not enough closed trades with known P/L yet."
+    else:
+        win_pct = f"{block.win_rate:.0%}"
+        exp = format_money(block.expectancy) if block.expectancy is not None else "n/a"
+        insight = f"Win rate {win_pct} | Expectancy {exp}/trade"
+    text = f"Stats: {summary}\nStatus: OK\nAction: review stats\nReason: {insight}\nRisk: n/a\nData: journal"
+    return response_json("stats", summary, "Review stats", [], data), text
 
 
 def limited_symbols(symbols: list[str], max_symbols: int) -> tuple[list[str], str]:
@@ -4041,6 +4148,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                             require_live_data=getattr(args, "require_live_data", False),
                             allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
                             market_metric=market_metrics.get(symbol.upper()),
+                            strict_dte_window=getattr(args, "strict_dte_window", False),
                         )
                     )
         except Exception as exc:
@@ -4069,6 +4177,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                         require_live_data=getattr(args, "require_live_data", False),
                         allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
                         market_metric=market_metrics.get(symbol.upper()),
+                        strict_dte_window=getattr(args, "strict_dte_window", False),
                     )
                 )
     else:
@@ -4093,6 +4202,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                     require_live_data=getattr(args, "require_live_data", False),
                     allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
                     market_metric=market_metrics.get(symbol.upper()),
+                    strict_dte_window=getattr(args, "strict_dte_window", False),
                 )
             )
     if market_data:
@@ -4129,7 +4239,24 @@ async def scan(args: argparse.Namespace) -> None:
     symbol_metrics = await collect_market_metrics(session, [args.symbol.upper()])
     symbol_ivr = ivrs_from_metrics([args.symbol.upper()], symbol_metrics).get(args.symbol.upper())
     today = date.today()
-    selected_expiration = select_target_expiration(chain, today, args.dte_min, args.dte_max, args.target_dte, args.expiration_cycle)
+    selected_expiration = select_target_expiration(chain, today, args.dte_min, args.dte_max, args.target_dte, args.expiration_cycle, strict_dte_window=getattr(args, "strict_dte_window", False))
+    if machine_output(args) and getattr(args, "debug", False):
+        print(
+            f"DEBUG: target_dte={args.target_dte} dte_min={args.dte_min} dte_max={args.dte_max} "
+            f"expiration_cycle={args.expiration_cycle} width_mode={args.width}",
+            file=sys.stderr,
+        )
+        if selected_expiration:
+            print(
+                f"DEBUG: selected_expiration={selected_expiration.expiration.isoformat()} "
+                f"{selected_expiration.dte} DTE {selected_expiration.cycle}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"DEBUG: selected_expiration=None (no {args.expiration_cycle} in {args.dte_min}-{args.dte_max} DTE window)",
+                file=sys.stderr,
+            )
     if not selected_expiration:
         lines = [
             f"NO TRADE {cycle_no_exp_tag(args.expiration_cycle)}",
@@ -4140,31 +4267,32 @@ async def scan(args: argparse.Namespace) -> None:
             lines.append(nearest)
         if machine_output(args):
             payload = error_json("No expiration", "No expiration matched the requested DTE window.")
-            emit_response(args, payload, "NO TRADE\nAction: no trade\nReason: no expiration\nRisk: n/a\nData: UNKNOWN")
+            emit_response(args, payload, f"{args.symbol.upper()} scan — NO TRADE ❌\n\nAction: DO NOTHING\nReason: no expiration in DTE window\nData: LIVE")
             return
         console.print(Panel("\n".join(lines), border_style="yellow"))
         return
 
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
+    dte_off_target = selected_expiration.off_target
     market_context = await collect_market_context(session, args.symbol.upper(), expiration, symbol_metrics.get(args.symbol.upper()))
     options = normalize_chain(chain, expiration)
     if not options:
         if machine_output(args):
             payload = error_json("No option contracts", "No option contracts returned for that expiration.")
-            emit_response(args, payload, "NO TRADE\nAction: no trade\nReason: no option contracts\nRisk: n/a\nData: UNKNOWN")
+            emit_response(args, payload, f"{args.symbol.upper()} scan — NO TRADE ❌\n\nAction: DO NOTHING\nReason: no option contracts\nData: LIVE")
             return
         console.print(Panel("No option contracts returned for that expiration.", border_style="yellow"))
         return
 
     if not machine_output(args):
-        console.print(
-            Panel(
-                f"{args.symbol.upper()} expiry {expiration.isoformat()} ({dte} DTE, target {args.target_dte}, {selected_expiration.cycle})",
-                title="Checklist Scan",
-                border_style="cyan",
-            )
+        panel_text = (
+            f"{args.symbol.upper()} expiry {expiration.isoformat()} "
+            f"({dte} DTE, target {args.target_dte}, {selected_expiration.cycle})"
         )
+        if dte_off_target:
+            panel_text += f"\n[DTE-OFF-TARGET] outside {args.dte_min}-{args.dte_max} DTE window"
+        console.print(Panel(panel_text, title="Checklist Scan", border_style="cyan"))
     if not machine_output(args) and (args.show_ivr or symbol_ivr is not None):
         console.print(f"[dim]IVR: {symbol_ivr:g}[/dim]" if symbol_ivr is not None else "[dim]IVR: unavailable[/dim]")
     if not machine_output(args):
@@ -4173,7 +4301,7 @@ async def scan(args: argparse.Namespace) -> None:
     if not greeks:
         if machine_output(args):
             payload = error_json("No greeks", "No greeks received from market data.")
-            emit_response(args, payload, "NO TRADE\nAction: no trade\nReason: no greeks\nRisk: n/a\nData: MISSING")
+            emit_response(args, payload, f"{args.symbol.upper()} scan — NO TRADE ❌\n\nAction: DO NOTHING\nReason: no greeks received\nData: MISSING")
             return
         console.print(Panel("No greeks received from DXLink.", border_style="red"))
         return
@@ -4219,13 +4347,14 @@ async def scan(args: argparse.Namespace) -> None:
                     credit_to_width=candidate.credit_to_width,
                     max_risk=candidate.max_risk,
                     fill_quality=quality.fill_quality,
-                    note=" ".join(compact_tags(candidate, quality, decision)),
+                    note=(("[DTE-OFF-TARGET] " if dte_off_target else "") + " ".join(compact_tags(candidate, quality, decision))).strip(),
                     candidate=candidate,
                     quality=quality,
                     decision=decision,
                     target_dte=args.target_dte,
                     expiration_cycle=selected_expiration.cycle,
                     market_context=market_context,
+                    dte_off_target=dte_off_target,
                 )
             )
         payload, text = scan_machine_response("ticket" if getattr(args, "ticket_mode", False) else "scan", results)
@@ -4948,7 +5077,13 @@ async def show_journal(args: argparse.Namespace) -> None:
     trades = journal_db.list_trades(journal_filters(args), DB_PATH)
     all_trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     if machine_output(args):
-        payload, text = journal_machine_response(trades, "journal", int(getattr(args, "max_candidates", 3) or 3))
+        live_rows: dict[str, JournalLivePnl] | None = None
+        if any(trade.status == "OPEN" for trade in trades):
+            try:
+                live_rows = await live_journal_rows(args, trades)
+            except Exception:
+                pass
+        payload, text = journal_machine_response(trades, "journal", int(getattr(args, "max_candidates", 3) or 3), live_rows)
         emit_response(args, payload, text)
         return
     summary = stat_block(all_trades)
@@ -5186,37 +5321,19 @@ def build_openclaw_args(args: argparse.Namespace) -> argparse.Namespace | int:
             **common,
         )
     if command in {"scan", "ticket"}:
-        if len(raw) != 2 or not validate_openclaw_symbol(raw[1]):
+        debug_mode = len(raw) == 3 and raw[2] == "--debug"
+        if not ((len(raw) == 2 or debug_mode) and validate_openclaw_symbol(raw[1])):
             return openclaw_error("Invalid symbol", "Use an uppercase symbol, 1-6 letters.")
-        return argparse.Namespace(
-            command="scan",
-            symbol=raw[1],
-            dte_min=DEFAULT_DTE_MIN,
-            dte_max=DEFAULT_DTE_MAX,
-            target_dte=DEFAULT_TARGET_DTE,
-            expiration_cycle="monthly",
-            width="auto",
-            target_delta=0.20,
-            min_ivr=DEFAULT_MIN_IVR,
-            preferred_ivr=DEFAULT_PREFERRED_IVR,
-            show_ivr=False,
-            include_no_ivr=False,
-            greeks_timeout=6,
-            require_live_data=False,
-            allow_fallback_actionable=False,
-            dxlink_chunk_size=DXLINK_CHUNK_SIZE,
-            dxlink_greek_timeout_seconds=DXLINK_GREEK_TIMEOUT_SECONDS,
-            dxlink_quote_timeout_seconds=DXLINK_QUOTE_TIMEOUT_SECONDS,
-            max_quote_age_seconds=MAX_QUOTE_AGE_SECONDS,
-            max_greek_age_seconds=MAX_GREEK_AGE_SECONDS,
-            debug_dxlink=False,
-            explain=False,
-            explain_all=False,
-            net_liq=None,
-            strict_liquidity=False,
-            ticket_mode=command == "ticket",
-            **common,
-        )
+        cli_command = "ticket" if command == "ticket" else "scan"
+        scan_args = build_parser().parse_args([cli_command, raw[1]])
+        scan_args.telegram = True
+        scan_args.json = False
+        scan_args.account = None
+        scan_args.quote_timeout = 4
+        scan_args.debug = debug_mode
+        scan_args.max_candidates = max_candidates
+        scan_args.ticket_mode = (command == "ticket")
+        return scan_args
     if command in {"scan-high-volume", "scan-chris"}:
         if len(raw) != 1:
             return openclaw_error("Unsupported arguments", "That command does not accept extra arguments.")
@@ -5228,14 +5345,14 @@ def build_openclaw_args(args: argparse.Namespace) -> argparse.Namespace | int:
             max_symbols=max_candidates,
             include_blocked=False,
             hide_blocked=False,
-            dte_min=DEFAULT_DTE_MIN,
-            dte_max=DEFAULT_DTE_MAX,
-            target_dte=DEFAULT_TARGET_DTE,
+            dte_min=env_int("DTE_MIN", DEFAULT_DTE_MIN),
+            dte_max=env_int("DTE_MAX", DEFAULT_DTE_MAX),
+            target_dte=env_int("TARGET_DTE", DEFAULT_TARGET_DTE),
             expiration_cycle="monthly",
             width="auto",
             target_delta=0.20,
-            min_ivr=DEFAULT_MIN_IVR,
-            preferred_ivr=DEFAULT_PREFERRED_IVR,
+            min_ivr=env_float("MIN_IVR", DEFAULT_MIN_IVR),
+            preferred_ivr=env_float("PREFERRED_IVR", DEFAULT_PREFERRED_IVR),
             show_ivr=False,
             include_no_ivr=False,
             greeks_timeout=4,
@@ -5251,6 +5368,7 @@ def build_openclaw_args(args: argparse.Namespace) -> argparse.Namespace | int:
             explain_all=False,
             expand_all=False,
             strict_liquidity=False,
+            strict_dte_window=False,
             **common,
         )
     if command == "journal":
@@ -5330,6 +5448,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--net-liq", type=float)
     scan_p.add_argument("--account")
     scan_p.add_argument("--strict-liquidity", action="store_true")
+    scan_p.add_argument("--strict-dte-window", action="store_true")
     scan_p.add_argument("--json", action="store_true")
     scan_p.add_argument("--telegram", action="store_true")
 
@@ -5348,6 +5467,7 @@ def build_parser() -> argparse.ArgumentParser:
     ticket_p.add_argument("--account")
     ticket_p.add_argument("--net-liq", type=float)
     ticket_p.add_argument("--strict-liquidity", action="store_true")
+    ticket_p.add_argument("--strict-dte-window", action="store_true")
     ticket_p.add_argument("--ticket-mode", action="store_true", default=True)
     ticket_p.set_defaults(
         min_ivr=default_min_ivr,
@@ -5398,6 +5518,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--explain-all", action="store_true", help="Expand every setup with verbose explanation")
     watch_scan.add_argument("--expand-all", action="store_true")
     watch_scan.add_argument("--strict-liquidity", action="store_true")
+    watch_scan.add_argument("--strict-dte-window", action="store_true")
     watch_scan.add_argument("--json", action="store_true")
     watch_scan.add_argument("--telegram", action="store_true")
 

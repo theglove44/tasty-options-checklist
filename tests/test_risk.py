@@ -649,6 +649,37 @@ def test_openclaw_scan_spy_builds_telegram_safe_args():
     assert args.telegram is True
 
 
+def test_openclaw_scan_args_match_canonical_parser_defaults(monkeypatch):
+    monkeypatch.setenv("DTE_MIN", "28")
+    monkeypatch.setenv("DTE_MAX", "58")
+    monkeypatch.setenv("TARGET_DTE", "42")
+    monkeypatch.setenv("MIN_IVR", "25")
+    monkeypatch.setenv("PREFERRED_IVR", "35")
+
+    openclaw_args = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["scan", "SPY"]))
+    canonical_args = checklist_module.build_parser().parse_args(["scan", "SPY"])
+
+    assert not isinstance(openclaw_args, int)
+    for field in ("dte_min", "dte_max", "target_dte", "expiration_cycle", "width", "min_ivr", "preferred_ivr", "target_delta"):
+        assert getattr(openclaw_args, field) == getattr(canonical_args, field), f"openclaw vs canonical mismatch: {field}"
+
+
+def test_openclaw_scan_accepts_debug_flag():
+    args = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["scan", "SPY", "--debug"]))
+
+    assert not isinstance(args, int)
+    assert args.symbol == "SPY"
+    assert args.debug is True
+    assert args.telegram is True
+
+
+def test_openclaw_scan_rejects_unknown_extra_args(capsys):
+    code = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["scan", "SPY", "--foo"]))
+
+    assert isinstance(code, int)
+    assert code == 2
+
+
 def test_json_output_schema_is_valid_json(capsys):
     candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
     result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
@@ -748,7 +779,31 @@ def test_scan_machine_output_includes_legs_risk_entry_and_data_confidence():
     assert best["risk"] is not None
     assert best["entry"]
     assert best["data_confidence"] == "LIVE"
-    assert "legs:" in text
+    assert "Put credit spread: Sell 710P / Buy 705P" in text
+
+
+def test_off_target_dte_candidate_is_not_actionable_in_machine_payload():
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    result.dte_off_target = True
+    result.note = "[DTE-OFF-TARGET]"
+
+    payload, text = scan_machine_response("scan", [result])
+
+    assert best_actionable_setup([result]) is None
+    assert payload["summary"] == "Best non-actionable candidate: SPY put-credit-spread"
+    assert payload["action"] == "Review only"
+    assert "CANDIDATE" in text
+    assert "Action: WAIT / CONFIRM" in text
+
+
+def test_scan_machine_no_candidate_preserves_missing_data_status():
+    result = SymbolScanResult(symbol="SPY", status="NO-TRADE", note="[NO-DATA] no greeks")
+
+    _, text = scan_machine_response("scan", [result])
+
+    assert "Reason: [NO-DATA] no greeks" in text
+    assert "Data: MISSING" in text
 
 
 def test_existing_symbol_open_strategy_blocks_candidate():
@@ -1342,7 +1397,86 @@ def test_select_target_expiration_returns_none_without_expiration_in_window():
     assert select_target_expiration(expirations, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="any") is None
 
 
-def test_monthly_scan_returns_no_monthly_exp_when_no_monthly_expiry_in_range(monkeypatch):
+def test_monthly_soft_window_selects_nearest_when_only_above_window():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 7, 17): [option_with_expiration_type("Regular")],
+        date(2026, 8, 21): [option_with_expiration_type("Regular")],
+    }
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+    assert selected is not None
+    assert selected.expiration == date(2026, 7, 17)
+    assert selected.dte == 70
+    assert selected.off_target is True
+    assert selected.cycle == "monthly"
+
+
+def test_monthly_soft_window_selects_nearest_when_only_below_window():
+    today = date(2026, 5, 8)
+    chain = {date(2026, 5, 15): [option_with_expiration_type("Regular")]}
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+    assert selected is not None
+    assert selected.expiration == date(2026, 5, 15)
+    assert selected.dte == 7
+    assert selected.off_target is True
+
+
+def test_monthly_soft_window_excludes_0dte():
+    today = date(2026, 5, 8)
+    chain = {today: [option_with_expiration_type("Regular")]}
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+    assert selected is None
+
+
+def test_monthly_soft_window_returns_none_when_no_future_monthly():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 5, 1): [option_with_expiration_type("Regular")],
+        date(2026, 6, 26): [option_with_expiration_type("Weekly")],
+    }
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+    assert selected is None
+
+
+def test_monthly_soft_window_prefers_in_range_when_available():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 6, 19): [option_with_expiration_type("Regular")],
+        date(2026, 7, 17): [option_with_expiration_type("Regular")],
+    }
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+    assert selected is not None
+    assert selected.expiration == date(2026, 6, 19)
+    assert selected.off_target is False
+
+
+def test_monthly_soft_window_picks_closest_off_target_to_target_dte():
+    today = date(2026, 5, 8)
+    chain = {
+        date(2026, 6, 5): [option_with_expiration_type("Regular")],
+        date(2026, 7, 17): [option_with_expiration_type("Regular")],
+    }
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly")
+    assert selected is not None
+    assert selected.expiration == date(2026, 6, 5)
+    assert selected.off_target is True
+
+
+def test_monthly_strict_dte_window_restores_hard_fail():
+    today = date(2026, 5, 8)
+    chain = {date(2026, 7, 17): [option_with_expiration_type("Regular")]}
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="monthly", strict_dte_window=True)
+    assert selected is None
+
+
+def test_weekly_mode_hard_window_unchanged_when_no_match():
+    today = date(2026, 5, 8)
+    chain = {date(2026, 7, 17): [option_with_expiration_type("Weekly")]}
+    selected = select_target_expiration(chain, today, dte_min=35, dte_max=55, target_dte=45, expiration_cycle="weekly")
+    assert selected is None
+
+
+def test_monthly_scan_off_target_selects_far_monthly_when_no_monthly_in_window(monkeypatch):
     from tastytrade import instruments
 
     async def fake_get_option_chain(session, symbol):
@@ -1370,7 +1504,69 @@ def test_monthly_scan_returns_no_monthly_exp_when_no_monthly_expiry_in_range(mon
     )
 
     assert result.status == "NO-TRADE"
+    assert result.dte_off_target is True
+    assert "[DTE-OFF-TARGET]" in result.note
+    assert "no option contracts" in result.note
+    assert result.expiration_cycle == "monthly"
+
+
+def test_evaluate_symbol_scan_marks_off_target_when_monthly_outside_window(monkeypatch):
+    from tastytrade import instruments
+
+    async def fake_get_option_chain(session, symbol):
+        return {date(2027, 5, 21): [option_with_expiration_type("Regular")]}
+
+    monkeypatch.setattr(instruments, "get_option_chain", fake_get_option_chain)
+    result = asyncio.run(
+        evaluate_symbol_scan(
+            session=object(),
+            symbol="SPY",
+            state=PortfolioState(net_liq=25_000, open_positions=0, open_risk=0),
+            settings=Settings(),
+            dte_min=35,
+            dte_max=55,
+            target_dte=45,
+            expiration_cycle="monthly",
+            width_arg="auto",
+            target_delta=0.20,
+            greeks_timeout=0,
+            quote_timeout=0,
+        )
+    )
+
+    assert result.dte_off_target is True
+    assert result.note.startswith("[DTE-OFF-TARGET]")
+    assert result.expiration_cycle == "monthly"
+
+
+def test_evaluate_symbol_scan_strict_dte_window_returns_no_monthly_exp(monkeypatch):
+    from tastytrade import instruments
+
+    async def fake_get_option_chain(session, symbol):
+        return {date(2027, 5, 21): [option_with_expiration_type("Regular")]}
+
+    monkeypatch.setattr(instruments, "get_option_chain", fake_get_option_chain)
+    result = asyncio.run(
+        evaluate_symbol_scan(
+            session=object(),
+            symbol="SPY",
+            state=PortfolioState(net_liq=25_000, open_positions=0, open_risk=0),
+            settings=Settings(),
+            dte_min=35,
+            dte_max=55,
+            target_dte=45,
+            expiration_cycle="monthly",
+            width_arg="auto",
+            target_delta=0.20,
+            greeks_timeout=0,
+            quote_timeout=0,
+            strict_dte_window=True,
+        )
+    )
+
+    assert result.status == "NO-TRADE"
     assert "[NO-MONTHLY-EXP]" in result.note
+    assert result.dte_off_target is False
 
 
 def test_market_data_status_prints_concise_warning_without_raw_exception(capsys):
@@ -2554,3 +2750,258 @@ def test_live_pnl_uses_mid_when_natural_is_materially_wide():
 
     assert row.close_debit == 1.8
     assert row.pnl == -80.0
+
+
+def test_openclaw_scan_uses_env_dte_config(monkeypatch):
+    monkeypatch.setenv("DTE_MIN", "21")
+    monkeypatch.setenv("DTE_MAX", "65")
+    monkeypatch.setenv("TARGET_DTE", "40")
+    args = checklist_module.build_openclaw_args(SimpleNamespace(openclaw_args=["scan", "SPY"]))
+
+    assert not isinstance(args, int)
+    assert args.dte_min == 21
+    assert args.dte_max == 65
+    assert args.target_dte == 40
+
+
+def test_openclaw_scan_output_includes_expiry_credit_legs():
+    from tasty_checklist import telegram_candidate_text
+    candidate = _call_spread_with_credit(0.64, 0.65, 0.20, 0.21)
+    result = SymbolScanResult(
+        symbol="SPY",
+        status="PASS-BUT-CONFIRM",
+        strategy=candidate.strategy.value,
+        candidate=candidate,
+        quality=entry_quality(candidate, check_risk(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())),
+        decision=check_risk(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings()),
+        expiration_cycle="monthly",
+        dte_off_target=True,
+    )
+
+    text = telegram_candidate_text(result)
+
+    assert "SPY scan — CANDIDATE ⚠️" in text
+    assert "Call credit spread: Sell 760C / Buy 765C" in text
+    assert "Credit:" in text
+    assert "Risk:" in text
+    assert "ROC:" in text
+    assert "Expiry:" in text
+    assert "29 May 2026" in text
+    assert "22 DTE ⚠️ off target" in text
+    assert "Action:" in text
+    assert "Data:" in text
+    assert "\x1b[" not in text
+
+
+def test_openclaw_monitor_header_includes_total_pnl():
+    base = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row1 = base.model_copy(update={"symbol": "IWM", "status": "WATCH", "pnl": 48.0, "pnl_pct": 0.42})
+    row2 = base.model_copy(update={"symbol": "QQQ", "status": "HOLD", "pnl": 56.0, "pnl_pct": 0.35})
+
+    _, text = monitor_machine_response([row1, row2], PortfolioState(net_liq=50_000, open_positions=2, open_risk=600), Settings())
+
+    assert "Open P/L:" in text
+
+
+def test_openclaw_monitor_pnl_equals_sum_of_rows():
+    base = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row1 = base.model_copy(update={"symbol": "IWM", "status": "WATCH", "pnl": 38.0, "pnl_pct": 0.34})
+    row2 = base.model_copy(update={"symbol": "QQQ", "status": "HOLD", "pnl": 24.0, "pnl_pct": 0.22})
+
+    payload, text = monitor_machine_response([row1, row2], PortfolioState(net_liq=50_000, open_positions=2, open_risk=600), Settings())
+
+    assert payload["data"]["portfolio"]["total_pnl"] == 62.0
+    assert "+$62" in text
+
+
+def test_openclaw_monitor_pnl_unknown_when_no_live_data():
+    base = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row = base.model_copy(update={"symbol": "SPY", "status": "HOLD", "pnl": None})
+
+    _, text = monitor_machine_response([row], PortfolioState(net_liq=50_000, open_positions=1, open_risk=300), Settings())
+
+    assert "Open P/L: unknown" in text
+
+
+def test_openclaw_journal_enriches_open_trades_with_live_pnl():
+    from tasty_checklist import JournalLivePnl, journal_machine_response
+    trade = JournalTrade(
+        trade_id="t1", opened_at="2026-04-01", closed_at=None,
+        symbol="IWM", strategy_type="put-credit-spread", expiration="2026-06-19",
+        dte_at_entry=45, quantity=1, strikes="195/193",
+        entry_credit=1.12, exit_debit=None, max_risk=388.0,
+        realised_pnl=None, pnl_pct_of_max=None, winner=None,
+        status="OPEN", opening_side="CREDIT",
+    )
+    live_pnl = JournalLivePnl(
+        trade_id="t1", symbol="IWM", strategy="put-credit-spread",
+        quantity=1, entry_credit=1.12, entry_debit=None, close_debit=0.64,
+        pnl=48.0, pnl_pct=0.42,
+    )
+
+    _, text = journal_machine_response([trade], live_rows={"t1": live_pnl})
+
+    assert "+$48" in text
+    assert "live" in text
+    assert "Data: journal + live monitor" in text
+
+
+def test_openclaw_journal_does_not_claim_live_monitor_when_enrichment_unavailable():
+    from tasty_checklist import journal_machine_response
+    trade = JournalTrade(
+        trade_id="t1", opened_at="2026-04-01", closed_at=None,
+        symbol="IWM", strategy_type="put-credit-spread", expiration="2026-06-19",
+        dte_at_entry=45, quantity=1, strikes="195/193",
+        entry_credit=1.12, exit_debit=None, max_risk=388.0,
+        realised_pnl=None, pnl_pct_of_max=None, winner=None,
+        status="OPEN", opening_side="CREDIT",
+    )
+
+    _, text = journal_machine_response([trade])
+
+    assert "UNKNOWN [NO LIVE MARK]" in text
+    assert "Data: journal + live monitor" not in text
+    assert "Data: journal" in text
+
+
+def test_openclaw_journal_does_not_invent_closed_pnl():
+    from tasty_checklist import journal_machine_response
+    trade = JournalTrade(
+        trade_id="t2", opened_at="2026-03-01", closed_at="2026-04-01",
+        symbol="SPY", strategy_type="put-credit-spread", expiration="2026-04-17",
+        dte_at_entry=40, quantity=1, strikes="490/488",
+        entry_credit=0.80, exit_debit=None, max_risk=120.0,
+        realised_pnl=None, pnl_pct_of_max=None, winner=None,
+        status="CLOSED", opening_side="CREDIT",
+    )
+
+    _, text = journal_machine_response([trade], live_rows={})
+
+    assert "CLOSED UNKNOWN [NO CLOSE FILL]" in text
+    assert "Data: journal + live monitor" in text
+
+
+def test_openclaw_stats_shows_not_enough_data_when_no_closed_trades():
+    from tasty_checklist import stats_machine_response
+    from journal.models import JournalTrade
+
+    _, text = stats_machine_response([])
+
+    assert "Not enough closed trades with known P/L yet." in text
+
+
+def test_openclaw_stats_shows_win_rate_when_data_available():
+    from tasty_checklist import stats_machine_response
+
+    closed_winner = JournalTrade(
+        trade_id="w1", opened_at="2026-01-01", closed_at="2026-02-01",
+        symbol="SPY", strategy_type="put-credit-spread", expiration="2026-02-21",
+        dte_at_entry=45, quantity=1, strikes="490/488",
+        entry_credit=0.80, exit_debit=None, max_risk=120.0,
+        realised_pnl=56.0, pnl_pct_of_max=0.70, winner=True,
+        status="CLOSED", opening_side="CREDIT",
+    )
+
+    _, text = stats_machine_response([closed_winner])
+
+    assert "Win rate" in text
+    assert "Expectancy" in text
+
+
+def test_openclaw_monitor_format_no_rich_ansi():
+    base = monitor_row(monitor_put_spread(), monitor_quotes(), {}, {"SPY": 530}, date(2026, 5, 8))
+    row = base.model_copy(update={"symbol": "SPY", "status": "HOLD", "pnl": 12.0})
+
+    _, text = monitor_machine_response([row], PortfolioState(net_liq=50_000, open_positions=1, open_risk=200), Settings())
+
+    assert "\x1b[" not in text
+    assert "[bold" not in text
+    assert "╭" not in text
+
+
+def test_telegram_scan_no_bullet_colon():
+    from tasty_checklist import telegram_candidate_text
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    text = telegram_candidate_text(result)
+
+    assert "• :" not in text
+
+
+def test_telegram_scan_no_duplicate_section_labels():
+    from tasty_checklist import telegram_candidate_text
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    text = telegram_candidate_text(result)
+
+    lines = text.splitlines()
+    label_counts: dict[str, int] = {}
+    for line in lines:
+        if ":" in line:
+            label = line.split(":")[0].strip()
+            if label:
+                label_counts[label] = label_counts.get(label, 0) + 1
+    for label, count in label_counts.items():
+        assert count == 1, f"Label '{label}' appears {count} times"
+
+
+def test_telegram_scan_under_7_lines():
+    from tasty_checklist import telegram_candidate_text
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    text = telegram_candidate_text(result)
+
+    assert len(text.splitlines()) <= 7
+
+
+def test_telegram_scan_includes_required_fields():
+    from tasty_checklist import telegram_candidate_text
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    text = telegram_candidate_text(result)
+
+    assert "SPY scan —" in text
+    assert "Put credit spread: Sell 710P / Buy 705P" in text
+    assert "Expiry:" in text
+    assert "Credit:" in text
+    assert "Risk:" in text
+    assert "ROC:" in text
+    assert "Action:" in text
+    assert "Data:" in text
+
+
+def test_telegram_scan_no_markdown_headings_bullets_or_casual_commentary():
+    from tasty_checklist import telegram_candidate_text
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+    text = telegram_candidate_text(result)
+
+    assert not any(line.startswith("#") for line in text.splitlines())
+    assert not any(line.lstrip().startswith(("-", "*", "•")) for line in text.splitlines())
+    assert "same spot" not in text.lower()
+    assert "nothing changed" not in text.lower()
+
+
+def test_telegram_scan_no_trade_compact_card():
+    from tasty_checklist import telegram_candidate_text
+    result = SymbolScanResult(symbol="SPY", status="NO-TRADE")
+
+    text = telegram_candidate_text(result)
+
+    assert text == "SPY scan — NO TRADE ❌\n\nAction: DO NOTHING\nReason: no clean setup passed\nData: LIVE"
+    assert len(text.splitlines()) <= 7
+
+
+def test_telegram_scan_no_ansi_or_rich_markup():
+    from tasty_checklist import telegram_candidate_text, scan_machine_response
+    candidate = _put_spread_with_credit(1.00, 1.01, 0.20, 0.21)
+    result = _result_for_candidate(candidate, PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings())
+
+    text1 = telegram_candidate_text(result)
+    _, text2 = scan_machine_response("scan", [result])
+
+    for text in (text1, text2):
+        assert "\x1b[" not in text
+        assert "[bold" not in text
+        assert "**" not in text
+        assert "╭" not in text
