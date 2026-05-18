@@ -1,7 +1,8 @@
 import asyncio
 import json
 import time
-from datetime import date
+from datetime import date, datetime, timezone
+from dataclasses import replace
 from types import SimpleNamespace
 
 from journal import db as journal_db
@@ -2130,6 +2131,27 @@ def test_manual_journal_set_exit_updates_realised_pnl(tmp_path, monkeypatch):
     assert journal_exit_text(row) == "exit credit $0.71"
 
 
+def test_manual_journal_set_exit_repairs_closed_long_call_pnl(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+    trade = replace(trade, status="CLOSED", closed_at="2026-05-14", realised_pnl=None, realised_pnl_source="UNKNOWN")
+    journal_db.upsert_trade(trade, db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    checklist_module.set_journal_exit(SimpleNamespace(trade_id=trade.trade_id, exit_price=0.71, exit_cashflow=None, closed_at="2026-05-14"))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+
+    assert row is not None
+    assert row.status == "CLOSED"
+    assert row.exit_credit == 0.71
+    assert row.realised_pnl == 18.0
+    assert row.realised_pnl_source == "MANUAL"
+
+
 def test_unknown_pricing_persists_without_inventing_values(tmp_path):
     db_path = tmp_path / "journal.sqlite3"
     exp = date(2026, 6, 19)
@@ -2342,6 +2364,141 @@ def test_sync_journal_handles_long_call_without_entry_credit(monkeypatch, tmp_pa
     assert rows[0].entry_credit is None
     assert rows[0].entry_debit == 0.42
     assert rows[0].opening_side == "DEBIT"
+
+
+def closed_unknown_long_call_trade() -> JournalTrade:
+    trade = journal_trade_from_strategy(
+        group_open_strategies([single_option_leg("call", 1, avg=0.53, mark=0.53)])[0],
+        "acct",
+        date(2026, 5, 8),
+    )
+    return replace(
+        trade,
+        status="CLOSED",
+        closed_at="2026-05-14T12:00:00+00:00",
+        exit_credit=None,
+        net_closing_cashflow=None,
+        realised_pnl=None,
+        realised_pnl_source="UNKNOWN",
+    )
+
+
+def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured=None):
+    async def fake_get_account(session, settings, account_number):
+        return SimpleNamespace(account_number="acct")
+
+    async def fake_live_open_strategy_context(session, settings, source_account, quote_timeout):
+        return (
+            PortfolioState(net_liq=50_000, open_positions=len(strategies), open_risk=42),
+            strategies,
+            {},
+            {},
+            {},
+        )
+
+    async def fake_fetch_recent_closing_fills(session, account, trades, debug=False, start_date=None, end_date=None):
+        if captured is not None:
+            captured.append(
+                {
+                    "trades": trades,
+                    "debug": debug,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                }
+            )
+        return fills
+
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
+    monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
+    monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
+    monkeypatch.setattr(checklist_module, "fetch_recent_closing_fills", fake_fetch_recent_closing_fills)
+
+
+def test_sync_journal_retries_closed_unknown_trades(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = replace(closed_unknown_long_call_trade(), source_account=None)
+    journal_db.upsert_trade(trade, db_path)
+    captured = []
+    install_sync_journal_fakes(monkeypatch, [], db_path, [], captured)
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False)))
+
+    assert len(captured) == 1
+    assert captured[0]["trades"][0].trade_id == trade.trade_id
+    assert captured[0]["start_date"] == date(2026, 5, 7)
+    assert captured[0]["end_date"] >= date.today()
+
+
+def test_existing_closed_unknown_long_call_reconciles_with_matching_stc_fill(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = closed_unknown_long_call_trade()
+    journal_db.upsert_trade(trade, db_path)
+    fills = [
+        ClosingFill(
+            underlying="F",
+            expiration=date(2026, 6, 19),
+            option_type="call",
+            strike=12,
+            action="sell",
+            quantity=1,
+            price=0.71,
+            executed_at=datetime(2026, 5, 14, 14, 30, tzinfo=timezone.utc),
+        )
+    ]
+    install_sync_journal_fakes(monkeypatch, [], db_path, fills)
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False)))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+
+    assert row is not None
+    assert row.status == "CLOSED"
+    assert row.exit_credit == 0.71
+    assert row.net_closing_cashflow == 71.0
+    assert row.realised_pnl == 18.0
+    assert row.realised_pnl_source == "FILL_RECONCILED"
+
+
+def test_closed_unknown_long_call_stays_unknown_without_matching_fill(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = closed_unknown_long_call_trade()
+    journal_db.upsert_trade(trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False)))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+
+    assert row is not None
+    assert row.status == "CLOSED"
+    assert row.net_closing_cashflow is None
+    assert row.realised_pnl is None
+    assert row.realised_pnl_source == "UNKNOWN"
+
+
+def test_sync_journal_debug_reports_closed_unknown_repair_attempt(monkeypatch, tmp_path, capsys):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = closed_unknown_long_call_trade()
+    journal_db.upsert_trade(trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=True)))
+    output = capsys.readouterr().out
+
+    assert "Closed unknown trades needing repair: 1" in output
+    assert f"trade_id {trade.trade_id}" in output
+    assert "symbol F" in output
+    assert "strategy long-call" in output
+    assert "stored legs long 1 2026-06-19 12 CALL" in output
+    assert "searched date range 2026-05-07 through" in output
+    assert "candidate fills found 0" in output
+    assert "match result NO MATCH" in output
+    assert "failure reason no matching closing fills" in output
+
+
+def test_journal_parser_supports_show_ids():
+    args = build_parser().parse_args(["journal", "--show-ids"])
+
+    assert args.show_ids is True
 
 
 def test_legacy_not_null_entry_credit_schema_is_rebuilt_for_debit_trade(tmp_path):

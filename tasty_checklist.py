@@ -13,7 +13,7 @@ import traceback
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -4590,7 +4590,14 @@ def parse_option_symbol(symbol: str) -> dict[str, Any] | None:
 
 def normalize_order_action(action: Any) -> str:
     value = getattr(action, "value", action)
-    return str(value or "").strip().lower().replace("_", " ")
+    normalized = str(value or "").strip().lower().replace("_", " ").replace("-", " ")
+    aliases = {
+        "stc": "sell to close",
+        "sell": "sell to close",
+        "btc": "buy to close",
+        "buy": "buy to close",
+    }
+    return aliases.get(normalized, normalized)
 
 
 def expected_closing_action(leg: PositionLeg) -> str:
@@ -4762,17 +4769,44 @@ def closing_fill_from_transaction(transaction: Any) -> ClosingFill | None:
     )
 
 
-async def fetch_recent_closing_fills(session: Any, account: Any, trades: list[JournalTrade], debug: bool = False) -> list[ClosingFill]:
+def closing_fill_search_start(trade: JournalTrade, today: date | None = None) -> date:
+    parsed = parse_opened_at(trade.opened_at)
+    if parsed:
+        return parsed.date() - timedelta(days=1)
+    return (today or date.today()) - timedelta(days=30)
+
+
+def closing_fill_search_end(today: date | None = None) -> date:
+    return (today or date.today()) + timedelta(days=1)
+
+
+async def fetch_recent_closing_fills(
+    session: Any,
+    account: Any,
+    trades: list[JournalTrade],
+    debug: bool = False,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[ClosingFill]:
     if not trades:
         return []
-    opened_dates = [parse_opened_at(trade.opened_at) for trade in trades]
-    start = min((item.date() for item in opened_dates if item), default=date.today())
+    today = date.today()
+    start = start_date or min((closing_fill_search_start(trade, today) for trade in trades), default=today - timedelta(days=30))
+    end = end_date or closing_fill_search_end(today)
     fills: list[ClosingFill] = []
     try:
         from tastytrade.order import OrderStatus
 
         orders = await unwrap_sdk(
-            account.get_order_history(session, per_page=250, page_offset=None, start_date=start, statuses=[OrderStatus.FILLED], sort="Asc")
+            account.get_order_history(
+                session,
+                per_page=250,
+                page_offset=None,
+                start_date=start,
+                end_date=end,
+                statuses=[OrderStatus.FILLED],
+                sort="Asc",
+            )
         )
         for order in orders:
             for leg in getattr(order, "legs", []) or []:
@@ -4785,7 +4819,7 @@ async def fetch_recent_closing_fills(session: Any, account: Any, trades: list[Jo
             console.print(f"[yellow]Order fill history unavailable: {type(exc).__name__}: {exc}[/yellow]")
     try:
         transactions = await unwrap_sdk(
-            account.get_history(session, per_page=250, page_offset=None, sort="Asc", start_date=start)
+            account.get_history(session, per_page=250, page_offset=None, sort="Asc", start_date=start, end_date=end)
         )
         seen = {(fill.symbol, fill.action, fill.quantity, fill.price, fill.executed_at) for fill in fills}
         for transaction in transactions:
@@ -4798,6 +4832,105 @@ async def fetch_recent_closing_fills(session: Any, account: Any, trades: list[Jo
         if debug:
             console.print(f"[yellow]Transaction fill history unavailable: {type(exc).__name__}: {exc}[/yellow]")
     return fills
+
+
+def closed_unknown_journal_trades(source_account: str | None) -> list[JournalTrade]:
+    trades = journal_db.list_trades({"status": "CLOSED", "limit": 100000}, DB_PATH)
+    return [
+        trade
+        for trade in trades
+        if (not source_account or trade.source_account in {None, source_account})
+        and trade.realised_pnl is None
+        and trade.net_closing_cashflow is None
+        and (trade.realised_pnl_source in {None, "", "UNKNOWN"})
+    ]
+
+
+def format_stored_legs(trade: JournalTrade) -> str:
+    legs = parse_journal_legs(trade)
+    if not legs:
+        return "UNKNOWN"
+    parts = []
+    for leg in legs:
+        side = "long" if leg.quantity > 0 else "short"
+        parts.append(f"{side} {abs(leg.quantity)} {leg.expiration.isoformat()} {leg.strike:g} {leg.option_type.upper()}")
+    return "; ".join(parts)
+
+
+def candidate_closing_fills_for_trade(trade: JournalTrade, fills: list[ClosingFill]) -> list[ClosingFill]:
+    opened_at = parse_opened_at(trade.opened_at)
+    candidates: list[ClosingFill] = []
+    for leg in parse_journal_legs(trade):
+        candidates.extend(fill for fill in fills if fill_matches_leg(fill, leg, opened_at))
+    return candidates
+
+
+def repair_failure_reason(trade: JournalTrade, fills: list[ClosingFill]) -> str:
+    if not parse_journal_legs(trade):
+        return "stored legs unavailable"
+    if journal_opening_cashflow(trade) is None:
+        return "opening cashflow unavailable"
+    if not candidate_closing_fills_for_trade(trade, fills):
+        return "no matching closing fills"
+    return "matching fills did not close required quantity"
+
+
+def debug_closed_unknown_repair(
+    trade: JournalTrade,
+    fills: list[ClosingFill],
+    close: ReconciledClose | None,
+    start: date,
+    end: date,
+) -> str:
+    candidates = candidate_closing_fills_for_trade(trade, fills)
+    result = f"MATCH realised_pnl {format_money(close.realised_pnl)}" if close else "NO MATCH"
+    lines = [
+        f"trade_id {trade.trade_id}",
+        f"symbol {trade.symbol}",
+        f"strategy {trade.strategy_type}",
+        f"opened_at {trade.opened_at}",
+        f"closed_at {trade.closed_at or 'UNKNOWN'}",
+        f"stored legs {format_stored_legs(trade)}",
+        f"searched date range {start.isoformat()} through {end.isoformat()}",
+        f"candidate fills found {len(candidates)}",
+        f"match result {result}",
+    ]
+    if close is None:
+        lines.append(f"failure reason {repair_failure_reason(trade, fills)}")
+    return "\n".join(lines)
+
+
+async def repair_closed_unknown_journal_trades(
+    session: Any,
+    account: Any,
+    source_account: str | None,
+    closed_at: str,
+    debug: bool = False,
+) -> tuple[int, int]:
+    trades = closed_unknown_journal_trades(source_account)
+    if debug:
+        console.print(f"Closed unknown trades needing repair: {len(trades)}")
+    if not trades:
+        return 0, 0
+    today = date.today()
+    start = min(closing_fill_search_start(trade, today) for trade in trades)
+    end = closing_fill_search_end(today)
+    fills = await fetch_recent_closing_fills(session, account, trades, debug, start, end)
+    repaired = 0
+    still_unknown = 0
+    debug_blocks: list[str] = []
+    for trade in trades:
+        close = reconcile_trade_close_from_fills(trade, fills, trade.closed_at or closed_at)
+        if close:
+            repaired += 1
+            journal_db.upsert_trade(trade_with_reconciled_close(trade, close, trade.closed_at or closed_at), DB_PATH)
+        else:
+            still_unknown += 1
+        if debug:
+            debug_blocks.append(debug_closed_unknown_repair(trade, fills, close, closing_fill_search_start(trade, today), end))
+    if debug and debug_blocks:
+        console.print(Panel("\n\n".join(debug_blocks), title="Closed Unknown Repair", border_style="blue", box=box.ROUNDED))
+    return repaired, still_unknown
 
 
 async def reconcile_missing_journal_trades(
@@ -4825,6 +4958,7 @@ async def reconcile_missing_journal_trades(
 
 
 async def sync_journal(args: argparse.Namespace) -> None:
+    debug_fills = bool(getattr(args, "debug", False) or getattr(args, "debug_fills", False))
     settings = Settings.from_env()
     session = make_session(settings)
     account = await get_account(session, settings, args.account)
@@ -4845,13 +4979,18 @@ async def sync_journal(args: argparse.Namespace) -> None:
             imported += 1
     closed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     reconciled, unknown_closed = await reconcile_missing_journal_trades(
-        session, account, active_ids, source_account, closed_at, args.debug
+        session, account, active_ids, source_account, closed_at, debug_fills
+    )
+    repaired, repair_unknown = await repair_closed_unknown_journal_trades(
+        session, account, source_account, closed_at, debug_fills
     )
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
         f"closed trades reconciled {reconciled}",
         f"closed trades unknown {unknown_closed}",
+        f"closed unknown repairs {repaired}",
+        f"closed unknown still unknown {repair_unknown}",
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
@@ -4969,6 +5108,8 @@ async def show_journal(args: argparse.Namespace) -> None:
     )
     table = Table(title="Recent Trades", box=box.SIMPLE_HEAVY, expand=True)
     table.add_column("Symbol", style="bold", no_wrap=True)
+    if getattr(args, "show_ids", False):
+        table.add_column("Trade ID", overflow="fold")
     table.add_column("Strategy", no_wrap=True)
     table.add_column("Status", no_wrap=True)
     table.add_column("Entry")
@@ -4976,15 +5117,22 @@ async def show_journal(args: argparse.Namespace) -> None:
     table.add_column("P/L", justify="right")
     table.add_column("Risk", justify="right", no_wrap=True)
     for trade in trades:
-        table.add_row(
+        row = [
             trade.symbol,
-            trade.strategy_type,
-            Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
-            journal_entry_text(trade),
-            journal_exit_text(trade),
-            journal_live_pnl_text(trade, live_rows),
-            money_or_unknown(trade.max_risk),
+        ]
+        if getattr(args, "show_ids", False):
+            row.append(trade.trade_id)
+        row.extend(
+            [
+                trade.strategy_type,
+                Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
+                journal_entry_text(trade),
+                journal_exit_text(trade),
+                journal_live_pnl_text(trade, live_rows),
+                money_or_unknown(trade.max_risk),
+            ]
         )
+        table.add_row(*row)
     console.print(table)
     if args.debug_live_pnl and live_rows:
         lines: list[str] = []
@@ -5417,6 +5565,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--account")
     sync_p.add_argument("--quote-timeout", type=float, default=6)
     sync_p.add_argument("--debug", action="store_true")
+    sync_p.add_argument("--debug-fills", action="store_true")
 
     exit_p = sub.add_parser("journal-set-exit")
     exit_p.add_argument("trade_id")
@@ -5436,6 +5585,7 @@ def build_parser() -> argparse.ArgumentParser:
     journal.add_argument("--account")
     journal.add_argument("--quote-timeout", type=float, default=6)
     journal.add_argument("--debug-live-pnl", action="store_true")
+    journal.add_argument("--show-ids", action="store_true")
     journal.add_argument("--json", action="store_true")
     journal.add_argument("--telegram", action="store_true")
 
