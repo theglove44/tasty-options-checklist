@@ -462,6 +462,61 @@ def test_market_context_prefers_put_spread_in_bullish_trend():
     assert best[0].strategy == StrategyType.PUT_CREDIT_SPREAD
 
 
+def test_bullish_trend_blocks_call_spread_from_best_actionable_setup():
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=750, low20=720, support=720, resistance=750, trend_state="BULLISH", catalyst_status="NONE")
+    call = _market_result(_call_spread_with_credit(1.00, 1.01, 0.20, 0.21), context)
+    put = _market_result(_put_spread_with_credit(1.00, 1.01, 0.20, 0.21), context)
+
+    assert call.status == "SETUP-BLOCK"
+    assert "[THESIS-MISMATCH]" in call.note
+    assert best_actionable_setup([call, put]) == put
+
+
+def test_bearish_trend_blocks_put_spread_from_best_actionable_setup():
+    context = MarketContext(symbol="SPY", current_price=735, ma20=745, ma50=760, high20=750, low20=720, support=720, resistance=750, trend_state="BEARISH", catalyst_status="NONE")
+    put = _market_result(_put_spread_with_credit(1.00, 1.01, 0.20, 0.21), context)
+    call = _market_result(_call_spread_with_credit(1.00, 1.01, 0.20, 0.21), context)
+
+    assert put.status == "SETUP-BLOCK"
+    assert "[THESIS-MISMATCH]" in put.note
+    assert best_actionable_setup([put, call]) == call
+
+
+def test_neutral_trend_allows_iron_condor():
+    candidate = _iron_condor_with_credit()
+    context = MarketContext(symbol="SPY", current_price=735, ma20=735, ma50=735, high20=750, low20=720, support=720, resistance=750, trend_state="NEUTRAL", catalyst_status="NONE")
+
+    result = _market_result(candidate, context)
+
+    assert result.status == "PASS"
+    assert "[THESIS-MISMATCH]" not in result.note
+
+
+def test_thesis_mismatch_candidate_is_tagged_and_explained(capsys):
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=750, low20=720, support=720, resistance=750, trend_state="BULLISH", catalyst_status="NONE")
+    result = _market_result(_call_spread_with_credit(1.00, 1.01, 0.20, 0.21), context)
+
+    print_watchlist_results("Manual symbols", PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings(), [result], hide_blocked=False, verbose_explain=True)
+    output = capsys.readouterr().out
+
+    assert result.status == "SETUP-BLOCK"
+    assert "[THESIS-MISMATCH]" in result.note
+    assert "SETUP-BLOCK" in output
+    assert "[THESIS-MISMATCH]" in output
+    assert "Preferred structure: put-credit-spread" in output
+    assert "Rejected: call-credit-spread conflicts with bullish thesis" in output
+    explanation = "\n".join(candidate_explanation_lines(result.candidate, result.quality, result.decision, context, 45, "monthly", verbose=True))
+    assert "SPY call-credit-spread blocked because trend is BULLISH and call credit spreads are bearish." in explanation
+
+
+def test_best_setup_selection_skips_thesis_mismatch_candidates():
+    context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=750, low20=720, support=720, resistance=750, trend_state="BULLISH", catalyst_status="NONE")
+    mismatch = _market_result(_call_spread_with_credit(1.50, 1.51, 0.20, 0.21), context)
+    allowed = _market_result(_put_spread_with_credit(1.00, 1.01, 0.20, 0.21), context)
+
+    assert checklist_module.best_candidate_setup([mismatch, allowed]) == allowed
+
+
 def test_extended_trend_marks_iron_condor_confirm_not_pass():
     candidate = _iron_condor_with_credit()
     decision = RiskDecision(allowed=True)

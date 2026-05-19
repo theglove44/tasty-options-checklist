@@ -2532,11 +2532,28 @@ def market_context_tags(candidate: StrategyCandidate, context: MarketContext | N
     buffer = market_range_buffer(context)
     short_put = short_leg(candidate, "put")
     short_call = short_leg(candidate, "call")
+    put_outside_range = short_put is not None and (
+        (context.support is None or short_put.strike < context.support - buffer)
+        and (context.low20 is None or short_put.strike < context.low20 - buffer)
+    )
+    call_outside_range = short_call is not None and (
+        (context.resistance is None or short_call.strike > context.resistance + buffer)
+        and (context.high20 is None or short_call.strike > context.high20 + buffer)
+    )
+    condor_outside_range = put_outside_range and call_outside_range
     if context.catalyst_status == "EARNINGS_SOON":
         tags.append("[EARNINGS-RISK]")
     elif context.catalyst_status == "UNKNOWN":
         tags.append("[CATALYST-UNKNOWN]")
-    if candidate.strategy == StrategyType.IRON_CONDOR and context.trend_state in {"EXTENDED_UP", "EXTENDED_DOWN"}:
+    if context.trend_state in {"BULLISH", "EXTENDED_UP"} and candidate.strategy == StrategyType.CALL_CREDIT_SPREAD:
+        tags.append("[THESIS-MISMATCH]")
+    if context.trend_state in {"BEARISH", "EXTENDED_DOWN"} and candidate.strategy == StrategyType.PUT_CREDIT_SPREAD:
+        tags.append("[THESIS-MISMATCH]")
+    if context.trend_state == "EXTENDED_UP" and candidate.strategy == StrategyType.PUT_CREDIT_SPREAD and not put_outside_range:
+        tags.append("[TREND-RISK]")
+    if context.trend_state == "EXTENDED_DOWN" and candidate.strategy == StrategyType.CALL_CREDIT_SPREAD and not call_outside_range:
+        tags.append("[TREND-RISK]")
+    if candidate.strategy == StrategyType.IRON_CONDOR and context.trend_state in {"EXTENDED_UP", "EXTENDED_DOWN"} and not condor_outside_range:
         tags.append("[TREND-RISK]")
     if short_put and context.support is not None and short_put.strike >= context.support - buffer:
         tags.append("[RANGE-RISK]")
@@ -2566,10 +2583,14 @@ def apply_market_context_quality(candidate: StrategyCandidate, quality: EntryQua
             quality.liquidity_tags.append(tag)
     if "[EARNINGS-RISK]" in tags:
         quality.status = "BLOCK"
+    elif "[THESIS-MISMATCH]" in tags:
+        quality.status = "BLOCK"
     elif "[TREND-RISK]" in tags and quality.status in {"PASS", "PASS-BUT-SKINNY"}:
         quality.status = "PASS-BUT-CONFIRM"
     elif "[RANGE-RISK]" in tags and quality.status == "PASS":
         quality.status = "PASS-BUT-CONFIRM"
+    if "[THESIS-MISMATCH]" in tags and "strategy conflicts with market thesis" not in quality.warnings:
+        quality.warnings.append("strategy conflicts with market thesis")
     if "[RANGE-RISK]" in tags and "short strike near recent range" not in quality.warnings:
         quality.warnings.append("short strike near recent range")
     return quality
@@ -2846,7 +2867,7 @@ def is_clean_actionable(result: SymbolScanResult) -> bool:
         return False
     if result.candidate.data_confidence != "LIVE":
         return False
-    blocked_tags = {"[RANGE-RISK]", "[LOW-CR]", "[WIDE]", "[FALLBACK-DATA]", "[EXISTING-POSITION]"}
+    blocked_tags = {"[RANGE-RISK]", "[LOW-CR]", "[WIDE]", "[FALLBACK-DATA]", "[EXISTING-POSITION]", "[THESIS-MISMATCH]"}
     return not (result_tags(result) & blocked_tags)
 
 
@@ -2860,7 +2881,14 @@ def best_actionable_setup(results: list[SymbolScanResult], allow_fallback_action
 def best_candidate_setup(results: list[SymbolScanResult]) -> SymbolScanResult | None:
     candidate_statuses = {"PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM", "PORTFOLIO-BLOCK"}
     return next(
-        (result for result in sort_symbol_results(results) if result.status in candidate_statuses and result.candidate),
+        (result for result in sort_symbol_results(results) if result.status in candidate_statuses and result.candidate and "[THESIS-MISMATCH]" not in result_tags(result)),
+        None,
+    )
+
+
+def best_rejected_candidate_setup(results: list[SymbolScanResult]) -> SymbolScanResult | None:
+    return next(
+        (result for result in sort_symbol_results(results) if result.candidate and "[THESIS-MISMATCH]" in result_tags(result)),
         None,
     )
 
@@ -2878,6 +2906,8 @@ def best_candidate_reason(result: SymbolScanResult | None) -> str:
         reasons.append("low credit")
     if "[WIDE]" in tags:
         reasons.append("wide market")
+    if "[THESIS-MISMATCH]" in tags:
+        reasons.append("thesis mismatch")
     if result.candidate.data_confidence != "LIVE":
         reasons.append(result.candidate.data_confidence.lower() + " data")
     if result.status == "PORTFOLIO-BLOCK":
@@ -3466,6 +3496,12 @@ def market_decision_reason(candidate: StrategyCandidate, context: MarketContext,
     tags = set(quality.liquidity_tags)
     if "[EARNINGS-RISK]" in tags:
         return "Setup blocked because earnings appear inside the trade window."
+    if "[THESIS-MISMATCH]" in tags:
+        if candidate.strategy == StrategyType.CALL_CREDIT_SPREAD and context.trend_state in {"BULLISH", "EXTENDED_UP"}:
+            return f"{candidate.underlying} call-credit-spread blocked because trend is {context.trend_state} and call credit spreads are bearish."
+        if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD and context.trend_state in {"BEARISH", "EXTENDED_DOWN"}:
+            return f"{candidate.underlying} put-credit-spread blocked because trend is {context.trend_state} and put credit spreads are bullish."
+        return "Setup blocked because strategy conflicts with market thesis."
     if "[TREND-RISK]" in tags:
         return "Setup needs confirmation because an extended trend increases two-sided short-premium risk."
     if "[RANGE-RISK]" in tags:
@@ -3493,6 +3529,8 @@ def compact_market_warning(candidate: StrategyCandidate, quality: EntryQuality) 
     tags = set(quality.liquidity_tags)
     if "[EARNINGS-RISK]" in tags:
         return "earnings inside trade window"
+    if "[THESIS-MISMATCH]" in tags:
+        return "strategy conflicts with market thesis"
     if "[RANGE-RISK]" in tags:
         if candidate.strategy == StrategyType.PUT_CREDIT_SPREAD:
             return "short put is inside or near recent range"
@@ -3536,6 +3574,8 @@ def candidate_explanation_lines(
         "- short strike selected: nearest target delta",
         "- long strike selected: auto width to fit account risk",
     ]
+    if "[THESIS-MISMATCH]" in quality.liquidity_tags:
+        compact.append(f"Rejected: {candidate.strategy.value} conflicts with {context.trend_state.lower()} thesis")
     if not verbose:
         return compact
     return compact + [
@@ -3579,6 +3619,7 @@ def watchlist_detail_panel(result: SymbolScanResult, title: str, verbose_explain
     expiry_line += ")"
     lines = [
         f"{candidate.underlying} {candidate.strategy.value} {expiry_line}",
+        f"{result.status}{f' {result.note}' if result.note else ''}",
         candidate_legs_line(candidate),
         f"short: {short_legs}",
         f"long: {long_legs}",
@@ -3629,9 +3670,15 @@ def print_watchlist_expansions(
             if fallback:
                 console.print(watchlist_detail_panel(fallback, f"Setup Details: {fallback.symbol}", verbose_explain))
         return
-    selected = best_actionable_setup(results, allow_fallback_actionable) or best_candidate_setup(results)
+    selected = best_actionable_setup(results, allow_fallback_actionable) or best_candidate_setup(results) or best_rejected_candidate_setup(results)
     if selected:
-        title = "Best Actionable Setup" if is_clean_actionable(selected) else "Best Candidate"
+        title = (
+            "Best Actionable Setup"
+            if is_clean_actionable(selected)
+            else "Best Rejected Candidate"
+            if "[THESIS-MISMATCH]" in result_tags(selected)
+            else "Best Candidate"
+        )
         console.print(watchlist_detail_panel(selected, title, verbose_explain))
 
 
@@ -3705,6 +3752,7 @@ def print_watchlist_results(
     sorted_results = sort_symbol_results(results)
     actionable = best_actionable_setup(results, allow_fallback_actionable)
     best_candidate = best_candidate_setup(results)
+    best_rejected = best_rejected_candidate_setup(results) if not actionable and not best_candidate else None
     existing_position_block = best_existing_position_blocked_setup(results)
     portfolio_allowed = best_candidate if best_candidate and best_candidate.status == "PORTFOLIO-BLOCK" else None
     skipped_liquidity = sum(
@@ -3730,11 +3778,14 @@ def print_watchlist_results(
             if portfolio_allowed
             else f"Best non-actionable candidate: {best_candidate.symbol} {best_candidate.strategy}"
             if best_candidate and not actionable
+            else f"Best rejected candidate: {best_rejected.symbol} {best_rejected.strategy}"
+            if best_rejected
             else "Best non-actionable candidate: none"
             if not best_candidate and not actionable
             else ""
         ),
         f"Reason: {best_candidate_reason(best_candidate)}" if best_candidate and not actionable else "",
+        f"Reason: {best_candidate_reason(best_rejected)}" if best_rejected else "",
         f"Main reason no trade passed: {main_no_trade_reason(results)}" if not best_candidate else "",
         f"Skipped due to IVR: {skipped_ivr}",
         f"Skipped due to liquidity: {skipped_liquidity}",
@@ -3804,15 +3855,18 @@ def telegram_candidate_text(result: SymbolScanResult) -> str:
 
 def scan_machine_response(command: str, results: list[SymbolScanResult]) -> tuple[dict[str, Any], str]:
     actionable = best_actionable_setup(results)
-    best = actionable or best_candidate_setup(results) or next((result for result in results if result.candidate), None)
+    best = actionable or best_candidate_setup(results) or best_rejected_candidate_setup(results) or next((result for result in results if result.candidate), None)
     if not best:
         summary = "No candidate found."
         payload = response_json(command, summary, "No trade", ["no candidate"], {"results": [result.model_dump(mode="json") for result in results[:3]]})
         return payload, f"NO TRADE\nAction: no trade\nReason: no candidate\nRisk: n/a\nData: UNKNOWN"
     clean = is_clean_actionable(best)
+    rejected = "[THESIS-MISMATCH]" in result_tags(best)
     summary = (
         f"Best actionable setup: {best.symbol} {best.strategy}"
         if clean
+        else f"Best rejected candidate: {best.symbol} {best.strategy}"
+        if rejected
         else f"Best non-actionable candidate: {best.symbol} {best.strategy}"
     )
     action = "Actionable candidate" if clean else "Review only"
