@@ -184,6 +184,112 @@ def test_call_credit_spread_never_selects_put_long_leg():
     assert long_leg.strike == 715
 
 
+def _chain_for_all_credit_strategies():
+    exp = date(2026, 5, 29)
+    options = [
+        ChainOption("SPY  260529P00705000", ".SPY260529P705", "put", 705, exp),
+        ChainOption("SPY  260529P00710000", ".SPY260529P710", "put", 710, exp),
+        ChainOption("SPY  260529C00760000", ".SPY260529C760", "call", 760, exp),
+        ChainOption("SPY  260529C00765000", ".SPY260529C765", "call", 765, exp),
+    ]
+    greeks = {
+        ".SPY260529P705": -0.10,
+        ".SPY260529P710": -0.20,
+        ".SPY260529C760": 0.20,
+        ".SPY260529C765": 0.10,
+    }
+    return exp, options, greeks
+
+
+def _built_strategy_values_for_context(context: MarketContext, ignore_thesis_filter: bool = False):
+    exp, options, greeks = _chain_for_all_credit_strategies()
+    allowed = checklist_module.allowed_strategies_for_context(context, ignore_thesis_filter=ignore_thesis_filter)
+    candidates = build_candidates(
+        "SPY",
+        exp,
+        22,
+        options,
+        greeks,
+        {},
+        5,
+        0.20,
+        require_quotes=False,
+        allowed_strategies=allowed,
+    )
+    return {candidate.strategy for candidate in candidates}
+
+
+def test_bullish_trend_does_not_build_call_spread_by_default():
+    context = MarketContext(symbol="SPY", current_price=735, trend_state="BULLISH", support=700, resistance=760)
+
+    strategies = _built_strategy_values_for_context(context)
+
+    assert StrategyType.PUT_CREDIT_SPREAD in strategies
+    assert StrategyType.CALL_CREDIT_SPREAD not in strategies
+
+
+def test_bearish_trend_does_not_build_put_spread_by_default():
+    context = MarketContext(symbol="SPY", current_price=735, trend_state="BEARISH", support=700, resistance=760)
+
+    strategies = _built_strategy_values_for_context(context)
+
+    assert StrategyType.CALL_CREDIT_SPREAD in strategies
+    assert StrategyType.PUT_CREDIT_SPREAD not in strategies
+
+
+def test_neutral_trend_build_filter_allows_iron_condor():
+    context = MarketContext(symbol="SPY", current_price=735, trend_state="NEUTRAL", support=700, resistance=760)
+
+    strategies = _built_strategy_values_for_context(context)
+
+    assert StrategyType.IRON_CONDOR in strategies
+
+
+def test_extended_up_excludes_call_spread_and_iron_condor_by_default():
+    context = MarketContext(symbol="SPY", current_price=760, trend_state="EXTENDED_UP", support=700, resistance=760)
+
+    strategies = _built_strategy_values_for_context(context)
+
+    assert strategies == {StrategyType.PUT_CREDIT_SPREAD}
+
+
+def test_ignore_thesis_filter_builds_incompatible_strategy_but_tags_it():
+    context = MarketContext(symbol="SPY", current_price=735, trend_state="BULLISH", support=700, resistance=760)
+    exp, options, greeks = _chain_for_all_credit_strategies()
+    allowed = checklist_module.allowed_strategies_for_context(context, ignore_thesis_filter=True)
+
+    candidates = build_candidates("SPY", exp, 22, options, greeks, {}, 5, 0.20, require_quotes=False, allowed_strategies=allowed)
+    call = next(candidate for candidate in candidates if candidate.strategy == StrategyType.CALL_CREDIT_SPREAD)
+
+    assert "[THESIS-MISMATCH]" in checklist_module.market_context_tags(call, context)
+
+
+def test_explicit_call_spread_under_bullish_trend_is_built_and_marked_mismatch():
+    context = MarketContext(symbol="SPY", current_price=735, trend_state="BULLISH", support=700, resistance=760)
+    exp, options, greeks = _chain_for_all_credit_strategies()
+    allowed = checklist_module.allowed_strategies_for_context(context, StrategyType.CALL_CREDIT_SPREAD)
+
+    candidates = build_candidates("SPY", exp, 22, options, greeks, {}, 5, 0.20, require_quotes=False, allowed_strategies=allowed)
+    result = _market_result(candidates[0], context)
+
+    assert candidates[0].strategy == StrategyType.CALL_CREDIT_SPREAD
+    assert result.status == "SETUP-BLOCK"
+    assert "[THESIS-MISMATCH]" in result.note
+    assert checklist_module.requested_strategy_conflict_reason(StrategyType.CALL_CREDIT_SPREAD, context) == "Requested strategy conflicts with bullish thesis."
+
+
+def test_best_rejected_candidate_has_no_thesis_excluded_default_candidate():
+    context = MarketContext(symbol="SPY", current_price=735, trend_state="BULLISH", support=700, resistance=760)
+    exp, options, greeks = _chain_for_all_credit_strategies()
+    allowed = checklist_module.allowed_strategies_for_context(context)
+
+    candidates = build_candidates("SPY", exp, 22, options, greeks, {}, 5, 0.20, require_quotes=False, allowed_strategies=allowed)
+    results = [_market_result(candidate, context) for candidate in candidates]
+
+    assert all(result.strategy != "call-credit-spread" for result in results)
+    assert checklist_module.best_rejected_candidate_setup(results) is None
+
+
 def test_iron_condor_display_includes_all_four_legs():
     exp = date(2026, 5, 29)
     candidate = StrategyCandidate(
@@ -617,11 +723,27 @@ def test_clean_pass_setup_can_be_labelled_best_actionable(capsys):
     context = MarketContext(symbol="SPY", current_price=735, ma20=725, ma50=700, high20=760, low20=720, support=720, resistance=760, trend_state="BULLISH", catalyst_status="NONE")
     result = _market_result(candidate, context)
 
-    print_watchlist_results("Manual symbols", PortfolioState(net_liq=50_000, open_positions=0, open_risk=0), Settings(), [result], hide_blocked=False)
+    print_watchlist_results(
+        "Manual symbols",
+        PortfolioState(net_liq=50_000, open_positions=0, open_risk=0),
+        Settings(),
+        [result],
+        hide_blocked=False,
+        total_symbols_scanned=1,
+        scan_timestamp=datetime(2026, 5, 26, 14, 30, tzinfo=timezone.utc),
+    )
     output = capsys.readouterr().out
 
     assert result.status == "PASS"
     assert "Best Actionable Setup" in output
+    assert "Watchlist: Manual symbols" in output
+    assert "Total symbols scanned: 1" in output
+    assert "Timestamp: 2026-05-26T14:30:00+00:00" in output
+    assert "Skipped due to IVR: 0" in output
+    assert "Skipped due to thesis: 0" in output
+    assert "Skipped due to liquidity: 0" in output
+    assert "Best setup status: actionable" in output
+    assert "Actionable because: risk fits, live data, fill clean, thesis compatible" in output
 
 
 def test_put_spread_short_strike_inside_range_adds_range_risk():
@@ -653,6 +775,8 @@ def test_footer_says_no_clean_actionable_when_only_downgraded_candidates(capsys)
     assert "No clean actionable setup passed." in output
     assert "Best non-actionable candidate: SPY put-credit-spread" in output
     assert "Reason: range-risk" in output
+    assert "Best setup status: non-actionable" in output
+    assert "Non-actionable because: range-risk" in output
     assert "Main reason no trade passed: trade passed" not in output
     assert "Best setup if portfolio risk allowed" not in output
 
@@ -1404,7 +1528,7 @@ def test_monthly_scan_returns_no_monthly_exp_when_no_monthly_expiry_in_range(mon
     async def fake_get_option_chain(session, symbol):
         return {
             date(2026, 5, 29): [option_with_expiration_type("Weekly")],
-            date(2026, 7, 17): [option_with_expiration_type("Regular")],
+            date(2026, 8, 21): [option_with_expiration_type("Regular")],
         }
 
     monkeypatch.setattr(instruments, "get_option_chain", fake_get_option_chain)

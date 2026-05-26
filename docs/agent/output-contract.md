@@ -38,6 +38,8 @@ Do not describe planned or desired behavior as current behavior.
   - portfolio risk summary
   - results table with symbol, status, strategy, fill, credit/width, risk, and note
   - best actionable setup / best setup if portfolio risk allowed
+  - scan context metadata in the Next panel: watchlist title, total symbols scanned, timestamp, skipped IVR count, skipped thesis count, skipped liquidity count, and best setup status
+  - best setup actionability reason, including clean actionable setup requirements or the non-actionable blocker summary
   - main no-trade reason and skipped-liquidity count
   - data-quality panel when `MarketDataStatus` is passed
 - Watchlist expanded setup details include candidate data confidence, quote source/freshness, and Greek source/freshness.

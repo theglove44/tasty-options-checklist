@@ -39,9 +39,9 @@ AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
 DTE_BUCKET_LABELS = ["0DTE", "1-7 DTE", "8-30 DTE", "31+ DTE"]
 DEFAULT_TARGET_DTE = 45
-DEFAULT_DTE_MIN = 35
-DEFAULT_DTE_MAX = 55
-DEFAULT_MIN_IVR = 20.0
+DEFAULT_DTE_MIN = 30
+DEFAULT_DTE_MAX = 60
+DEFAULT_MIN_IVR = 30.0
 DEFAULT_PREFERRED_IVR = 30.0
 DXLINK_ATTEMPTS = 2
 MAX_QUOTE_AGE_SECONDS = 30.0
@@ -66,6 +66,13 @@ class StrategyType(str, Enum):
     IRON_CONDOR = "iron-condor"
     PUT_CREDIT_SPREAD = "put-credit-spread"
     CALL_CREDIT_SPREAD = "call-credit-spread"
+
+
+ALL_STRATEGIES = {
+    StrategyType.IRON_CONDOR,
+    StrategyType.PUT_CREDIT_SPREAD,
+    StrategyType.CALL_CREDIT_SPREAD,
+}
 
 
 class Settings(BaseModel):
@@ -1869,6 +1876,7 @@ async def collect_scan_market_data(
     greeks_timeout: float,
     quote_timeout: float,
     data_status: MarketDataStatus | None = None,
+    allowed_strategies: set[StrategyType] | None = None,
 ) -> tuple[dict[str, float], dict[str, QuotePoint]]:
     from tastytrade import DXLinkStreamer
     from tastytrade.dxfeed import Greeks, Quote
@@ -1894,7 +1902,18 @@ async def collect_scan_market_data(
                 preview: list[StrategyCandidate] = []
                 for width in widths:
                     preview.extend(
-                        build_candidates(underlying, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False)
+                        build_candidates(
+                            underlying,
+                            expiration,
+                            dte,
+                            options,
+                            greeks,
+                            {},
+                            width,
+                            target_delta,
+                            require_quotes=False,
+                            allowed_strategies=allowed_strategies,
+                        )
                     )
                 quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
                 failed_stage = "quotes"
@@ -2352,14 +2371,16 @@ def build_candidates(
     width: float,
     target_delta: float,
     require_quotes: bool = True,
+    allowed_strategies: set[StrategyType] | None = None,
 ) -> list[StrategyCandidate]:
+    allowed = allowed_strategies or ALL_STRATEGIES
     calls = sorted([o for o in options if o.option_type == "call"], key=lambda o: o.strike)
     puts = sorted([o for o in options if o.option_type == "put"], key=lambda o: o.strike)
     short_call = nearest(calls, target_delta, greeks)
     short_put = nearest(puts, -target_delta, greeks)
     candidates: list[StrategyCandidate] = []
 
-    if short_put:
+    if StrategyType.PUT_CREDIT_SPREAD in allowed and short_put:
         long_put = find_exact_by_strike([p for p in puts if p.strike < short_put.strike], short_put.strike - width)
         if long_put:
             candidate = StrategyCandidate(
@@ -2375,7 +2396,7 @@ def build_candidates(
             if validate_candidate_structure(candidate, width)[0]:
                 candidates.append(candidate)
 
-    if short_call:
+    if StrategyType.CALL_CREDIT_SPREAD in allowed and short_call:
         long_call = find_exact_by_strike([c for c in calls if c.strike > short_call.strike], short_call.strike + width)
         if long_call:
             candidate = StrategyCandidate(
@@ -2391,7 +2412,7 @@ def build_candidates(
             if validate_candidate_structure(candidate, width)[0]:
                 candidates.append(candidate)
 
-    if short_put and short_call:
+    if StrategyType.IRON_CONDOR in allowed and short_put and short_call:
         long_put = find_exact_by_strike([p for p in puts if p.strike < short_put.strike], short_put.strike - width)
         long_call = find_exact_by_strike([c for c in calls if c.strike > short_call.strike], short_call.strike + width)
         if long_put and long_call and short_put.strike < short_call.strike:
@@ -2525,6 +2546,65 @@ def market_range_buffer(context: MarketContext) -> float:
     return 0.0
 
 
+def context_is_neutral_range_enough(context: MarketContext | None) -> bool:
+    if context is None:
+        return False
+    if context.trend_state == "NEUTRAL":
+        return True
+    if context.trend_state in {"EXTENDED_UP", "EXTENDED_DOWN"}:
+        return False
+    if context.current_price is None or context.support is None or context.resistance is None:
+        return False
+    range_width = context.resistance - context.support
+    if range_width <= 0:
+        return False
+    distance_from_mid = abs(context.current_price - ((context.support + context.resistance) / 2))
+    return distance_from_mid <= range_width * 0.20
+
+
+def allowed_strategies_for_context(
+    context: MarketContext | None,
+    requested_strategy: StrategyType | None = None,
+    ignore_thesis_filter: bool = False,
+) -> set[StrategyType]:
+    if requested_strategy is not None or ignore_thesis_filter or context is None:
+        return {requested_strategy} if requested_strategy is not None else set(ALL_STRATEGIES)
+    if context.trend_state == "BULLISH":
+        allowed = {StrategyType.PUT_CREDIT_SPREAD}
+        if context_is_neutral_range_enough(context):
+            allowed.add(StrategyType.IRON_CONDOR)
+        return allowed
+    if context.trend_state == "EXTENDED_UP":
+        return {StrategyType.PUT_CREDIT_SPREAD}
+    if context.trend_state == "BEARISH":
+        allowed = {StrategyType.CALL_CREDIT_SPREAD}
+        if context_is_neutral_range_enough(context):
+            allowed.add(StrategyType.IRON_CONDOR)
+        return allowed
+    if context.trend_state == "EXTENDED_DOWN":
+        return {StrategyType.CALL_CREDIT_SPREAD}
+    if context.trend_state == "NEUTRAL":
+        return set(ALL_STRATEGIES)
+    return set(ALL_STRATEGIES)
+
+
+def thesis_excluded_strategies(allowed: set[StrategyType]) -> set[StrategyType]:
+    return set(ALL_STRATEGIES) - allowed
+
+
+def strategy_names(strategies: set[StrategyType]) -> str:
+    return ", ".join(strategy.value for strategy in sorted(strategies, key=lambda item: item.value)) or "none"
+
+
+def requested_strategy_conflict_reason(strategy: StrategyType | None, context: MarketContext | None) -> str | None:
+    if strategy is None or context is None:
+        return None
+    default_allowed = allowed_strategies_for_context(context)
+    if strategy in default_allowed:
+        return None
+    return f"Requested strategy conflicts with {context.trend_state.lower()} thesis."
+
+
 def market_context_tags(candidate: StrategyCandidate, context: MarketContext | None) -> list[str]:
     if context is None:
         return []
@@ -2606,6 +2686,16 @@ def parse_widths(width_arg: str) -> tuple[bool, list[float]]:
     if width <= 0:
         raise argparse.ArgumentTypeError("--width must be greater than zero")
     return False, [width]
+
+
+def parse_strategy(strategy: str | None) -> StrategyType | None:
+    if not strategy:
+        return None
+    try:
+        return StrategyType(strategy)
+    except ValueError as exc:
+        choices = ", ".join(item.value for item in StrategyType)
+        raise argparse.ArgumentTypeError(f"--strategy must be one of: {choices}") from exc
 
 
 def select_auto_width_candidates(
@@ -2915,6 +3005,14 @@ def best_candidate_reason(result: SymbolScanResult | None) -> str:
     return " / ".join(reasons) if reasons else "clean"
 
 
+def best_setup_actionability_line(result: SymbolScanResult | None, actionable: bool) -> str:
+    if not result or not result.candidate:
+        return "Best setup status: none"
+    if actionable:
+        return "Actionable because: risk fits, live data, fill clean, thesis compatible"
+    return f"Non-actionable because: {best_candidate_reason(result)}"
+
+
 def scored_entry_quality(
     candidate: StrategyCandidate,
     decision: RiskDecision,
@@ -3024,6 +3122,8 @@ def main_no_trade_reason(results: list[SymbolScanResult]) -> str:
         return "trade passed"
     if any(result.candidate for result in results):
         return "no clean actionable setup passed"
+    if any("no thesis-compatible setup passed" in result.note for result in results):
+        return "no thesis-compatible setup passed"
     if any(result.status == "PASS-BUT-SKINNY" for result in results):
         return "only thin premium passed"
     counts: dict[str, int] = {}
@@ -3215,6 +3315,8 @@ async def evaluate_symbol_scan(
     require_live_data: bool = False,
     allow_fallback_actionable: bool = False,
     market_metric: Any | None = None,
+    requested_strategy: StrategyType | None = None,
+    ignore_thesis_filter: bool = False,
 ) -> SymbolScanResult:
     from tastytrade.instruments import get_option_chain
 
@@ -3241,6 +3343,7 @@ async def evaluate_symbol_scan(
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
     market_context = await collect_market_context(session, symbol, expiration, market_metric)
+    allowed_strategies = allowed_strategies_for_context(market_context, requested_strategy, ignore_thesis_filter)
     options = normalize_chain(chain, expiration)
     if not options:
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="no option contracts", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
@@ -3277,6 +3380,7 @@ async def evaluate_symbol_scan(
             greeks_timeout,
             quote_timeout,
             data_status,
+            allowed_strategies,
         )
     if not greeks:
         return SymbolScanResult(symbol=symbol, status="NO-TRADE", note="[NO-DATA] no greeks", ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
@@ -3284,7 +3388,20 @@ async def evaluate_symbol_scan(
     if market_data:
         preview: list[StrategyCandidate] = []
         for width in widths:
-            preview.extend(build_candidates(symbol, expiration, dte, options, greeks, {}, width, target_delta, require_quotes=False))
+            preview.extend(
+                build_candidates(
+                    symbol,
+                    expiration,
+                    dte,
+                    options,
+                    greeks,
+                    {},
+                    width,
+                    target_delta,
+                    require_quotes=False,
+                    allowed_strategies=allowed_strategies,
+                )
+            )
         quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
         missing_candidate_greeks = [
             streamer_symbol
@@ -3299,7 +3416,19 @@ async def evaluate_symbol_scan(
 
     all_candidates: list[StrategyCandidate] = []
     for width in widths:
-        all_candidates.extend(build_candidates(symbol, expiration, dte, options, greeks, quotes, width, target_delta))
+        all_candidates.extend(
+            build_candidates(
+                symbol,
+                expiration,
+                dte,
+                options,
+                greeks,
+                quotes,
+                width,
+                target_delta,
+                allowed_strategies=allowed_strategies,
+            )
+        )
     if cache:
         all_candidates = [
             annotate_candidate_market_data(candidate, cache, max_quote_age_seconds, max_greek_age_seconds)
@@ -3314,6 +3443,9 @@ async def evaluate_symbol_scan(
         candidate, quality, decision = best
         status = watchlist_status(candidate, quality, decision)
         notes = compact_tags(candidate, quality, decision)
+        conflict_reason = requested_strategy_conflict_reason(requested_strategy, market_context)
+        if conflict_reason:
+            notes.append(conflict_reason)
         return SymbolScanResult(
             symbol=symbol,
             status=status,
@@ -3346,7 +3478,14 @@ async def evaluate_symbol_scan(
     no_market_data = data_status and (
         not data_status.dxlink_quotes_available or not data_status.dxlink_greeks_available
     )
-    note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
+    if not all_candidates and allowed_strategies:
+        excluded = thesis_excluded_strategies(allowed_strategies)
+        note = (
+            f"no thesis-compatible setup passed; allowed strategies: {strategy_names(allowed_strategies)}"
+            f"; excluded: {strategy_names(excluded)}"
+        )
+    else:
+        note = "[NO-DATA] no usable market data" if no_market_data else "smallest spread exceeds risk"
     return SymbolScanResult(symbol=symbol, status="NO-TRADE", note=note, ivr=ivr, target_dte=target_dte, expiration_cycle=selected_expiration.cycle, market_context=market_context)
 
 
@@ -3562,10 +3701,14 @@ def candidate_explanation_lines(
     if decision.reasons:
         passed = [item for item in passed if item != "risk"]
     warnings = context.warnings + [tag for tag in quality.liquidity_tags if tag in {"[TREND-RISK]", "[RANGE-RISK]", "[EARNINGS-RISK]", "[CATALYST-UNKNOWN]"}]
+    allowed = allowed_strategies_for_context(context)
+    excluded = thesis_excluded_strategies(allowed)
     compact = [
         "",
-        "Thesis:",
+        "Market thesis:",
         f"Trend: {context.trend_state}",
+        f"Allowed strategies: {strategy_names(allowed)}",
+        f"Excluded: {strategy_names(excluded)}",
         f"Preferred structure: {preferred_structure(context)}",
         f"Warning: {compact_market_warning(candidate, quality)}",
         "",
@@ -3693,6 +3836,8 @@ def print_watchlist_results(
     strict_liquidity: bool = False,
     allow_fallback_actionable: bool = False,
     verbose_explain: bool = False,
+    total_symbols_scanned: int | None = None,
+    scan_timestamp: datetime | None = None,
 ) -> None:
     console.print(Panel(title, title="Watchlist Scan", border_style="cyan", box=box.ROUNDED))
     counts = {status: 0 for status in ["PASS", "PASS-BUT-SKINNY", "PASS-BUT-CONFIRM", "PORTFOLIO-BLOCK", "SETUP-BLOCK", "NO-TRADE"]}
@@ -3755,6 +3900,7 @@ def print_watchlist_results(
     best_rejected = best_rejected_candidate_setup(results) if not actionable and not best_candidate else None
     existing_position_block = best_existing_position_blocked_setup(results)
     portfolio_allowed = best_candidate if best_candidate and best_candidate.status == "PORTFOLIO-BLOCK" else None
+    best_setup_for_status = actionable or best_candidate or best_rejected
     skipped_liquidity = sum(
         1
         for result in results
@@ -3762,7 +3908,12 @@ def print_watchlist_results(
         and any(tag in result.note for tag in ["[ILLIQUID]", "[BAD-FILL]"])
     )
     skipped_ivr = sum(1 for result in results if result.status == "NO-TRADE" and any(tag in result.note for tag in ["[LOW-IVR]", "[NO-IVR]"]))
+    skipped_thesis = sum(1 for result in results if "no thesis-compatible setup passed" in result.note)
+    scan_time = scan_timestamp or datetime.now().astimezone()
     footer_lines = [
+        f"Watchlist: {title}",
+        f"Total symbols scanned: {total_symbols_scanned if total_symbols_scanned is not None else len(results)}",
+        f"Timestamp: {scan_time.isoformat(timespec='seconds')}",
         (
             f"Best setup blocked by existing position: {existing_position_block.symbol} {existing_position_block.strategy}"
             if existing_position_block
@@ -3786,8 +3937,11 @@ def print_watchlist_results(
         ),
         f"Reason: {best_candidate_reason(best_candidate)}" if best_candidate and not actionable else "",
         f"Reason: {best_candidate_reason(best_rejected)}" if best_rejected else "",
+        f"Best setup status: {'actionable' if actionable else 'non-actionable' if best_setup_for_status else 'none'}",
+        best_setup_actionability_line(best_setup_for_status, bool(actionable)),
         f"Main reason no trade passed: {main_no_trade_reason(results)}" if not best_candidate else "",
         f"Skipped due to IVR: {skipped_ivr}",
+        f"Skipped due to thesis: {skipped_thesis}",
         f"Skipped due to liquidity: {skipped_liquidity}",
     ]
     footer_lines = [line for line in footer_lines if line]
@@ -4031,6 +4185,7 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
     results: list[SymbolScanResult] = []
     if not machine_output(args):
         console.print(f"[dim]{limit_message}[/dim]")
+    scan_timestamp = datetime.now().astimezone()
     market_metrics = await collect_market_metrics(session, symbols)
     ivrs = ivrs_from_metrics(symbols, market_metrics)
     if all(value is None for value in ivrs.values()):
@@ -4095,6 +4250,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                             require_live_data=getattr(args, "require_live_data", False),
                             allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
                             market_metric=market_metrics.get(symbol.upper()),
+                            requested_strategy=parse_strategy(getattr(args, "strategy", None)),
+                            ignore_thesis_filter=getattr(args, "ignore_thesis_filter", False),
                         )
                     )
         except Exception as exc:
@@ -4123,6 +4280,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                         require_live_data=getattr(args, "require_live_data", False),
                         allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
                         market_metric=market_metrics.get(symbol.upper()),
+                        requested_strategy=parse_strategy(getattr(args, "strategy", None)),
+                        ignore_thesis_filter=getattr(args, "ignore_thesis_filter", False),
                     )
                 )
     else:
@@ -4147,6 +4306,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
                     require_live_data=getattr(args, "require_live_data", False),
                     allow_fallback_actionable=getattr(args, "allow_fallback_actionable", False),
                     market_metric=market_metrics.get(symbol.upper()),
+                    requested_strategy=parse_strategy(getattr(args, "strategy", None)),
+                    ignore_thesis_filter=getattr(args, "ignore_thesis_filter", False),
                 )
             )
     if market_data:
@@ -4171,6 +4332,8 @@ async def scan_watchlist(args: argparse.Namespace) -> None:
         args.strict_liquidity,
         getattr(args, "allow_fallback_actionable", False),
         getattr(args, "explain", False) or getattr(args, "explain_all", False),
+        len(symbols),
+        scan_timestamp,
     )
 
 
@@ -4202,6 +4365,12 @@ async def scan(args: argparse.Namespace) -> None:
     expiration = selected_expiration.expiration
     dte = selected_expiration.dte
     market_context = await collect_market_context(session, args.symbol.upper(), expiration, symbol_metrics.get(args.symbol.upper()))
+    requested_strategy = parse_strategy(getattr(args, "strategy", None))
+    allowed_strategies = allowed_strategies_for_context(
+        market_context,
+        requested_strategy,
+        getattr(args, "ignore_thesis_filter", False),
+    )
     options = normalize_chain(chain, expiration)
     if not options:
         if machine_output(args):
@@ -4237,7 +4406,16 @@ async def scan(args: argparse.Namespace) -> None:
     for width in widths:
         preview.extend(
             build_candidates(
-                args.symbol.upper(), expiration, dte, options, greeks, {}, width, args.target_delta, require_quotes=False
+                args.symbol.upper(),
+                expiration,
+                dte,
+                options,
+                greeks,
+                {},
+                width,
+                args.target_delta,
+                require_quotes=False,
+                allowed_strategies=allowed_strategies,
             )
         )
     quote_symbols = sorted({leg.streamer_symbol for candidate in preview for leg in candidate.legs})
@@ -4251,7 +4429,17 @@ async def scan(args: argparse.Namespace) -> None:
     candidates = []
     for width in widths:
         candidates.extend(
-            build_candidates(args.symbol.upper(), expiration, dte, options, greeks, quotes, width, args.target_delta)
+            build_candidates(
+                args.symbol.upper(),
+                expiration,
+                dte,
+                options,
+                greeks,
+                quotes,
+                width,
+                args.target_delta,
+                allowed_strategies=allowed_strategies,
+            )
         )
     candidates = [mark_candidate_live_dxlink(candidate) for candidate in candidates]
     # Single-symbol scans show IVR context but do not pre-filter out candidates.
@@ -4293,6 +4481,22 @@ async def scan(args: argparse.Namespace) -> None:
     else:
         max_trade_risk = state.net_liq * settings.max_trade_risk_pct
     console.print(Panel(account_line, title="Account Checklist", border_style="blue", box=box.ROUNDED))
+    if market_context:
+        excluded = thesis_excluded_strategies(allowed_strategies)
+        console.print(
+            Panel(
+                "\n".join(
+                    [
+                        f"Trend: {market_context.trend_state}",
+                        f"Allowed strategies: {strategy_names(allowed_strategies)}",
+                        f"Excluded: {strategy_names(excluded)}",
+                    ]
+                ),
+                title="Market Thesis",
+                border_style="cyan",
+                box=box.ROUNDED,
+            )
+        )
     if candidates:
         print_candidate_panels(
             candidates,
@@ -4306,6 +4510,8 @@ async def scan(args: argparse.Namespace) -> None:
             getattr(args, "explain", False) or getattr(args, "explain_all", False),
         )
     if not candidates:
+        if market_context:
+            console.print(Panel("No clean actionable setup passed.\nReason: no thesis-compatible setup passed.", border_style="yellow"))
         print_no_trade(auto_width, max_trade_risk, smallest_candidate, settings)
 
 
@@ -5513,6 +5719,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
     scan_p.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
     scan_p.add_argument("--target-delta", type=float, default=0.20)
+    scan_p.add_argument("--strategy", choices=[item.value for item in StrategyType])
+    scan_p.add_argument("--ignore-thesis-filter", action="store_true")
     scan_p.add_argument("--min-ivr", type=float, default=default_min_ivr)
     scan_p.add_argument("--preferred-ivr", type=float, default=default_preferred_ivr)
     scan_p.add_argument("--show-ivr", action="store_true")
@@ -5545,6 +5753,8 @@ def build_parser() -> argparse.ArgumentParser:
     ticket_p.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
     ticket_p.add_argument("--width", default="auto")
     ticket_p.add_argument("--target-delta", type=float, default=0.20)
+    ticket_p.add_argument("--strategy", choices=[item.value for item in StrategyType])
+    ticket_p.add_argument("--ignore-thesis-filter", action="store_true")
     ticket_p.add_argument("--greeks-timeout", type=float, default=8)
     ticket_p.add_argument("--quote-timeout", type=float, default=5)
     ticket_p.add_argument("--account")
@@ -5580,6 +5790,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--expiration-cycle", choices=["monthly", "weekly", "any"], default="monthly")
     watch_scan.add_argument("--width", default="auto", help="Spread width as a number, or 'auto' to test 1, 2, 3, 5")
     watch_scan.add_argument("--target-delta", type=float, default=0.20)
+    watch_scan.add_argument("--strategy", choices=[item.value for item in StrategyType])
+    watch_scan.add_argument("--ignore-thesis-filter", action="store_true")
     watch_scan.add_argument("--min-ivr", type=float, default=default_min_ivr)
     watch_scan.add_argument("--preferred-ivr", type=float, default=default_preferred_ivr)
     watch_scan.add_argument("--show-ivr", action="store_true")
