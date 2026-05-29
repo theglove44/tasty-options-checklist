@@ -2711,6 +2711,86 @@ def test_manual_adjustment_pnl_repair_updates_lifecycle_pnl(tmp_path, monkeypatc
     assert "[ADJUSTMENT-PNL-UNKNOWN]" not in row.tags
 
 
+def test_split_closed_unknown_and_open_same_expiration_is_repaired(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    old_trade = replace(
+        journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8)),
+        status="CLOSED",
+        closed_at="2026-05-12T14:30:00+00:00",
+        realised_pnl=None,
+        realised_pnl_source="UNKNOWN",
+        net_closing_cashflow=None,
+        exit_credit=None,
+        exit_debit=None,
+    )
+    current = gm_iron_condor(put_short=72, put_long=70, put_avg=(0.80, 0.35))
+    journal_db.upsert_trade(old_trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [current], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    repaired = journal_db.get_trade(old_trade.trade_id, db_path)
+    current_row = journal_db.get_trade(journal_trade_from_strategy(current, "acct", date.today()).trade_id, db_path)
+    events = journal_db.list_trade_events(old_trade.trade_id, db_path)
+
+    assert repaired.status == "ADJUSTED"
+    assert "[ADJ-PNL-UNKNOWN]" in repaired.tags
+    assert "possible adjustment/roll linked to open trade" in repaired.notes
+    assert current_row is not None
+    assert current_row.status == "OPEN"
+    assert events[0].event_type == "POSSIBLE_ADJUSTMENT"
+    assert events[0].linked_trade_id == current_row.trade_id
+    assert journal_live_pnl_text(repaired, {}) != "UNKNOWN [NO CLOSE FILL]"
+
+
+def test_split_repair_does_not_merge_different_expiration(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    old_trade = replace(journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8)), status="CLOSED", closed_at="2026-05-12", realised_pnl=None, realised_pnl_source="UNKNOWN")
+    new_strategy = gm_iron_condor()
+    new_strategy = new_strategy.model_copy(update={"expiration": date(2026, 7, 17), "legs": [leg.model_copy(update={"expiration": date(2026, 7, 17)}) for leg in new_strategy.legs]})
+    journal_db.upsert_trade(old_trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [new_strategy], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    row = journal_db.get_trade(old_trade.trade_id, db_path)
+
+    assert row.status == "CLOSED"
+    assert "[POSSIBLE-ADJUSTMENT]" not in row.tags
+    assert not journal_db.list_trade_events(old_trade.trade_id, db_path)
+
+
+def test_split_repair_same_expiration_unrelated_family_goes_review(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    old_trade = replace(journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8)), status="CLOSED", closed_at="2026-05-12", realised_pnl=None, realised_pnl_source="UNKNOWN")
+    long_call = group_open_strategies([PositionLeg(symbol="GM   260619C00090000", streamer_symbol=".GMC90", underlying="GM", expiration=date(2026, 6, 19), option_type="call", strike=90, quantity=1, average_open_price=0.40)])[0]
+    journal_db.upsert_trade(old_trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [long_call], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    row = journal_db.get_trade(old_trade.trade_id, db_path)
+    events = journal_db.list_trade_events(old_trade.trade_id, db_path)
+
+    assert row.status == "REVIEW"
+    assert "[POSSIBLE-ADJUSTMENT]" in row.tags
+    assert events[0].event_type == "POSSIBLE_ADJUSTMENT"
+
+
+def test_debug_adjustments_prints_split_lifecycle_repair_decision(monkeypatch, tmp_path, capsys):
+    db_path = tmp_path / "journal.sqlite3"
+    old_trade = replace(journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8)), status="CLOSED", closed_at="2026-05-12", realised_pnl=None, realised_pnl_source="UNKNOWN")
+    current = gm_iron_condor(put_short=72, put_long=70, put_avg=(0.80, 0.35))
+    journal_db.upsert_trade(old_trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [current], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=True)))
+    output = capsys.readouterr().out
+
+    assert "Split lifecycle repair candidates: 1" in output
+    assert f"old_trade_id {old_trade.trade_id}" in output
+    assert "new_trade_id" in output
+    assert "decision MERGED_ADJUSTMENT" in output
+    assert "reason same symbol/expiration" in output
+
+
 def test_sync_journal_retries_closed_unknown_trades(monkeypatch, tmp_path):
     db_path = tmp_path / "journal.sqlite3"
     trade = replace(closed_unknown_long_call_trade(), source_account=None)

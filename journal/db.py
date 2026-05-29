@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS trade_events (
     legs_opened TEXT DEFAULT '[]',
     realised_pnl REAL,
     net_cashflow REAL,
+    linked_trade_id TEXT,
     notes TEXT DEFAULT ''
 )
 """
@@ -96,6 +97,20 @@ MIGRATIONS: dict[str, str] = {
     "underlying_price_exit": "ALTER TABLE trades ADD COLUMN underlying_price_exit REAL",
     "ivr_entry": "ALTER TABLE trades ADD COLUMN ivr_entry REAL",
     "legs_json": "ALTER TABLE trades ADD COLUMN legs_json TEXT DEFAULT '[]'",
+}
+
+
+EVENT_MIGRATIONS: dict[str, str] = {
+    "event_id": "ALTER TABLE trade_events ADD COLUMN event_id INTEGER",
+    "trade_id": "ALTER TABLE trade_events ADD COLUMN trade_id TEXT",
+    "timestamp": "ALTER TABLE trade_events ADD COLUMN timestamp TEXT",
+    "event_type": "ALTER TABLE trade_events ADD COLUMN event_type TEXT",
+    "legs_closed": "ALTER TABLE trade_events ADD COLUMN legs_closed TEXT DEFAULT '[]'",
+    "legs_opened": "ALTER TABLE trade_events ADD COLUMN legs_opened TEXT DEFAULT '[]'",
+    "realised_pnl": "ALTER TABLE trade_events ADD COLUMN realised_pnl REAL",
+    "net_cashflow": "ALTER TABLE trade_events ADD COLUMN net_cashflow REAL",
+    "linked_trade_id": "ALTER TABLE trade_events ADD COLUMN linked_trade_id TEXT",
+    "notes": "ALTER TABLE trade_events ADD COLUMN notes TEXT DEFAULT ''",
 }
 
 
@@ -159,6 +174,10 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         existing = {row["name"] for row in rows}
         for column, statement in MIGRATIONS.items():
             if column not in existing:
+                conn.execute(statement)
+        event_existing = {row["name"] for row in conn.execute("PRAGMA table_info(trade_events)").fetchall()}
+        for column, statement in EVENT_MIGRATIONS.items():
+            if column not in event_existing:
                 conn.execute(statement)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_trade_id ON trades(trade_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status)")

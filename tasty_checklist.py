@@ -4616,14 +4616,25 @@ def compatible_lifecycle_trade(trade: JournalTrade, strategy: OpenStrategy) -> b
         return False
     if trade.status not in {"OPEN", "ADJUSTED", "REVIEW"}:
         return False
-    if trade.strategy_type == strategy.strategy:
+    return compatible_strategy_family(trade.strategy_type, strategy.strategy)
+
+
+def compatible_strategy_family(old_strategy: str, new_strategy: str) -> bool:
+    if old_strategy == new_strategy:
         return True
     compatible = {
         "iron-condor": {"put-credit-spread", "call-credit-spread", "unknown-complex"},
         "put-credit-spread": {"iron-condor", "unknown-complex"},
         "call-credit-spread": {"iron-condor", "unknown-complex"},
     }
-    return strategy.strategy in compatible.get(trade.strategy_type, set())
+    return new_strategy in compatible.get(old_strategy, set())
+
+
+def related_strategy_family(old_strategy: str, new_strategy: str) -> bool:
+    if compatible_strategy_family(old_strategy, new_strategy):
+        return True
+    defined_risk = {"iron-condor", "put-credit-spread", "call-credit-spread", "unknown-complex"}
+    return old_strategy in defined_risk and new_strategy in defined_risk
 
 
 def adjustment_classification(trade: JournalTrade, strategy: OpenStrategy) -> tuple[str, str]:
@@ -4832,6 +4843,10 @@ def journal_exit_text(trade: JournalTrade) -> str:
 
 
 def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLivePnl]) -> str:
+    if trade.status == "REVIEW" and "[POSSIBLE-ADJUSTMENT]" in trade.tags:
+        return "adjustment P/L unknown / linked current open trade [POSSIBLE-ADJUSTMENT]"
+    if trade.status == "ADJUSTED" and "[ADJ-PNL-UNKNOWN]" in trade.tags:
+        return "adjustment P/L unknown / linked current open trade [ADJ-PNL-UNKNOWN]"
     if trade.status not in {"OPEN", "ADJUSTED", "REVIEW"}:
         if trade.realised_pnl is None:
             return "UNKNOWN [NO CLOSE FILL]"
@@ -4855,7 +4870,7 @@ def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLiveP
     if row.pnl is None:
         return "UNKNOWN [NO LIVE MARK]"
     if trade.status == "ADJUSTED":
-        if "[ADJUSTMENT-PNL-UNKNOWN]" in trade.tags:
+        if "[ADJUSTMENT-PNL-UNKNOWN]" in trade.tags or "[ADJ-PNL-UNKNOWN]" in trade.tags:
             return f"LIVE {format_money(row.pnl)} / adjustment P/L unknown [ADJUSTMENT-PNL-UNKNOWN]"
         lifecycle = round((trade.realised_pnl or 0.0) + row.pnl, 2)
         return f"{format_money(lifecycle)} lifecycle ({format_money(trade.realised_pnl)} adj, {format_money(row.pnl)} live)"
@@ -5318,6 +5333,133 @@ def debug_adjustment_block(
     )
 
 
+def closed_unknown_exit_missing(trade: JournalTrade) -> bool:
+    return (
+        trade.status == "CLOSED"
+        and trade.realised_pnl is None
+        and trade.net_closing_cashflow is None
+        and trade.exit_credit is None
+        and trade.exit_debit is None
+        and (trade.realised_pnl_source in {None, "", "UNKNOWN"})
+    )
+
+
+def split_lifecycle_decision(old_trade: JournalTrade, new_trade: JournalTrade) -> tuple[str, str]:
+    if old_trade.symbol.upper() != new_trade.symbol.upper():
+        return "NOT_RELATED", "different symbols"
+    if old_trade.expiration != new_trade.expiration:
+        return "NOT_RELATED", "different expirations"
+    if new_trade.status not in {"OPEN", "ADJUSTED"}:
+        return "NOT_RELATED", "candidate current trade is not open"
+    old_opened = parse_opened_at(old_trade.opened_at)
+    new_opened = parse_opened_at(new_trade.opened_at)
+    if old_opened and new_opened and new_opened < old_opened:
+        return "NOT_RELATED", "current trade opened before old lifecycle"
+    if not related_strategy_family(old_trade.strategy_type, new_trade.strategy_type):
+        return "REVIEW_POSSIBLE_ADJUSTMENT", "same symbol and expiration but strategy family is not safely compatible"
+    old_legs = parse_journal_legs(old_trade)
+    new_legs = parse_journal_legs(new_trade)
+    retained = matching_legs(old_legs, new_legs)
+    if retained:
+        if compatible_strategy_family(old_trade.strategy_type, new_trade.strategy_type):
+            return "MERGED_ADJUSTMENT", "same symbol/expiration with retained legs and compatible strategy family"
+        return "REVIEW_POSSIBLE_ADJUSTMENT", "same symbol/expiration with retained legs but strategy family needs review"
+    if old_trade.closed_at and not closed_unknown_exit_missing(old_trade):
+        return "NOT_RELATED", "old trade has reconciled close data"
+    return "REVIEW_POSSIBLE_ADJUSTMENT", "same symbol/expiration closed unknown with related open structure but no retained legs"
+
+
+def debug_split_lifecycle_block(old_trade: JournalTrade, new_trade: JournalTrade, decision: str, reason: str) -> str:
+    old_legs = parse_journal_legs(old_trade)
+    new_legs = parse_journal_legs(new_trade)
+    changed = disappeared_legs(old_legs, new_legs) + replacement_legs(old_legs, new_legs)
+    return "\n".join(
+        [
+            f"old_trade_id {old_trade.trade_id}",
+            f"new_trade_id {new_trade.trade_id}",
+            f"symbol {old_trade.symbol}",
+            f"old expiration {old_trade.expiration}",
+            f"new expiration {new_trade.expiration}",
+            f"old legs {legs_payload(old_legs)}",
+            f"new legs {legs_payload(new_legs)}",
+            f"matching legs {legs_payload(matching_legs(old_legs, new_legs))}",
+            f"changed legs {legs_payload(changed)}",
+            f"decision {decision}",
+            f"reason {reason}",
+        ]
+    )
+
+
+def repair_split_lifecycle_candidates(source_account: str | None, timestamp: str, debug: bool = False) -> tuple[int, list[str]]:
+    trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    old_trades = [
+        trade
+        for trade in trades
+        if closed_unknown_exit_missing(trade) and (not source_account or trade.source_account in {None, source_account})
+    ]
+    new_trades = [
+        trade
+        for trade in trades
+        if trade.status in {"OPEN", "ADJUSTED"} and (not source_account or trade.source_account in {None, source_account})
+    ]
+    debug_blocks: list[str] = []
+    repaired = 0
+    for old_trade in old_trades:
+        candidates = [
+            new_trade
+            for new_trade in new_trades
+            if new_trade.trade_id != old_trade.trade_id
+            and new_trade.symbol.upper() == old_trade.symbol.upper()
+        ]
+        if not candidates:
+            continue
+        best: tuple[int, JournalTrade, str, str] | None = None
+        for new_trade in candidates:
+            decision, reason = split_lifecycle_decision(old_trade, new_trade)
+            if debug:
+                debug_blocks.append(debug_split_lifecycle_block(old_trade, new_trade, decision, reason))
+            rank = {"MERGED_ADJUSTMENT": 0, "REVIEW_POSSIBLE_ADJUSTMENT": 1, "NOT_RELATED": 2}[decision]
+            if best is None or rank < best[0]:
+                best = (rank, new_trade, decision, reason)
+        if best is None or best[2] == "NOT_RELATED":
+            continue
+        _, new_trade, decision, reason = best
+        event_exists = any(
+            event.linked_trade_id == new_trade.trade_id and event.event_type == "POSSIBLE_ADJUSTMENT"
+            for event in journal_db.list_trade_events(old_trade.trade_id, DB_PATH)
+        )
+        if not event_exists:
+            journal_db.add_trade_event(
+                TradeEvent(
+                    event_id=None,
+                    trade_id=old_trade.trade_id,
+                    timestamp=timestamp,
+                    event_type="POSSIBLE_ADJUSTMENT",
+                    legs_closed=old_trade.legs_json,
+                    legs_opened=new_trade.legs_json,
+                    linked_trade_id=new_trade.trade_id,
+                    notes=f"possible adjustment/roll linked to open trade {new_trade.trade_id}",
+                ),
+                DB_PATH,
+            )
+        status = "ADJUSTED" if decision == "MERGED_ADJUSTMENT" else "REVIEW"
+        tag = "[ADJ-PNL-UNKNOWN]" if status == "ADJUSTED" else "[POSSIBLE-ADJUSTMENT]"
+        journal_db.upsert_trade(
+            replace(
+                old_trade,
+                status=status,
+                closed_at=None if status == "ADJUSTED" else old_trade.closed_at,
+                tags=append_tag(old_trade.tags, tag),
+                notes=append_note(old_trade.notes, f"possible adjustment/roll linked to open trade {new_trade.trade_id}"),
+            ),
+            DB_PATH,
+        )
+        repaired += 1
+    if debug:
+        debug_blocks.insert(0, f"Split lifecycle repair candidates: {len(debug_blocks)}")
+    return repaired, debug_blocks
+
+
 def trade_with_adjusted_strategy(
     trade: JournalTrade,
     strategy: OpenStrategy,
@@ -5420,7 +5562,13 @@ async def reconcile_missing_journal_trades(
     closed_at: str,
     debug: bool = False,
 ) -> tuple[int, int]:
-    missing = [trade for trade in journal_db.open_trades(source_account, DB_PATH) if trade.trade_id not in active_ids]
+    missing = [
+        trade
+        for trade in journal_db.open_trades(source_account, DB_PATH)
+        if trade.trade_id not in active_ids
+        and "[POSSIBLE-ADJUSTMENT]" not in trade.tags
+        and "[ADJ-PNL-UNKNOWN]" not in trade.tags
+    ]
     if not missing:
         return 0, 0
     fills = await fetch_recent_closing_fills(session, account, missing, debug)
@@ -5498,6 +5646,7 @@ async def sync_journal(args: argparse.Namespace) -> None:
     reconciled, unknown_closed = await reconcile_missing_journal_trades(
         session, account, active_ids, source_account, closed_at, debug_fills
     )
+    split_repaired, split_debug_blocks = repair_split_lifecycle_candidates(source_account, closed_at, debug_adjustments)
     repaired, repair_unknown = await repair_closed_unknown_journal_trades(
         session, account, source_account, closed_at, debug_fills
     )
@@ -5506,6 +5655,7 @@ async def sync_journal(args: argparse.Namespace) -> None:
         f"rows created/updated {imported}",
         f"adjusted lifecycles {adjusted}",
         f"review lifecycles {review}",
+        f"split lifecycle repairs {split_repaired}",
         f"closed trades reconciled {reconciled}",
         f"closed trades unknown {unknown_closed}",
         f"closed unknown repairs {repaired}",
@@ -5516,6 +5666,8 @@ async def sync_journal(args: argparse.Namespace) -> None:
     console.print(Panel("\n".join(lines), title="Journal Sync", border_style="cyan", box=box.ROUNDED))
     if debug_adjustments and debug_adjustment_blocks:
         console.print(Panel("\n\n".join(debug_adjustment_blocks), title="Adjustment Debug", border_style="blue", box=box.ROUNDED))
+    if debug_adjustments and split_debug_blocks:
+        console.print(Panel("\n\n".join(split_debug_blocks), title="Split Lifecycle Repair Debug", border_style="blue", box=box.ROUNDED))
 
 
 def manual_exit_cashflow(trade: JournalTrade, exit_price: float | None, exit_cashflow: float | None) -> float:

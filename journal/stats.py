@@ -92,9 +92,15 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
             holds.append((closed_at - opened).days)
     captures = [capture for trade in closed if (capture := premium_capture(trade)) is not None]
     debit_returns = [ret for trade in closed if (ret := return_on_debit(trade)) is not None]
+    linked_adjustment_tags = ("[POSSIBLE-ADJUSTMENT]", "[ADJ-PNL-UNKNOWN]")
     return StatBlock(
         trades=len(trades),
-        open_trades=sum(1 for trade in trades if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}),
+        open_trades=sum(
+            1
+            for trade in trades
+            if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}
+            and not any(tag in trade.tags for tag in linked_adjustment_tags)
+        ),
         closed_trades=sum(1 for trade in trades if trade.status in {"CLOSED", "EXPIRED"}),
         win_rate=(len(winners) / len(pnls)) if pnls else None,
         total_realised_pnl=sum(pnls),

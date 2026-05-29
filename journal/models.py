@@ -48,6 +48,7 @@ class TradeEvent:
     legs_opened: str = "[]"
     realised_pnl: float | None = None
     net_cashflow: float | None = None
+    linked_trade_id: str | None = None
     notes: str = ""
 
 
@@ -95,5 +96,6 @@ TRADE_EVENT_COLUMNS = [
     "legs_opened",
     "realised_pnl",
     "net_cashflow",
+    "linked_trade_id",
     "notes",
 ]
