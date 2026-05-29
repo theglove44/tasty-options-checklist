@@ -54,6 +54,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` marks missing open trades closed for the selected source account only when no related adjusted structure is retained.
 - Sync output warns that closed order import is best-effort and unknown exits stay `NULL`.
 - Open journal rows can show live P/L when matching live strategy and quotes are available.
+- Journal summaries include adjusted lifecycle count. Linked split-repair parent rows show current linked structure, current risk, live P/L when available, and unknown lifecycle P/L instead of plain closed-unknown text.
 - Single-leg long calls/puts are debit trades. Their max risk is debit paid times contract multiplier and live return is calculated against debit paid.
 - Short single options and unknown complex groups are stored for review when risk cannot be safely defined.
 - Stats include win rate, realised P/L, expectancy, premium capture for credit trades, return on debit for debit trades, hold days, and group tables.

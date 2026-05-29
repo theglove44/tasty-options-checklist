@@ -11,6 +11,7 @@ from .models import JournalTrade
 class StatBlock:
     trades: int = 0
     open_trades: int = 0
+    adjusted_trades: int = 0
     closed_trades: int = 0
     win_rate: float | None = None
     total_realised_pnl: float = 0.0
@@ -93,6 +94,11 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
     captures = [capture for trade in closed if (capture := premium_capture(trade)) is not None]
     debit_returns = [ret for trade in closed if (ret := return_on_debit(trade)) is not None]
     linked_adjustment_tags = ("[POSSIBLE-ADJUSTMENT]", "[ADJ-PNL-UNKNOWN]")
+    adjusted = [
+        trade
+        for trade in trades
+        if trade.status == "ADJUSTED" or "[POSSIBLE-ADJUSTMENT]" in trade.tags or "[ADJ-PNL-UNKNOWN]" in trade.tags
+    ]
     return StatBlock(
         trades=len(trades),
         open_trades=sum(
@@ -101,6 +107,7 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
             if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}
             and not any(tag in trade.tags for tag in linked_adjustment_tags)
         ),
+        adjusted_trades=len(adjusted),
         closed_trades=sum(1 for trade in trades if trade.status in {"CLOSED", "EXPIRED"}),
         win_rate=(len(winners) / len(pnls)) if pnls else None,
         total_realised_pnl=sum(pnls),

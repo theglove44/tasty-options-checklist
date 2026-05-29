@@ -4842,11 +4842,47 @@ def journal_exit_text(trade: JournalTrade) -> str:
     return ""
 
 
+def linked_adjustment_event(trade: JournalTrade) -> TradeEvent | None:
+    events = [
+        event
+        for event in journal_db.list_trade_events(trade.trade_id, DB_PATH)
+        if event.event_type == "POSSIBLE_ADJUSTMENT" and event.linked_trade_id
+    ]
+    return events[-1] if events else None
+
+
+def linked_current_trade(trade: JournalTrade) -> JournalTrade | None:
+    event = linked_adjustment_event(trade)
+    return journal_db.get_trade(event.linked_trade_id, DB_PATH) if event and event.linked_trade_id else None
+
+
+def journal_current_text(trade: JournalTrade) -> str:
+    linked = linked_current_trade(trade)
+    if linked is None:
+        return ""
+    credit = journal_entry_credit_per_share(linked)
+    debit = journal_entry_debit_per_share(linked)
+    entry = f"linked open credit ${credit:.2f}" if credit is not None else f"linked open debit ${debit:.2f}" if debit is not None else "linked open entry unknown"
+    return f"{entry}\n{linked.trade_id}"
+
+
+def journal_risk_text(trade: JournalTrade) -> str:
+    linked = linked_current_trade(trade)
+    if linked is not None and trade.status in {"ADJUSTED", "REVIEW"}:
+        return f"current {money_or_unknown(linked.max_risk)}"
+    return money_or_unknown(trade.max_risk)
+
+
 def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLivePnl]) -> str:
+    linked = linked_current_trade(trade)
     if trade.status == "REVIEW" and "[POSSIBLE-ADJUSTMENT]" in trade.tags:
-        return "adjustment P/L unknown / linked current open trade [POSSIBLE-ADJUSTMENT]"
+        linked_live = live_rows.get(linked.trade_id) if linked else None
+        live = f"Live P/L {format_money(linked_live.pnl)}\n" if linked_live and linked_live.pnl is not None else ""
+        return f"{live}Adjustment P/L UNKNOWN\nLifecycle P/L UNKNOWN [POSSIBLE-ADJUSTMENT]"
     if trade.status == "ADJUSTED" and "[ADJ-PNL-UNKNOWN]" in trade.tags:
-        return "adjustment P/L unknown / linked current open trade [ADJ-PNL-UNKNOWN]"
+        linked_live = live_rows.get(linked.trade_id) if linked else None
+        live = f"Live P/L {format_money(linked_live.pnl)}\n" if linked_live and linked_live.pnl is not None else ""
+        return f"{live}Adjustment P/L UNKNOWN\nLifecycle P/L UNKNOWN [ADJ-PNL-UNKNOWN]"
     if trade.status not in {"OPEN", "ADJUSTED", "REVIEW"}:
         if trade.realised_pnl is None:
             return "UNKNOWN [NO CLOSE FILL]"
@@ -5835,7 +5871,7 @@ async def show_journal(args: argparse.Namespace) -> None:
             console.print(Panel(f"Live P/L unavailable: {type(exc).__name__}", border_style="yellow", box=box.ROUNDED))
     console.print(
         Panel(
-            f"OPEN {summary.open_trades} | CLOSED {summary.closed_trades} | "
+            f"OPEN {summary.open_trades} | ADJUSTED {summary.adjusted_trades} | CLOSED {summary.closed_trades} | "
             f"WIN RATE {format_percent(summary.win_rate)} | REALISED {format_money(summary.total_realised_pnl)}",
             title="Journal",
             border_style="cyan",
@@ -5849,6 +5885,7 @@ async def show_journal(args: argparse.Namespace) -> None:
     table.add_column("Strategy", no_wrap=True)
     table.add_column("Status", no_wrap=True)
     table.add_column("Entry")
+    table.add_column("Current")
     table.add_column("Exit")
     table.add_column("P/L", justify="right")
     table.add_column("Risk", justify="right", no_wrap=True)
@@ -5863,9 +5900,10 @@ async def show_journal(args: argparse.Namespace) -> None:
                 trade.strategy_type,
                 Text(trade.status, style="green" if trade.status == "OPEN" else "dim"),
                 journal_entry_text(trade),
+                journal_current_text(trade),
                 journal_exit_text(trade),
                 journal_live_pnl_text(trade, live_rows),
-                money_or_unknown(trade.max_risk),
+                journal_risk_text(trade),
             ]
         )
         table.add_row(*row)

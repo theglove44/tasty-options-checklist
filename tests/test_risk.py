@@ -2791,6 +2791,112 @@ def test_debug_adjustments_prints_split_lifecycle_repair_decision(monkeypatch, t
     assert "reason same symbol/expiration" in output
 
 
+def linked_adjusted_parent_and_current(db_path):
+    original = gm_iron_condor()
+    current = gm_iron_condor(put_short=72, put_long=70, put_avg=(0.80, 0.35))
+    parent = replace(
+        journal_trade_from_strategy(original, "acct", date(2026, 5, 8)),
+        status="ADJUSTED",
+        closed_at=None,
+        tags="[ADJ-PNL-UNKNOWN]",
+        realised_pnl=None,
+    )
+    current_trade = journal_trade_from_strategy(current, "acct", date.today())
+    journal_db.upsert_trade(parent, db_path)
+    journal_db.upsert_trade(current_trade, db_path)
+    journal_db.add_trade_event(
+        checklist_module.TradeEvent(
+            None,
+            parent.trade_id,
+            "2026-05-12T14:30:00+00:00",
+            "POSSIBLE_ADJUSTMENT",
+            legs_closed=parent.legs_json,
+            legs_opened=current_trade.legs_json,
+            linked_trade_id=current_trade.trade_id,
+            notes=f"possible adjustment/roll linked to open trade {current_trade.trade_id}",
+        ),
+        db_path,
+    )
+    return parent, current_trade, current
+
+
+def test_journal_header_includes_adjusted_count_and_excludes_unknown_adjustment_from_realised(tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    parent, current_trade, _ = linked_adjusted_parent_and_current(db_path)
+    closed = sample_journal_trade("CLOSED", symbol="GM", strategy="iron-condor", pnl=50.0)
+    journal_db.upsert_trade(closed, db_path)
+
+    block = stat_block(journal_db.list_trades({"limit": 10}, db_path))
+
+    assert block.open_trades == 1
+    assert block.adjusted_trades == 1
+    assert block.closed_trades == 1
+    assert block.total_realised_pnl == 50.0
+    assert parent.realised_pnl is None
+    assert current_trade.status == "OPEN"
+
+
+def test_adjusted_parent_linked_display_labels_current_structure(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    parent, current_trade, current_strategy = linked_adjusted_parent_and_current(db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    live = journal_live_pnl_for_strategy(current_trade, current_strategy, {}, "acct")
+    live = live.model_copy(update={"pnl": -92.0, "pnl_pct": -1.10})
+
+    assert "linked open credit $0.95" in checklist_module.journal_current_text(parent)
+    assert current_trade.trade_id in checklist_module.journal_current_text(parent)
+    assert checklist_module.journal_risk_text(parent) == "current $155"
+    text = journal_live_pnl_text(parent, {current_trade.trade_id: live})
+    assert "Live P/L -$92" in text
+    assert "Adjustment P/L UNKNOWN" in text
+    assert "Lifecycle P/L UNKNOWN [ADJ-PNL-UNKNOWN]" in text
+
+
+def test_current_open_adjusted_structure_still_shows_live_pnl(tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    _, current_trade, current_strategy = linked_adjusted_parent_and_current(db_path)
+    live = journal_live_pnl_for_strategy(current_trade, current_strategy, {}, "acct").model_copy(update={"pnl": -92.0, "pnl_pct": -1.10})
+
+    assert journal_live_pnl_text(current_trade, {current_trade.trade_id: live}) == "-$92 (-110%) live"
+
+
+def test_show_journal_header_and_linked_adjustment_output(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "journal.sqlite3"
+    parent, current_trade, current_strategy = linked_adjusted_parent_and_current(db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    live = journal_live_pnl_for_strategy(current_trade, current_strategy, {}, "acct").model_copy(update={"pnl": -92.0, "pnl_pct": -1.10})
+
+    async def fake_live_rows(args, trades):
+        return {current_trade.trade_id: live}
+
+    monkeypatch.setattr(checklist_module, "live_journal_rows", fake_live_rows)
+
+    asyncio.run(
+        checklist_module.show_journal(
+            SimpleNamespace(
+                open=False,
+                closed=False,
+                symbol="GM",
+                strategy=None,
+                days=None,
+                limit=10,
+                only_winners=False,
+                only_losers=False,
+                account=None,
+                quote_timeout=0,
+                debug_live_pnl=False,
+                show_ids=False,
+                json=False,
+                telegram=False,
+            )
+        )
+    )
+    output = capsys.readouterr().out
+
+    assert "OPEN 1 | ADJUSTED 1 | CLOSED 0" in output
+    assert "ADJUSTED" in output
+
+
 def test_sync_journal_retries_closed_unknown_trades(monkeypatch, tmp_path):
     db_path = tmp_path / "journal.sqlite3"
     trade = replace(closed_unknown_long_call_trade(), source_account=None)
