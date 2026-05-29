@@ -2594,6 +2594,123 @@ def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured
     monkeypatch.setattr(checklist_module, "fetch_recent_closing_fills", fake_fetch_recent_closing_fills)
 
 
+def gm_iron_condor(put_short=70, put_long=67.5, call_short=82.5, call_long=85, put_avg=(0.55, 0.20), call_avg=(0.50, 0.00)):
+    exp = date(2026, 6, 19)
+    legs = [
+        PositionLeg(symbol=f"GM   260619P{int(put_short * 1000):08d}", streamer_symbol=f".GMP{put_short}", underlying="GM", expiration=exp, option_type="put", strike=put_short, quantity=-1, average_open_price=put_avg[0], current_mark=put_avg[0]),
+        PositionLeg(symbol=f"GM   260619P{int(put_long * 1000):08d}", streamer_symbol=f".GMP{put_long}", underlying="GM", expiration=exp, option_type="put", strike=put_long, quantity=1, average_open_price=put_avg[1], current_mark=put_avg[1]),
+        PositionLeg(symbol=f"GM   260619C{int(call_short * 1000):08d}", streamer_symbol=f".GMC{call_short}", underlying="GM", expiration=exp, option_type="call", strike=call_short, quantity=-1, average_open_price=call_avg[0], current_mark=call_avg[0]),
+        PositionLeg(symbol=f"GM   260619C{int(call_long * 1000):08d}", streamer_symbol=f".GMC{call_long}", underlying="GM", expiration=exp, option_type="call", strike=call_long, quantity=1, average_open_price=call_avg[1], current_mark=call_avg[1]),
+    ]
+    return group_open_strategies(legs)[0]
+
+
+def test_sync_journal_rolled_iron_condor_remains_adjusted(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    original = gm_iron_condor()
+    adjusted = gm_iron_condor(put_short=72, put_long=70, put_avg=(0.80, 0.35))
+    trade = journal_trade_from_strategy(original, "acct", date(2026, 5, 8))
+    journal_db.upsert_trade(trade, db_path)
+    fills = [
+        ClosingFill("GM", date(2026, 6, 19), "put", 70, "Buy to Close", 1, 0.35, datetime(2026, 5, 12, 14, 30, tzinfo=timezone.utc)),
+        ClosingFill("GM", date(2026, 6, 19), "put", 67.5, "Sell to Close", 1, 0.10, datetime(2026, 5, 12, 14, 30, tzinfo=timezone.utc)),
+    ]
+    install_sync_journal_fakes(monkeypatch, [adjusted], db_path, fills)
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+    events = journal_db.list_trade_events(trade.trade_id, db_path)
+
+    assert row is not None
+    assert row.status == "ADJUSTED"
+    assert row.trade_id == trade.trade_id
+    assert "82.5/85C" in row.strikes
+    assert "72/70P" in row.strikes
+    assert len(events) == 1
+    assert events[0].event_type == "ROLL"
+    assert "67.5" in events[0].legs_closed
+    assert "72" in events[0].legs_opened
+    assert events[0].realised_pnl == 10.0
+    assert row.realised_pnl == 10.0
+
+
+def test_adjusted_lifecycle_pnl_adds_realised_adjustment_and_live_pnl():
+    original = gm_iron_condor()
+    adjusted = gm_iron_condor(put_short=72, put_long=70, put_avg=(0.80, 0.35))
+    trade = replace(journal_trade_from_strategy(original, "acct", date(2026, 5, 8)), status="ADJUSTED", realised_pnl=30.0, legs_json=checklist_module.journal_leg_payload(adjusted), strikes=checklist_module.strategy_strikes(adjusted))
+    live = journal_live_pnl_for_strategy(trade, adjusted, {}, "acct")
+
+    assert live.pnl == 0.0
+    assert journal_live_pnl_text(trade, {trade.trade_id: live}) == "+$30 lifecycle (+$30 adj, +$0 live)"
+
+
+def test_unknown_adjustment_pnl_keeps_trade_adjusted_and_stats_exclude_expectancy(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    original = gm_iron_condor()
+    adjusted = gm_iron_condor(put_short=72, put_long=70, put_avg=(0.80, 0.35))
+    trade = journal_trade_from_strategy(original, "acct", date(2026, 5, 8))
+    journal_db.upsert_trade(trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [adjusted], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+    block = stat_block([row])
+
+    assert row is not None
+    assert row.status == "ADJUSTED"
+    assert row.realised_pnl is None
+    assert "[ADJUSTMENT-PNL-UNKNOWN]" in row.tags
+    assert block.open_trades == 1
+    assert block.expectancy is None
+
+
+def test_full_close_still_marks_closed_when_no_related_legs(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8))
+    journal_db.upsert_trade(trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+
+    assert row is not None
+    assert row.status == "CLOSED"
+
+
+def test_different_expiration_does_not_merge_as_adjustment(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8))
+    journal_db.upsert_trade(trade, db_path)
+    new_strategy = gm_iron_condor()
+    new_strategy = new_strategy.model_copy(update={"expiration": date(2026, 7, 17), "legs": [leg.model_copy(update={"expiration": date(2026, 7, 17)}) for leg in new_strategy.legs]})
+    install_sync_journal_fakes(monkeypatch, [new_strategy], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    rows = journal_db.list_trades({"limit": 10}, db_path)
+
+    assert {row.expiration for row in rows} == {"2026-06-19", "2026-07-17"}
+    assert journal_db.get_trade(trade.trade_id, db_path).status == "CLOSED"
+
+
+def test_manual_adjustment_pnl_repair_updates_lifecycle_pnl(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = replace(journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8)), status="ADJUSTED", tags="[ADJUSTMENT-PNL-UNKNOWN]")
+    journal_db.upsert_trade(trade, db_path)
+    event_id = journal_db.add_trade_event(
+        checklist_module.TradeEvent(None, trade.trade_id, "2026-05-12T14:30:00+00:00", "ROLL", realised_pnl=None),
+        db_path,
+    )
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    checklist_module.set_journal_adjustment_pnl(SimpleNamespace(event_id=event_id, realised_pnl=12.0))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+    event = journal_db.get_trade_event(event_id, db_path)
+
+    assert event.realised_pnl == 12.0
+    assert row.realised_pnl == 12.0
+    assert "[ADJUSTMENT-PNL-UNKNOWN]" not in row.tags
+
+
 def test_sync_journal_retries_closed_unknown_trades(monkeypatch, tmp_path):
     db_path = tmp_path / "journal.sqlite3"
     trade = replace(closed_unknown_long_call_trade(), source_account=None)

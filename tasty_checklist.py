@@ -27,7 +27,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from journal import db as journal_db
-from journal.models import JournalTrade
+from journal.models import JournalTrade, TradeEvent
 from journal.stats import best_worst_setup, group_stats, stat_block
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
@@ -4547,6 +4547,24 @@ def journal_leg_payload(strategy: OpenStrategy) -> str:
     return json.dumps(legs, separators=(",", ":"), sort_keys=True)
 
 
+def legs_payload(legs: list[PositionLeg]) -> str:
+    payload = [
+        {
+            "symbol": leg.symbol,
+            "streamer_symbol": leg.streamer_symbol,
+            "underlying": leg.underlying,
+            "expiration": leg.expiration.isoformat(),
+            "option_type": leg.option_type,
+            "strike": leg.strike,
+            "quantity": leg.quantity,
+            "average_open_price": leg.average_open_price,
+            "multiplier": leg.multiplier,
+        }
+        for leg in legs
+    ]
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
 def parse_journal_legs(trade: JournalTrade) -> list[PositionLeg]:
     try:
         raw_legs = json.loads(trade.legs_json or "[]")
@@ -4572,6 +4590,73 @@ def parse_journal_legs(trade: JournalTrade) -> list[PositionLeg]:
         except (KeyError, TypeError, ValueError):
             continue
     return legs if legs else fallback_journal_legs(trade)
+
+
+def journal_leg_key(leg: PositionLeg) -> tuple[str, date, str, float, int]:
+    return (leg.underlying.upper(), leg.expiration, leg.option_type.lower(), round(float(leg.strike), 3), int(leg.quantity))
+
+
+def matching_legs(old_legs: list[PositionLeg], current_legs: list[PositionLeg]) -> list[PositionLeg]:
+    current_keys = {journal_leg_key(leg) for leg in current_legs}
+    return [leg for leg in old_legs if journal_leg_key(leg) in current_keys]
+
+
+def disappeared_legs(old_legs: list[PositionLeg], current_legs: list[PositionLeg]) -> list[PositionLeg]:
+    current_keys = {journal_leg_key(leg) for leg in current_legs}
+    return [leg for leg in old_legs if journal_leg_key(leg) not in current_keys]
+
+
+def replacement_legs(old_legs: list[PositionLeg], current_legs: list[PositionLeg]) -> list[PositionLeg]:
+    old_keys = {journal_leg_key(leg) for leg in old_legs}
+    return [leg for leg in current_legs if journal_leg_key(leg) not in old_keys]
+
+
+def compatible_lifecycle_trade(trade: JournalTrade, strategy: OpenStrategy) -> bool:
+    if trade.symbol.upper() != strategy.underlying.upper() or trade.expiration != strategy.expiration.isoformat():
+        return False
+    if trade.status not in {"OPEN", "ADJUSTED", "REVIEW"}:
+        return False
+    if trade.strategy_type == strategy.strategy:
+        return True
+    compatible = {
+        "iron-condor": {"put-credit-spread", "call-credit-spread", "unknown-complex"},
+        "put-credit-spread": {"iron-condor", "unknown-complex"},
+        "call-credit-spread": {"iron-condor", "unknown-complex"},
+    }
+    return strategy.strategy in compatible.get(trade.strategy_type, set())
+
+
+def adjustment_classification(trade: JournalTrade, strategy: OpenStrategy) -> tuple[str, str]:
+    old_legs = parse_journal_legs(trade)
+    retained = matching_legs(old_legs, strategy.legs)
+    closed = disappeared_legs(old_legs, strategy.legs)
+    opened = replacement_legs(old_legs, strategy.legs)
+    if not compatible_lifecycle_trade(trade, strategy):
+        return "UNKNOWN_COMPLEX", "different underlying, expiration, or incompatible strategy family"
+    if not retained and not opened:
+        return "FULL_CLOSE", "no retained or replacement legs"
+    if retained and closed and opened:
+        if {leg.option_type for leg in closed} == {leg.option_type for leg in opened}:
+            return "ROLL", "some original legs retained and replacement legs opened on the adjusted side"
+        return "PARTIAL_ADJUSTMENT", "some original legs retained and replacement legs opened"
+    if retained and closed:
+        return "PARTIAL_ADJUSTMENT", "some original legs retained and some disappeared"
+    if retained:
+        return "PARTIAL_ADJUSTMENT", "some original legs retained in current structure"
+    return "UNKNOWN_COMPLEX", "same underlying and expiration but no retained legs"
+
+
+def find_lifecycle_match(strategy: OpenStrategy, existing: list[JournalTrade]) -> JournalTrade | None:
+    candidates: list[tuple[int, JournalTrade]] = []
+    for trade in existing:
+        if not compatible_lifecycle_trade(trade, strategy):
+            continue
+        retained = matching_legs(parse_journal_legs(trade), strategy.legs)
+        if retained:
+            candidates.append((len(retained), trade))
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda item: (-item[0], item[1].opened_at))[0][1]
 
 
 def fallback_journal_legs(trade: JournalTrade) -> list[PositionLeg]:
@@ -4747,7 +4832,7 @@ def journal_exit_text(trade: JournalTrade) -> str:
 
 
 def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLivePnl]) -> str:
-    if trade.status != "OPEN":
+    if trade.status not in {"OPEN", "ADJUSTED", "REVIEW"}:
         if trade.realised_pnl is None:
             return "UNKNOWN [NO CLOSE FILL]"
         base = None
@@ -4769,6 +4854,11 @@ def journal_live_pnl_text(trade: JournalTrade, live_rows: dict[str, JournalLiveP
         return "UNKNOWN [NO LIVE MARK]"
     if row.pnl is None:
         return "UNKNOWN [NO LIVE MARK]"
+    if trade.status == "ADJUSTED":
+        if "[ADJUSTMENT-PNL-UNKNOWN]" in trade.tags:
+            return f"LIVE {format_money(row.pnl)} / adjustment P/L unknown [ADJUSTMENT-PNL-UNKNOWN]"
+        lifecycle = round((trade.realised_pnl or 0.0) + row.pnl, 2)
+        return f"{format_money(lifecycle)} lifecycle ({format_money(trade.realised_pnl)} adj, {format_money(row.pnl)} live)"
     sign = "+" if row.pnl >= 0 else "-"
     pct = f" ({row.pnl_pct:+.0%})" if row.pnl_pct is not None else ""
     return f"{sign}${abs(row.pnl):,.0f}{pct} live"
@@ -4824,13 +4914,13 @@ async def live_journal_rows(args: argparse.Namespace, trades: list[JournalTrade]
     _, strategies, quotes, _, _ = await live_open_strategy_context(
         session, settings, source_account, args.quote_timeout
     )
-    open_trades = {trade.trade_id: trade for trade in trades if trade.status == "OPEN"}
+    open_trades = {trade.trade_id: trade for trade in trades if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}}
     live_rows: dict[str, JournalLivePnl] = {}
     for strategy in strategies:
         trade_id = journal_trade_id(strategy, source_account)
-        trade = open_trades.get(trade_id)
+        trade = open_trades.get(trade_id) or find_lifecycle_match(strategy, list(open_trades.values()))
         if trade:
-            live_rows[trade_id] = journal_live_pnl_for_strategy(trade, strategy, quotes, source_account)
+            live_rows[trade.trade_id] = journal_live_pnl_for_strategy(trade, strategy, quotes, source_account)
     return live_rows
 
 
@@ -4940,11 +5030,59 @@ def reconcile_trade_close_from_fills(trade: JournalTrade, fills: list[ClosingFil
     )
 
 
+def reconcile_adjustment_from_fills(
+    trade: JournalTrade,
+    closed_legs: list[PositionLeg],
+    fills: list[ClosingFill],
+    timestamp: str,
+) -> ReconciledClose | None:
+    if not closed_legs:
+        return None
+    if any(leg.average_open_price is None for leg in closed_legs):
+        return None
+    opened_at = parse_opened_at(trade.opened_at)
+    used: set[int] = set()
+    matched: list[ClosingFill] = []
+    for leg in closed_legs:
+        needed = abs(leg.quantity)
+        closed_qty = 0
+        for idx, fill in enumerate(fills):
+            if idx in used or not fill_matches_leg(fill, leg, opened_at):
+                continue
+            used.add(idx)
+            matched.append(fill)
+            closed_qty += abs(fill.quantity)
+            if closed_qty >= needed:
+                break
+        if closed_qty < needed:
+            return None
+    opening_cashflow = round(sum(leg_net_credit(leg) for leg in closed_legs), 2)
+    closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
+    realised = round(opening_cashflow + closing_cashflow, 2)
+    latest_fill_time = max((fill.executed_at for fill in matched if fill.executed_at), default=None)
+    effective_at = latest_fill_time.isoformat(timespec="seconds") if latest_fill_time else timestamp
+    per_share = abs(closing_cashflow) / (max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER)
+    return ReconciledClose(
+        closed_at=effective_at,
+        net_closing_cashflow=closing_cashflow,
+        realised_pnl=realised,
+        exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
+        exit_debit=round(per_share, 4) if closing_cashflow < 0 else None,
+    )
+
+
 def append_note(existing: str, note: str) -> str:
     parts = [part.strip() for part in existing.split(";") if part.strip()]
     if note not in parts:
         parts.append(note)
     return "; ".join(parts)
+
+
+def append_tag(existing: str, tag: str) -> str:
+    parts = [part.strip() for part in existing.split() if part.strip()]
+    if tag not in parts:
+        parts.append(tag)
+    return " ".join(parts)
 
 
 def trade_with_reconciled_close(trade: JournalTrade, close: ReconciledClose | None, closed_at: str) -> JournalTrade:
@@ -5160,6 +5298,87 @@ def debug_closed_unknown_repair(
     return "\n".join(lines)
 
 
+def debug_adjustment_block(
+    trade: JournalTrade,
+    strategy: OpenStrategy,
+    classification: str,
+    reason: str,
+) -> str:
+    old_legs = parse_journal_legs(trade)
+    return "\n".join(
+        [
+            f"existing trade_id {trade.trade_id}",
+            f"original legs {format_stored_legs(trade)}",
+            f"current matching legs {legs_payload(matching_legs(old_legs, strategy.legs))}",
+            f"disappeared legs {legs_payload(disappeared_legs(old_legs, strategy.legs))}",
+            f"new candidate replacement legs {legs_payload(replacement_legs(old_legs, strategy.legs))}",
+            f"classification {classification}",
+            f"reason {reason}",
+        ]
+    )
+
+
+def trade_with_adjusted_strategy(
+    trade: JournalTrade,
+    strategy: OpenStrategy,
+    event: ReconciledClose | None,
+    timestamp: str,
+) -> JournalTrade:
+    tags = trade.tags
+    notes = append_note(trade.notes, "strategy adjusted; lifecycle remains open")
+    realised_pnl = trade.realised_pnl
+    source = trade.realised_pnl_source
+    if event is None:
+        tags = append_tag(tags, "[ADJUSTMENT-PNL-UNKNOWN]")
+        source = "UNKNOWN"
+    else:
+        realised_pnl = round((realised_pnl or 0.0) + event.realised_pnl, 2)
+        source = "PARTIAL_FILL_RECONCILED" if source in {None, "", "UNKNOWN"} else source
+    return replace(
+        trade,
+        closed_at=None,
+        status="ADJUSTED",
+        strategy_type=strategy.strategy,
+        quantity=strategy.quantity,
+        strikes=strategy_strikes(strategy),
+        max_risk=strategy_width_risk(strategy, strategy_entry_credit(strategy)),
+        max_profit=strategy.max_profit,
+        realised_pnl=realised_pnl,
+        realised_pnl_source=source,
+        pnl_pct_of_max=None,
+        winner=None,
+        tags=tags,
+        notes=notes,
+        legs_json=journal_leg_payload(strategy),
+    )
+
+
+def create_adjustment_event(
+    trade: JournalTrade,
+    strategy: OpenStrategy,
+    closed_legs: list[PositionLeg],
+    opened_legs: list[PositionLeg],
+    close: ReconciledClose | None,
+    timestamp: str,
+    event_type: str,
+) -> int:
+    notes = "adjustment P/L unknown" if close is None else "adjustment P/L fill reconciled"
+    return journal_db.add_trade_event(
+        TradeEvent(
+            event_id=None,
+            trade_id=trade.trade_id,
+            timestamp=(close.closed_at if close else timestamp),
+            event_type=event_type,
+            legs_closed=legs_payload(closed_legs),
+            legs_opened=legs_payload(opened_legs),
+            realised_pnl=close.realised_pnl if close else None,
+            net_cashflow=close.net_closing_cashflow if close else None,
+            notes=notes,
+        ),
+        DB_PATH,
+    )
+
+
 async def repair_closed_unknown_journal_trades(
     session: Any,
     account: Any,
@@ -5219,6 +5438,7 @@ async def reconcile_missing_journal_trades(
 
 async def sync_journal(args: argparse.Namespace) -> None:
     debug_fills = bool(getattr(args, "debug", False) or getattr(args, "debug_fills", False))
+    debug_adjustments = bool(getattr(args, "debug_adjustments", False))
     settings = Settings.from_env()
     session = make_session(settings)
     account = await get_account(session, settings, args.account)
@@ -5232,12 +5452,49 @@ async def sync_journal(args: argparse.Namespace) -> None:
     today = date.today()
     active_ids: set[str] = set()
     imported = 0
+    adjusted = 0
+    review = 0
+    debug_adjustment_blocks: list[str] = []
+    existing_lifecycles = journal_db.open_trades(source_account, DB_PATH)
+    adjustment_candidates: list[tuple[JournalTrade, OpenStrategy, str, str]] = []
     for strategy in strategies:
         trade = journal_trade_from_strategy(strategy, source_account, today)
+        lifecycle = find_lifecycle_match(strategy, existing_lifecycles)
+        if lifecycle and lifecycle.trade_id != trade.trade_id:
+            classification, reason = adjustment_classification(lifecycle, strategy)
+            if debug_adjustments:
+                debug_adjustment_blocks.append(debug_adjustment_block(lifecycle, strategy, classification, reason))
+            if classification in {"ROLL", "PARTIAL_ADJUSTMENT"}:
+                trade = replace(
+                    trade_with_adjusted_strategy(lifecycle, strategy, None, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                    entry_credit=lifecycle.entry_credit,
+                    entry_debit=lifecycle.entry_debit,
+                    net_opening_cashflow=lifecycle.net_opening_cashflow,
+                    opening_side=lifecycle.opening_side,
+                    opened_at=lifecycle.opened_at,
+                    dte_at_entry=lifecycle.dte_at_entry,
+                )
+                adjustment_candidates.append((lifecycle, strategy, classification, reason))
+                adjusted += 1
+            elif classification == "UNKNOWN_COMPLEX":
+                trade = replace(lifecycle, status="REVIEW", tags=append_tag(lifecycle.tags, "[POSSIBLE-ADJUSTMENT]"), notes=append_note(lifecycle.notes, reason))
+                review += 1
         active_ids.add(trade.trade_id)
         if journal_db.upsert_trade(trade, DB_PATH):
             imported += 1
     closed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if adjustment_candidates:
+        fills = await fetch_recent_closing_fills(session, account, [candidate[0] for candidate in adjustment_candidates], debug_fills)
+        for lifecycle, strategy, classification, _ in adjustment_candidates:
+            old_legs = parse_journal_legs(lifecycle)
+            closed_legs = disappeared_legs(old_legs, strategy.legs)
+            opened_legs = replacement_legs(old_legs, strategy.legs)
+            close = reconcile_adjustment_from_fills(lifecycle, closed_legs, fills, closed_at)
+            event_type = "ROLL" if classification == "ROLL" else "ADJUSTMENT"
+            create_adjustment_event(lifecycle, strategy, closed_legs, opened_legs, close, closed_at, event_type)
+            current = journal_db.get_trade(lifecycle.trade_id, DB_PATH)
+            if current:
+                journal_db.upsert_trade(trade_with_adjusted_strategy(current, strategy, close, closed_at), DB_PATH)
     reconciled, unknown_closed = await reconcile_missing_journal_trades(
         session, account, active_ids, source_account, closed_at, debug_fills
     )
@@ -5247,6 +5504,8 @@ async def sync_journal(args: argparse.Namespace) -> None:
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
+        f"adjusted lifecycles {adjusted}",
+        f"review lifecycles {review}",
         f"closed trades reconciled {reconciled}",
         f"closed trades unknown {unknown_closed}",
         f"closed unknown repairs {repaired}",
@@ -5255,6 +5514,8 @@ async def sync_journal(args: argparse.Namespace) -> None:
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
     console.print(Panel("\n".join(lines), title="Journal Sync", border_style="cyan", box=box.ROUNDED))
+    if debug_adjustments and debug_adjustment_blocks:
+        console.print(Panel("\n\n".join(debug_adjustment_blocks), title="Adjustment Debug", border_style="blue", box=box.ROUNDED))
 
 
 def manual_exit_cashflow(trade: JournalTrade, exit_price: float | None, exit_cashflow: float | None) -> float:
@@ -5313,6 +5574,69 @@ def set_journal_exit(args: argparse.Namespace) -> None:
             box=box.ROUNDED,
         )
     )
+
+
+def set_journal_adjustment_pnl(args: argparse.Namespace) -> None:
+    event = journal_db.update_trade_event_pnl(int(args.event_id), float(args.realised_pnl), DB_PATH)
+    if event is None:
+        console.print(Panel(f"Adjustment event not found: {args.event_id}", border_style="red", box=box.ROUNDED))
+        return
+    trade = journal_db.get_trade(event.trade_id, DB_PATH)
+    if trade is None:
+        console.print(Panel(f"Trade not found for event: {event.trade_id}", border_style="red", box=box.ROUNDED))
+        return
+    total = sum(
+        event.realised_pnl or 0.0
+        for event in journal_db.list_trade_events(trade.trade_id, DB_PATH)
+        if event.event_type in {"PARTIAL_CLOSE", "ROLL", "ADJUSTMENT", "CLOSE"}
+    )
+    journal_db.upsert_trade(
+        replace(
+            trade,
+            realised_pnl=round(total, 2),
+            realised_pnl_source="MANUAL",
+            tags=trade.tags.replace("[ADJUSTMENT-PNL-UNKNOWN]", "").strip(),
+            notes=append_note(trade.notes, "adjustment P/L manually repaired"),
+        ),
+        DB_PATH,
+    )
+    console.print(Panel(f"Adjustment event {event.event_id} updated: {format_money(event.realised_pnl)}", title="Journal Adjustment Updated", border_style="cyan", box=box.ROUNDED))
+
+
+def add_journal_adjustment(args: argparse.Namespace) -> None:
+    trade = journal_db.get_trade(args.trade_id, DB_PATH)
+    if trade is None:
+        console.print(Panel(f"Trade not found: {args.trade_id}", border_style="red", box=box.ROUNDED))
+        return
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    event_id = journal_db.add_trade_event(
+        TradeEvent(
+            event_id=None,
+            trade_id=trade.trade_id,
+            timestamp=timestamp,
+            event_type="MANUAL_NOTE" if args.realised_pnl is None else "ADJUSTMENT",
+            realised_pnl=args.realised_pnl,
+            notes=args.notes or "",
+        ),
+        DB_PATH,
+    )
+    realised = trade.realised_pnl
+    tags = trade.tags
+    if args.realised_pnl is not None:
+        realised = round((realised or 0.0) + float(args.realised_pnl), 2)
+        tags = tags.replace("[ADJUSTMENT-PNL-UNKNOWN]", "").strip()
+    journal_db.upsert_trade(
+        replace(
+            trade,
+            status="ADJUSTED" if trade.status == "OPEN" else trade.status,
+            realised_pnl=realised,
+            realised_pnl_source="MANUAL" if args.realised_pnl is not None else trade.realised_pnl_source,
+            tags=tags,
+            notes=append_note(trade.notes, args.notes or "manual adjustment note"),
+        ),
+        DB_PATH,
+    )
+    console.print(Panel(f"Adjustment event {event_id} added to {trade.trade_id}", title="Journal Adjustment Added", border_style="cyan", box=box.ROUNDED))
 
 
 def format_money(value: float | None, unknown: str = "UNKNOWN") -> str:
@@ -5469,6 +5793,7 @@ def show_stats(args: argparse.Namespace) -> None:
 async def monitor(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     session = make_session(settings)
+    source_account = args.account or settings.account_number
     try:
         state, strategies, quotes, greeks, underlying_prices = await live_open_strategy_context(
             session, settings, args.account, args.quote_timeout
@@ -5483,6 +5808,23 @@ async def monitor(args: argparse.Namespace) -> None:
     rows = [
         monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
         for strategy in strategies
+    ]
+    lifecycle_trades = journal_db.open_trades(source_account, DB_PATH)
+    adjusted_by_key = {
+        (trade.symbol.upper(), trade.expiration): len(journal_db.list_trade_events(trade.trade_id, DB_PATH))
+        for trade in lifecycle_trades
+        if trade.status == "ADJUSTED"
+    }
+    rows = [
+        row.model_copy(
+            update={
+                "strategy": f"{row.strategy} ADJUSTED",
+                "details": row.details + [f"adjusted {adjusted_by_key[(row.symbol.upper(), row.expiration.isoformat())]} time(s)"],
+            }
+        )
+        if (row.symbol.upper(), row.expiration.isoformat()) in adjusted_by_key
+        else row
+        for row in rows
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
     if machine_output(args):
@@ -5832,12 +6174,22 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--quote-timeout", type=float, default=6)
     sync_p.add_argument("--debug", action="store_true")
     sync_p.add_argument("--debug-fills", action="store_true")
+    sync_p.add_argument("--debug-adjustments", action="store_true")
 
     exit_p = sub.add_parser("journal-set-exit")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
     exit_p.add_argument("--exit-cashflow", type=float)
     exit_p.add_argument("--closed-at")
+
+    adjustment_p = sub.add_parser("journal-add-adjustment")
+    adjustment_p.add_argument("trade_id")
+    adjustment_p.add_argument("--realised-pnl", type=float)
+    adjustment_p.add_argument("--notes", default="")
+
+    adjustment_pnl_p = sub.add_parser("journal-set-adjustment-pnl")
+    adjustment_pnl_p.add_argument("event_id", type=int)
+    adjustment_pnl_p.add_argument("--realised-pnl", type=float, required=True)
 
     journal = sub.add_parser("journal")
     journal.add_argument("--open", action="store_true")
@@ -5882,6 +6234,10 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await sync_journal(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
+    elif args.command == "journal-add-adjustment":
+        add_journal_adjustment(args)
+    elif args.command == "journal-set-adjustment-pnl":
+        set_journal_adjustment_pnl(args)
     elif args.command == "journal":
         await show_journal(args)
     elif args.command == "stats":

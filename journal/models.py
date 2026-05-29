@@ -38,6 +38,19 @@ class JournalTrade:
     premium_capture: float | None = None
 
 
+@dataclass(frozen=True)
+class TradeEvent:
+    event_id: int | None
+    trade_id: str
+    timestamp: str
+    event_type: str
+    legs_closed: str = "[]"
+    legs_opened: str = "[]"
+    realised_pnl: float | None = None
+    net_cashflow: float | None = None
+    notes: str = ""
+
+
 TRADE_COLUMNS = [
     "trade_id",
     "opened_at",
@@ -70,4 +83,17 @@ TRADE_COLUMNS = [
     "underlying_price_exit",
     "ivr_entry",
     "legs_json",
+]
+
+
+TRADE_EVENT_COLUMNS = [
+    "event_id",
+    "trade_id",
+    "timestamp",
+    "event_type",
+    "legs_closed",
+    "legs_opened",
+    "realised_pnl",
+    "net_cashflow",
+    "notes",
 ]

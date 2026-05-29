@@ -47,12 +47,16 @@ Do not describe planned or desired behavior as current behavior.
 ## Confirmed Behavior
 
 - `sync-journal` upserts currently open grouped strategies, including credit spreads, iron condors, single-leg long/short options, and unknown/complex option groups.
-- `sync-journal` marks missing open trades closed for the selected source account.
+- `sync-journal` keeps overlapping same-underlying/same-expiration adjusted structures in one lifecycle when retained legs connect the old and current structure.
+- Adjusted journal rows use status `ADJUSTED` and store `ROLL` or `ADJUSTMENT` rows in `trade_events`.
+- If an adjusted lifecycle has closed-leg fills, only the disappeared legs contribute realised adjustment P/L. If fills cannot be reconciled, the trade stays open as adjusted and carries `[ADJUSTMENT-PNL-UNKNOWN]`.
+- `sync-journal` marks missing open trades closed for the selected source account only when no related adjusted structure is retained.
 - Sync output warns that closed order import is best-effort and unknown exits stay `NULL`.
 - Open journal rows can show live P/L when matching live strategy and quotes are available.
 - Single-leg long calls/puts are debit trades. Their max risk is debit paid times contract multiplier and live return is calculated against debit paid.
 - Short single options and unknown complex groups are stored for review when risk cannot be safely defined.
 - Stats include win rate, realised P/L, expectancy, premium capture for credit trades, return on debit for debit trades, hold days, and group tables.
+- Stats count `ADJUSTED` and `REVIEW` rows as open lifecycle trades; unknown adjustment P/L is not included in realised expectancy.
 
 ## Do Not
 

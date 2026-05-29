@@ -5,7 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .models import JournalTrade, TRADE_COLUMNS
+from .models import JournalTrade, TradeEvent, TRADE_COLUMNS, TRADE_EVENT_COLUMNS
 
 
 DEFAULT_DB_PATH = Path("trades.sqlite3")
@@ -45,6 +45,21 @@ CREATE TABLE IF NOT EXISTS trades (
     underlying_price_exit REAL,
     ivr_entry REAL,
     legs_json TEXT DEFAULT '[]'
+)
+"""
+
+
+EVENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trade_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    legs_closed TEXT DEFAULT '[]',
+    legs_opened TEXT DEFAULT '[]',
+    realised_pnl REAL,
+    net_cashflow REAL,
+    notes TEXT DEFAULT ''
 )
 """
 
@@ -136,6 +151,7 @@ def rebuild_trades_table(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> N
 def init_db(path: Path = DEFAULT_DB_PATH) -> None:
     with connect(path) as conn:
         conn.execute(SCHEMA)
+        conn.execute(EVENT_SCHEMA)
         rows = table_info(conn)
         if legacy_constraints_need_rebuild(rows):
             rebuild_trades_table(conn, rows)
@@ -148,6 +164,8 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy_type)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_events_trade_id ON trade_events(trade_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_events_type ON trade_events(event_type)")
 
 
 def row_to_trade(row: sqlite3.Row) -> JournalTrade:
@@ -161,6 +179,14 @@ def row_to_trade(row: sqlite3.Row) -> JournalTrade:
     data["realised_pnl_source"] = data["realised_pnl_source"] or "UNKNOWN"
     data["legs_json"] = data["legs_json"] or "[]"
     return JournalTrade(**data)
+
+
+def row_to_event(row: sqlite3.Row) -> TradeEvent:
+    data = {column: row[column] if column in row.keys() else None for column in TRADE_EVENT_COLUMNS}
+    data["legs_closed"] = data["legs_closed"] or "[]"
+    data["legs_opened"] = data["legs_opened"] or "[]"
+    data["notes"] = data["notes"] or ""
+    return TradeEvent(**data)
 
 
 def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
@@ -227,7 +253,7 @@ def list_trades(filters: dict[str, Any] | None = None, path: Path = DEFAULT_DB_P
 
 def open_trade_ids(source_account: str | None, path: Path = DEFAULT_DB_PATH) -> set[str]:
     init_db(path)
-    where = "status = 'OPEN' AND trade_id IS NOT NULL"
+    where = "status IN ('OPEN', 'ADJUSTED', 'REVIEW') AND trade_id IS NOT NULL"
     params: list[Any] = []
     if source_account:
         where += " AND source_account = ?"
@@ -238,7 +264,7 @@ def open_trade_ids(source_account: str | None, path: Path = DEFAULT_DB_PATH) -> 
 
 def open_trades(source_account: str | None, path: Path = DEFAULT_DB_PATH) -> list[JournalTrade]:
     init_db(path)
-    where = "status = 'OPEN' AND trade_id IS NOT NULL"
+    where = "status IN ('OPEN', 'ADJUSTED', 'REVIEW') AND trade_id IS NOT NULL"
     params: list[Any] = []
     if source_account:
         where += " AND source_account = ?"
@@ -267,6 +293,66 @@ def get_trade(trade_id: str, path: Path = DEFAULT_DB_PATH) -> JournalTrade | Non
             [trade_id],
         ).fetchone()
     return row_to_trade(row) if row else None
+
+
+def add_trade_event(event: TradeEvent, path: Path = DEFAULT_DB_PATH) -> int:
+    init_db(path)
+    data = asdict(event)
+    columns = [column for column in TRADE_EVENT_COLUMNS if column != "event_id"]
+    values = [data[column] for column in columns]
+    with connect(path) as conn:
+        cur = conn.execute(
+            f"""
+            INSERT INTO trade_events ({", ".join(columns)})
+            VALUES ({", ".join("?" for _ in columns)})
+            """,
+            values,
+        )
+        return int(cur.lastrowid)
+
+
+def list_trade_events(trade_id: str | None = None, path: Path = DEFAULT_DB_PATH) -> list[TradeEvent]:
+    init_db(path)
+    where = ""
+    params: list[Any] = []
+    if trade_id:
+        where = "WHERE trade_id = ?"
+        params.append(trade_id)
+    with connect(path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(TRADE_EVENT_COLUMNS)}
+            FROM trade_events
+            {where}
+            ORDER BY timestamp, event_id
+            """,
+            params,
+        ).fetchall()
+    return [row_to_event(row) for row in rows]
+
+
+def get_trade_event(event_id: int, path: Path = DEFAULT_DB_PATH) -> TradeEvent | None:
+    init_db(path)
+    with connect(path) as conn:
+        row = conn.execute(
+            f"SELECT {', '.join(TRADE_EVENT_COLUMNS)} FROM trade_events WHERE event_id = ?",
+            [event_id],
+        ).fetchone()
+    return row_to_event(row) if row else None
+
+
+def update_trade_event_pnl(event_id: int, realised_pnl: float, path: Path = DEFAULT_DB_PATH) -> TradeEvent | None:
+    init_db(path)
+    with connect(path) as conn:
+        conn.execute(
+            """
+            UPDATE trade_events
+            SET realised_pnl = ?, notes = trim(coalesce(notes, '') || CASE WHEN coalesce(notes, '') = '' THEN '' ELSE '; ' END || 'realised P/L manually repaired')
+            WHERE event_id = ?
+            """,
+            [round(realised_pnl, 2), event_id],
+        )
+    return get_trade_event(event_id, path)
 
 
 def mark_missing_closed(active_ids: set[str], source_account: str | None, closed_at: str, path: Path = DEFAULT_DB_PATH) -> int:

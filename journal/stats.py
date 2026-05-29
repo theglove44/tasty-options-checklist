@@ -94,7 +94,7 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
     debit_returns = [ret for trade in closed if (ret := return_on_debit(trade)) is not None]
     return StatBlock(
         trades=len(trades),
-        open_trades=sum(1 for trade in trades if trade.status == "OPEN"),
+        open_trades=sum(1 for trade in trades if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}),
         closed_trades=sum(1 for trade in trades if trade.status in {"CLOSED", "EXPIRED"}),
         win_rate=(len(winners) / len(pnls)) if pnls else None,
         total_realised_pnl=sum(pnls),
