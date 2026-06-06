@@ -6241,33 +6241,22 @@ def build_parser() -> argparse.ArgumentParser:
             "options scanning, position monitoring, journaling, and read-only assistant workflows."
         ),
         epilog="""Daily workflow:
-  toc auth-check
+  toc sync          Sync latest account activity into the journal
+  toc m             Review open positions and alerts
+  toc journal       Review open and closed trades
+  toc chris         Scan Chris Historical Trades watchlist
+  toc high          Scan High Options Volume watchlist
+  toc scan SPY      Scan one symbol manually
+
+Common examples:
   toc scan SPY --width auto
-  toc scan-watchlist SPY QQQ IWM --max-symbols 3
-  toc monitor
+  toc scan-watchlist --watchlist "Chris Historical Trades"
+  toc journal --show-ids
+  toc journal-set-exit 12 --exit-price 0.71
+  toc openclaw monitor
 
-Core commands:
-  scan              Scan one symbol for defined-risk premium setups.
-  scan-watchlist    Scan multiple symbols or a saved tastytrade watchlist.
-  ticket            Produce a compact trade ticket for a symbol.
-  monitor           Review open positions and alert conditions.
-
-Journal / repair:
-  sync-journal                 Sync account activity into the local journal.
-  journal                      Show journaled trades and live P/L context.
-  stats                        Summarize journal performance.
-  journal-set-exit             Mark a trade exit manually.
-  journal-add-adjustment       Add a manual journal adjustment.
-  journal-set-adjustment-pnl   Set realised P/L for an adjustment event.
-
-Setup / diagnostics:
-  auth-check       Verify tastytrade credentials and account access.
-  watchlists       List tastytrade watchlists visible to the account.
-
-OpenClaw / Telegram:
-  openclaw         Run the read-only OpenClaw command gateway.
-
-Run 'toc <command> --help' for command-specific options.""",
+More detail:
+  toc <command> --help""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = parser.add_subparsers(
