@@ -6233,17 +6233,59 @@ def build_parser() -> argparse.ArgumentParser:
     default_dte_max = env_int("DTE_MAX", DEFAULT_DTE_MAX)
     default_min_ivr = env_float("MIN_IVR", DEFAULT_MIN_IVR)
     default_preferred_ivr = env_float("PREFERRED_IVR", DEFAULT_PREFERRED_IVR)
-    parser = argparse.ArgumentParser(description="Disciplined terminal checklist for defined-risk premium selling.")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(
+        prog="toc",
+        usage="toc <command> [options]",
+        description=(
+            "Tasty Options Checklist / StratDeck is a terminal-first checklist for defined-risk "
+            "options scanning, position monitoring, journaling, and read-only assistant workflows."
+        ),
+        epilog="""Daily workflow:
+  toc auth-check
+  toc scan SPY --width auto
+  toc scan-watchlist SPY QQQ IWM --max-symbols 3
+  toc monitor
 
-    sub.add_parser("auth-check")
-    sub.add_parser("watchlists")
+Core commands:
+  scan              Scan one symbol for defined-risk premium setups.
+  scan-watchlist    Scan multiple symbols or a saved tastytrade watchlist.
+  ticket            Produce a compact trade ticket for a symbol.
+  monitor           Review open positions and alert conditions.
 
-    openclaw_p = sub.add_parser("openclaw")
+Journal / repair:
+  sync-journal                 Sync account activity into the local journal.
+  journal                      Show journaled trades and live P/L context.
+  stats                        Summarize journal performance.
+  journal-set-exit             Mark a trade exit manually.
+  journal-add-adjustment       Add a manual journal adjustment.
+  journal-set-adjustment-pnl   Set realised P/L for an adjustment event.
+
+Setup / diagnostics:
+  auth-check       Verify tastytrade credentials and account access.
+  watchlists       List tastytrade watchlists visible to the account.
+
+OpenClaw / Telegram:
+  openclaw         Run the read-only OpenClaw command gateway.
+
+Run 'toc <command> --help' for command-specific options.""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="<command>",
+        title="Available commands",
+        description="Run 'toc <command> --help' for command-specific options.",
+        required=True,
+    )
+
+    sub.add_parser("auth-check", help="Verify tastytrade credentials and account access.")
+    sub.add_parser("watchlists", help="List tastytrade watchlists visible to the account.")
+
+    openclaw_p = sub.add_parser("openclaw", help="Run the read-only OpenClaw command gateway.")
     openclaw_p.add_argument("--telegram-user-id")
     openclaw_p.add_argument("openclaw_args", nargs=argparse.REMAINDER)
 
-    scan_p = sub.add_parser("scan")
+    scan_p = sub.add_parser("scan", help="Scan one symbol for defined-risk premium setups.")
     scan_p.add_argument("symbol")
     scan_p.add_argument("--dte-min", type=int, default=default_dte_min)
     scan_p.add_argument("--dte-max", type=int, default=default_dte_max)
@@ -6275,7 +6317,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--json", action="store_true")
     scan_p.add_argument("--telegram", action="store_true")
 
-    ticket_p = sub.add_parser("ticket")
+    ticket_p = sub.add_parser("ticket", help="Produce a compact trade ticket for a symbol.")
     ticket_p.add_argument("symbol")
     ticket_p.add_argument("--json", action="store_true")
     ticket_p.add_argument("--telegram", action="store_true")
@@ -6310,7 +6352,7 @@ def build_parser() -> argparse.ArgumentParser:
         explain_all=False,
     )
 
-    watch_scan = sub.add_parser("scan-watchlist")
+    watch_scan = sub.add_parser("scan-watchlist", help="Scan multiple symbols or a saved tastytrade watchlist.")
     watch_scan.add_argument("symbols", nargs="*")
     watch_scan.add_argument("--watchlist")
     watch_scan.add_argument("--max-symbols", type=int, default=25)
@@ -6347,7 +6389,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_scan.add_argument("--json", action="store_true")
     watch_scan.add_argument("--telegram", action="store_true")
 
-    monitor_p = sub.add_parser("monitor")
+    monitor_p = sub.add_parser("monitor", help="Review open positions and alert conditions.")
     monitor_p.add_argument("--quote-timeout", type=float, default=6)
     monitor_p.add_argument("--proximity-pct", type=float, default=0.02)
     monitor_p.add_argument("--account")
@@ -6359,29 +6401,32 @@ def build_parser() -> argparse.ArgumentParser:
     monitor_p.add_argument("--json", action="store_true")
     monitor_p.add_argument("--telegram", action="store_true")
 
-    sync_p = sub.add_parser("sync-journal")
+    sync_p = sub.add_parser("sync-journal", help="Sync account activity into the local journal.")
     sync_p.add_argument("--account")
     sync_p.add_argument("--quote-timeout", type=float, default=6)
     sync_p.add_argument("--debug", action="store_true")
     sync_p.add_argument("--debug-fills", action="store_true")
     sync_p.add_argument("--debug-adjustments", action="store_true")
 
-    exit_p = sub.add_parser("journal-set-exit")
+    exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
     exit_p.add_argument("--exit-cashflow", type=float)
     exit_p.add_argument("--closed-at")
 
-    adjustment_p = sub.add_parser("journal-add-adjustment")
+    adjustment_p = sub.add_parser("journal-add-adjustment", help="Add a manual journal adjustment.")
     adjustment_p.add_argument("trade_id")
     adjustment_p.add_argument("--realised-pnl", type=float)
     adjustment_p.add_argument("--notes", default="")
 
-    adjustment_pnl_p = sub.add_parser("journal-set-adjustment-pnl")
+    adjustment_pnl_p = sub.add_parser(
+        "journal-set-adjustment-pnl",
+        help="Set realised P/L for an adjustment event.",
+    )
     adjustment_pnl_p.add_argument("event_id", type=int)
     adjustment_pnl_p.add_argument("--realised-pnl", type=float, required=True)
 
-    journal = sub.add_parser("journal")
+    journal = sub.add_parser("journal", help="Show journaled trades and live P/L context.")
     journal.add_argument("--open", action="store_true")
     journal.add_argument("--closed", action="store_true")
     journal.add_argument("--symbol")
@@ -6397,7 +6442,7 @@ def build_parser() -> argparse.ArgumentParser:
     journal.add_argument("--json", action="store_true")
     journal.add_argument("--telegram", action="store_true")
 
-    stats_p = sub.add_parser("stats")
+    stats_p = sub.add_parser("stats", help="Summarize journal performance.")
     stats_p.add_argument("--symbol")
     stats_p.add_argument("--strategy")
     stats_p.add_argument("--days", type=int)
