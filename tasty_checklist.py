@@ -29,6 +29,7 @@ from rich.text import Text
 from journal import db as journal_db
 from journal.models import JournalTrade, TradeEvent
 from journal.stats import best_worst_setup, group_stats, stat_block
+from tasty.history import fetch_account_history, raw_history_external_id, raw_history_transaction_time
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
 
@@ -6052,6 +6053,113 @@ async def auth_check() -> None:
     print(f"Authenticated. Net liq source value: ${net_liq:,.0f}")
 
 
+def parse_cli_date(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected date in YYYY-MM-DD format") from exc
+
+
+async def history_import(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    account = await get_account(session, settings, args.account)
+    source_account = str(getattr(account, "account_number", None) or settings.account_number or args.account or "")
+    if not account or not source_account:
+        console.print(Panel("History import failed: no account found.", border_style="red", box=box.ROUNDED))
+        return
+    if args.end_date < args.start_date:
+        console.print(Panel("History import failed: --end-date must be on or after --start-date.", border_style="red", box=box.ROUNDED))
+        return
+
+    fetched = 0
+    inserted = 0
+    skipped = 0
+    errors = 0
+    records: list[dict[str, Any]] = []
+    try:
+        records = await fetch_account_history(session, account, args.start_date, args.end_date, args.limit)
+        fetched = len(records)
+    except Exception as exc:
+        errors += 1
+        if args.debug:
+            console.print(f"[yellow]History fetch failed: {type(exc).__name__}: {exc}[/yellow]")
+
+    fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if not args.dry_run and not errors:
+        for record in records:
+            raw_payload = record.get("raw")
+            if not isinstance(raw_payload, dict):
+                errors += 1
+                if args.debug:
+                    console.print("[yellow]Skipped non-dict history payload.[/yellow]")
+                continue
+            try:
+                result = journal_db.upsert_raw_account_transaction(
+                    source_account=source_account,
+                    source_type="account_history",
+                    external_id=raw_history_external_id(raw_payload),
+                    transaction_time=raw_history_transaction_time(raw_payload),
+                    import_start_date=args.start_date.isoformat(),
+                    import_end_date=args.end_date.isoformat(),
+                    page_offset=str(record["page_offset"]) if record.get("page_offset") is not None else None,
+                    fetched_at=fetched_at,
+                    raw_payload=raw_payload,
+                    path=DB_PATH,
+                )
+            except Exception as exc:
+                errors += 1
+                if args.debug:
+                    console.print(f"[yellow]Raw transaction store failed: {type(exc).__name__}: {exc}[/yellow]")
+                continue
+            if result == "inserted":
+                inserted += 1
+            else:
+                skipped += 1
+
+    print("History import")
+    print(f"Account: {source_account}")
+    print(f"Range: {args.start_date.isoformat()} -> {args.end_date.isoformat()}")
+    print(f"Fetched: {fetched}")
+    print(f"Inserted: {inserted}")
+    print(f"Skipped existing: {skipped}")
+    print(f"Errors: {errors}")
+    print("No journal rows were changed.")
+
+
+def show_history_raw(args: argparse.Namespace) -> None:
+    rows = journal_db.list_raw_account_transactions(
+        {
+            "account": args.account,
+            "status": args.status,
+            "limit": args.limit,
+        },
+        DB_PATH,
+    )
+    console.print(Panel(f"Rows: {len(rows)}\nNo journal rows were changed.", title="History Raw", border_style="cyan", box=box.ROUNDED))
+    table = Table(title="Raw Account Transactions", box=box.SIMPLE_HEAVY)
+    table.add_column("ID", justify="right")
+    table.add_column("Account")
+    table.add_column("Source")
+    table.add_column("Time")
+    table.add_column("Status")
+    table.add_column("Hash")
+    table.add_column("External ID")
+    for row in rows:
+        table.add_row(
+            str(row.raw_id or ""),
+            row.source_account,
+            row.source_type,
+            row.transaction_time or "",
+            row.normalization_status,
+            row.raw_hash[:12],
+            row.external_id or "",
+        )
+    console.print(table)
+    if args.debug and rows:
+        console.print(Panel("\n".join(f"{row.raw_id}: {row.raw_json}" for row in rows), title="Raw JSON", border_style="blue", box=box.ROUNDED))
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -6397,6 +6505,20 @@ More detail:
     sync_p.add_argument("--debug-fills", action="store_true")
     sync_p.add_argument("--debug-adjustments", action="store_true")
 
+    history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
+    history_import_p.add_argument("--start-date", type=parse_cli_date, required=True)
+    history_import_p.add_argument("--end-date", type=parse_cli_date, required=True)
+    history_import_p.add_argument("--account")
+    history_import_p.add_argument("--dry-run", action="store_true")
+    history_import_p.add_argument("--limit", type=int)
+    history_import_p.add_argument("--debug", action="store_true")
+
+    history_raw_p = sub.add_parser("history-raw", help="Show stored raw account history rows.")
+    history_raw_p.add_argument("--limit", type=int, default=20)
+    history_raw_p.add_argument("--account")
+    history_raw_p.add_argument("--status")
+    history_raw_p.add_argument("--debug", action="store_true")
+
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
@@ -6456,6 +6578,10 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await monitor(args)
     elif args.command == "sync-journal":
         await sync_journal(args)
+    elif args.command == "history-import":
+        await history_import(args)
+    elif args.command == "history-raw":
+        show_history_raw(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":
