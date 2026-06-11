@@ -25,6 +25,7 @@ from tasty_checklist import (
     annotate_candidate_market_data,
     best_actionable_setup,
     best_existing_position_blocked_setup,
+    build_zero_dte_calendar,
     bucket_open_strategies,
     calculate_defined_risk_max_loss,
     build_candidates,
@@ -96,6 +97,8 @@ from tasty_checklist import (
     validate_candidate_structure,
     verdict_line,
     watchlist_status,
+    write_zero_dte_dashboard,
+    zero_dte_week_total,
 )
 
 
@@ -2139,6 +2142,133 @@ def sample_journal_trade(trade_id="T1", symbol="SPY", strategy="put-credit-sprea
         winner=None if pnl is None else pnl > 0,
         status=status,
     )
+
+
+def sample_spx_0dte_trade(trade_id, opened_at, pnl, dte=0, expiration=None, symbol="SPX", account=None):
+    trade_date = opened_at[:10]
+    return replace(
+        sample_journal_trade(trade_id=trade_id, symbol=symbol, pnl=pnl),
+        opened_at=opened_at,
+        closed_at=trade_date if pnl is not None else None,
+        expiration=expiration or trade_date,
+        dte_at_entry=dte,
+        source_account=account,
+        winner=None if pnl is None else pnl > 0,
+        pnl_pct_of_max=None if pnl is None else pnl / 400.0,
+        exit_debit=None if pnl is None else 0.5,
+        status="CLOSED" if pnl is not None else "OPEN",
+    )
+
+
+def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
+    trades = [
+        sample_spx_0dte_trade("T1", "2026-06-01T14:31:00+00:00", 120.0),
+        sample_spx_0dte_trade("T2", "2026-06-01T15:20:00+00:00", -50.0),
+        sample_spx_0dte_trade("T3", "2026-06-05", 30.0, dte=None),
+        sample_spx_0dte_trade("SPXW", "2026-06-05", 20.0, symbol="SPXW"),
+        sample_spx_0dte_trade("UNKNOWN", "2026-06-01", None),
+        sample_spx_0dte_trade("SPY", "2026-06-01", 999.0, symbol="SPY"),
+        sample_spx_0dte_trade("NOT0", "2026-06-02", 999.0, dte=1, expiration="2026-06-03"),
+    ]
+
+    dashboard = build_zero_dte_calendar(trades, date(2026, 6, 1), "SPX")
+
+    june_1 = dashboard.days[date(2026, 6, 1)]
+    assert june_1.trade_count == 3
+    assert june_1.realised_pnl == 70.0
+    assert june_1.unknown_pnl_count == 1
+    assert zero_dte_week_total(dashboard.weeks[0]) == 120.0
+    assert dashboard.realised_pnl == 120.0
+    assert dashboard.trade_count == 5
+    assert dashboard.known_trade_count == 4
+    assert dashboard.unknown_pnl_count == 1
+
+
+def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    output = tmp_path / "dashboard.html"
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("A", "2026-06-08", 75.0, account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("B", "2026-06-09", -25.0, account="other"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("C", "2026-06-10", None, account="acct"), db_path)
+
+    written = write_zero_dte_dashboard(
+        SimpleNamespace(month="2026-06", symbol="SPX", account="acct", output=str(output))
+    )
+
+    html = written.read_text(encoding="utf-8")
+    assert written == output
+    assert "SPX 0DTE Dashboard" in html
+    assert "+$75" in html
+    assert "UNKNOWN" in html
+    assert "1 unresolved" in html
+    assert "-$25" not in html
+
+
+def test_spx_zero_dte_add_creates_dashboard_visible_journal_row(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    args = build_parser().parse_args(
+        [
+            "spx-0dte-add",
+            "--date",
+            "2026-06-11",
+            "--strategy",
+            "call-credit-spread",
+            "--strikes",
+            "6000/6010C",
+            "--pnl",
+            "125",
+            "--entry-credit",
+            "1.25",
+            "--exit-debit",
+            "0.00",
+            "--max-risk",
+            "875",
+            "--account",
+            "acct",
+        ]
+    )
+
+    checklist_module.add_manual_spx_0dte_trade(args)
+
+    rows = journal_db.list_trades({"symbol": "SPX", "limit": 10}, db_path)
+    assert len(rows) == 1
+    assert rows[0].symbol == "SPX"
+    assert rows[0].expiration == "2026-06-11"
+    assert rows[0].dte_at_entry == 0
+    assert rows[0].realised_pnl == 125.0
+    assert rows[0].realised_pnl_source == "MANUAL"
+    dashboard = build_zero_dte_calendar(rows, date(2026, 6, 1), "SPX")
+    assert dashboard.days[date(2026, 6, 11)].realised_pnl == 125.0
+
+
+def test_spx_zero_dte_add_rejects_conflicting_entry_cashflows():
+    args = SimpleNamespace(
+        date=date(2026, 6, 11),
+        strategy="put-credit-spread",
+        strikes="5900/5890P",
+        pnl=25.0,
+        quantity=1,
+        entry_credit=1.0,
+        entry_debit=0.5,
+        exit_credit=None,
+        exit_debit=None,
+        max_risk=None,
+        status=None,
+        closed_at=None,
+        account=None,
+        trade_id=None,
+        notes="",
+        tags="",
+    )
+
+    try:
+        checklist_module.build_manual_spx_0dte_trade(args)
+    except ValueError as exc:
+        assert "--entry-credit" in str(exc)
+    else:
+        assert False, "expected conflicting cashflow validation to fail"
 
 
 def test_grouped_trade_persistence(tmp_path):

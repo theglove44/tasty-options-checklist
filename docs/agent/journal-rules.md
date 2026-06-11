@@ -31,6 +31,8 @@ Do not describe planned or desired behavior as current behavior.
   - `.venv/bin/python tasty_checklist.py sync-journal`
   - `.venv/bin/python tasty_checklist.py journal`
   - `.venv/bin/python tasty_checklist.py stats`
+  - `.venv/bin/python tasty_checklist.py spx-0dte-add`
+  - `.venv/bin/python tasty_checklist.py spx-0dte-dashboard`
 - `journal` filters confirmed by help/code:
   - `--open`
   - `--closed`
@@ -59,10 +61,15 @@ Do not describe planned or desired behavior as current behavior.
 - Short single options and unknown complex groups are stored for review when risk cannot be safely defined.
 - Stats include win rate, realised P/L, expectancy, premium capture for credit trades, return on debit for debit trades, hold days, and group tables.
 - Stats count active `ADJUSTED` and `REVIEW` rows as open lifecycle trades but exclude linked split-repair marker rows from active open counts; unknown adjustment P/L is not included in realised expectancy.
+- `spx-0dte-add` manually creates SPX-only zero-DTE journal rows for dashboard use; it sets expiration to the trade date, `dte_at_entry = 0`, and marks realised P/L as `MANUAL` when `--pnl` is provided.
+- `spx-0dte-dashboard` writes a standalone HTML month calendar from journal rows for a selected symbol, defaulting to SPX.
+- The dashboard's default SPX view includes both `SPX` and tastytrade `SPXW` rows.
+- Dashboard inclusion is based on zero-DTE journal rows: explicit `dte_at_entry = 0`, or same opened date and expiration when DTE is missing.
+- Dashboard daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
 
 ## Do Not
 
 - Do not treat `trades.sqlite3` as source logic.
 - Do not commit personal trading data or account numbers.
-- Do not document manual `journal add` or `journal close` as current CLI behavior; `verify in code`.
+- Do not document generic manual `journal add` or `journal close` as current CLI behavior; `spx-0dte-add` and `journal-set-exit` are the confirmed manual commands.
 - Do not infer IVR, exits, or realised P/L when source data is missing.
