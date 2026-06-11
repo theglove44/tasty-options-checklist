@@ -91,6 +91,7 @@ from tasty_checklist import (
     scored_entry_quality,
     smallest_available_candidate,
     sort_symbol_results,
+    spx_0dte_history_trades_from_records,
     strategy_live_pnl,
     SymbolScanResult,
     sync_journal,
@@ -2692,6 +2693,87 @@ def closed_unknown_long_call_trade() -> JournalTrade:
     )
 
 
+def spxw_history_record(
+    symbol: str,
+    action: str,
+    quantity: int,
+    price: float,
+    executed_at: str,
+    order_id: str,
+) -> dict:
+    return {
+        "raw": {
+            "symbol": symbol,
+            "action": action,
+            "quantity": quantity,
+            "price": price,
+            "executed-at": executed_at,
+            "ext-global-order-number": order_id,
+        }
+    }
+
+
+def june_10_spxw_history_records() -> list[dict]:
+    return [
+        spxw_history_record("SPXW  260610P07360000", "Sell to Open", 1, 12.25, "2026-06-10T14:25:07+00:00", "474721951"),
+        spxw_history_record("SPXW  260610P07355000", "Buy to Open", 1, 11.05, "2026-06-10T14:25:07+00:00", "474721951"),
+        spxw_history_record("SPXW  260610P07360000", "Buy to Close", 1, 37.30, "2026-06-10T14:59:16+00:00", "474723008"),
+        spxw_history_record("SPXW  260610P07355000", "Sell to Close", 1, 34.90, "2026-06-10T14:59:16+00:00", "474723008"),
+        spxw_history_record("SPXW  260610C07360000", "Sell to Open", 1, 9.50, "2026-06-10T15:16:00+00:00", "474781552"),
+        spxw_history_record("SPXW  260610C07365000", "Buy to Open", 1, 8.25, "2026-06-10T15:16:00+00:00", "474781552"),
+        spxw_history_record("SPXW  260610C07365000", "Sell to Close", 1, 2.10, "2026-06-10T17:10:17+00:00", "474782276"),
+        spxw_history_record("SPXW  260610C07360000", "Buy to Close", 1, 2.60, "2026-06-10T17:10:17+00:00", "474782276"),
+    ]
+
+
+def test_spx_0dte_history_backfill_reconstructs_closed_intraday_spreads():
+    trades, skipped = spx_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
+    by_strategy = {trade.strategy_type: trade for trade in trades}
+
+    assert skipped == 0
+    assert set(by_strategy) == {"put-credit-spread", "call-credit-spread"}
+
+    put = by_strategy["put-credit-spread"]
+    assert put.symbol == "SPXW"
+    assert put.expiration == "2026-06-10"
+    assert put.dte_at_entry == 0
+    assert put.opened_at == "2026-06-10T14:25:07+00:00"
+    assert put.closed_at == "2026-06-10T14:59:16+00:00"
+    assert put.strikes == "7360/7355P"
+    assert put.entry_credit == 1.2
+    assert put.exit_debit == 2.4
+    assert put.net_opening_cashflow == 120.0
+    assert put.net_closing_cashflow == -240.0
+    assert put.realised_pnl == -120.0
+    assert put.max_risk == 380.0
+    assert put.realised_pnl_source == "FILL_RECONCILED"
+    assert put.status == "CLOSED"
+
+    call = by_strategy["call-credit-spread"]
+    assert call.strikes == "7360/7365C"
+    assert call.entry_credit == 1.25
+    assert call.exit_debit == 0.5
+    assert call.net_opening_cashflow == 125.0
+    assert call.net_closing_cashflow == -50.0
+    assert call.realised_pnl == 75.0
+    assert call.max_risk == 375.0
+
+
+def test_spx_0dte_history_backfill_skips_existing_equivalent_trade():
+    trades, _ = spx_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
+    existing_call = next(trade for trade in trades if trade.strategy_type == "call-credit-spread")
+
+    new_trades, skipped = spx_0dte_history_trades_from_records(
+        june_10_spxw_history_records(),
+        "acct",
+        [replace(existing_call, trade_id="already-synced")],
+    )
+
+    assert skipped == 1
+    assert len(new_trades) == 1
+    assert new_trades[0].strategy_type == "put-credit-spread"
+
+
 def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured=None):
     async def fake_get_account(session, settings, account_number):
         return SimpleNamespace(account_number="acct")
@@ -2717,11 +2799,15 @@ def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured
             )
         return fills
 
+    async def fake_backfill_spx_0dte_history_trades(session, account, source_account, days, debug=False):
+        return (0, 0)
+
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
     monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
     monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
     monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
     monkeypatch.setattr(checklist_module, "fetch_recent_closing_fills", fake_fetch_recent_closing_fills)
+    monkeypatch.setattr(checklist_module, "backfill_spx_0dte_history_trades", fake_backfill_spx_0dte_history_trades)
 
 
 def gm_iron_condor(put_short=70, put_long=67.5, call_short=82.5, call_long=85, put_avg=(0.55, 0.20), call_avg=(0.50, 0.00)):

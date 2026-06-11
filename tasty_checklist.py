@@ -490,6 +490,13 @@ class ReconciledClose:
     source: str = "FILL_RECONCILED"
 
 
+@dataclass(frozen=True)
+class HistoryOrderFills:
+    order_id: str
+    executed_at: datetime | None
+    fills: tuple[ClosingFill, ...]
+
+
 class PortfolioBucket(BaseModel):
     label: str
     grouped_strategies: int = 0
@@ -5287,6 +5294,303 @@ async def fetch_recent_closing_fills(
     return fills
 
 
+def raw_history_value(payload: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if payload.get(key) is not None:
+            return payload.get(key)
+    return None
+
+
+def history_order_id(payload: dict[str, Any]) -> str:
+    value = raw_history_value(
+        payload,
+        "order-id",
+        "order_id",
+        "ext-global-order-number",
+        "ext_global_order_number",
+        "id",
+    )
+    if value is not None:
+        return str(value)
+    symbol = raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "UNKNOWN"
+    timestamp = raw_history_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date") or "UNKNOWN"
+    action = raw_history_value(payload, "action", "transaction-sub-type", "transaction_sub_type") or "UNKNOWN"
+    return f"{symbol}-{timestamp}-{action}"
+
+
+def history_fill_from_raw(payload: dict[str, Any]) -> ClosingFill | None:
+    symbol = str(raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "")
+    parsed = parse_option_symbol(symbol)
+    if not parsed:
+        return None
+    action = normalize_order_action(raw_history_value(payload, "action", "transaction-sub-type", "transaction_sub_type"))
+    if action not in {"sell to open", "buy to open", "sell to close", "buy to close"}:
+        return None
+    try:
+        quantity = int(abs(float(raw_history_value(payload, "quantity"))))
+        price = float(raw_history_value(payload, "price"))
+    except (TypeError, ValueError):
+        return None
+    timestamp = raw_history_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date")
+    executed_at = parse_opened_at(str(timestamp)) if timestamp else None
+    return ClosingFill(
+        underlying=str(parsed["underlying"]).upper(),
+        expiration=parsed["expiration"],
+        option_type=parsed["option_type"],
+        strike=float(parsed["strike"]),
+        action=action,
+        quantity=quantity,
+        price=price,
+        executed_at=executed_at,
+        symbol=symbol,
+    )
+
+
+def history_order_groups(records: list[dict[str, Any]], actions: set[str]) -> list[HistoryOrderFills]:
+    grouped: dict[str, list[ClosingFill]] = {}
+    for record in records:
+        raw = record.get("raw", record)
+        if not isinstance(raw, dict):
+            continue
+        fill = history_fill_from_raw(raw)
+        if fill is None or normalize_order_action(fill.action) not in actions:
+            continue
+        grouped.setdefault(history_order_id(raw), []).append(fill)
+    groups = [
+        HistoryOrderFills(
+            order_id=order_id,
+            executed_at=min((fill.executed_at for fill in fills if fill.executed_at), default=None),
+            fills=tuple(sorted(fills, key=lambda fill: (fill.option_type, fill.strike, fill.action))),
+        )
+        for order_id, fills in grouped.items()
+    ]
+    return sorted(groups, key=lambda group: (group.executed_at or datetime.min.replace(tzinfo=timezone.utc), group.order_id))
+
+
+def spx_zero_dte_open_group(group: HistoryOrderFills) -> bool:
+    if not group.fills or group.executed_at is None:
+        return False
+    opened_on = group.executed_at.date()
+    return all(
+        fill.underlying.upper() in {"SPX", "SPXW"}
+        and fill.expiration == opened_on
+        and normalize_order_action(fill.action) in {"sell to open", "buy to open"}
+        for fill in group.fills
+    )
+
+
+def position_leg_from_open_history_fill(fill: ClosingFill) -> PositionLeg:
+    action = normalize_order_action(fill.action)
+    quantity = -abs(fill.quantity) if action == "sell to open" else abs(fill.quantity)
+    return PositionLeg(
+        symbol=fill.symbol or "",
+        underlying=fill.underlying.upper(),
+        expiration=fill.expiration,
+        option_type=fill.option_type,
+        strike=fill.strike,
+        quantity=quantity,
+        average_open_price=fill.price,
+    )
+
+
+def history_close_group_for_strategy(
+    strategy: OpenStrategy,
+    close_groups: list[HistoryOrderFills],
+    opened_at: datetime,
+    used_close_order_ids: set[str],
+) -> tuple[str, ReconciledClose] | None:
+    for group in close_groups:
+        if group.order_id in used_close_order_ids:
+            continue
+        if group.executed_at is None or group.executed_at < opened_at:
+            continue
+        used: set[int] = set()
+        matched: list[ClosingFill] = []
+        for leg in strategy.legs:
+            needed = abs(leg.quantity)
+            closed_qty = 0
+            for idx, fill in enumerate(group.fills):
+                if idx in used or not fill_matches_leg(fill, leg, opened_at):
+                    continue
+                used.add(idx)
+                matched.append(fill)
+                closed_qty += abs(fill.quantity)
+                if closed_qty >= needed:
+                    break
+            if closed_qty < needed:
+                break
+        else:
+            opening_cashflow = strategy_net_credit(strategy.legs)
+            closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
+            realised = round(opening_cashflow + closing_cashflow, 2)
+            per_share = abs(closing_cashflow) / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER)
+            return (
+                group.order_id,
+                ReconciledClose(
+                    closed_at=group.executed_at.isoformat(timespec="seconds"),
+                    net_closing_cashflow=closing_cashflow,
+                    realised_pnl=realised,
+                    exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
+                    exit_debit=round(per_share, 4) if closing_cashflow < 0 else None,
+                ),
+            )
+    return None
+
+
+def history_spx_0dte_trade_id(source_account: str | None, open_order_id: str, strategy: OpenStrategy) -> str:
+    raw = "|".join(
+        [
+            source_account or "default",
+            "spx-0dte-history",
+            open_order_id,
+            strategy.underlying,
+            strategy.strategy,
+            strategy.expiration.isoformat(),
+            strategy_strikes(strategy),
+            str(strategy.quantity),
+        ]
+    )
+    return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)[:160]
+
+
+def equivalent_history_trade_exists(trade: JournalTrade, existing: list[JournalTrade]) -> bool:
+    opened_on = journal_date(trade.opened_at)
+    for row in existing:
+        if row.trade_id == trade.trade_id:
+            return True
+        if journal_date(row.opened_at) != opened_on:
+            continue
+        if row.expiration != trade.expiration or row.strategy_type != trade.strategy_type:
+            continue
+        if row.strikes != trade.strikes or abs(row.quantity) != abs(trade.quantity):
+            continue
+        if row.symbol.upper() not in zero_dte_symbol_aliases(trade.symbol):
+            continue
+        if row.realised_pnl is not None and trade.realised_pnl is not None and round(row.realised_pnl, 2) != round(trade.realised_pnl, 2):
+            continue
+        return True
+    return False
+
+
+def journal_trade_from_spx_0dte_history(
+    strategy: OpenStrategy,
+    source_account: str | None,
+    open_order_id: str,
+    close_order_id: str,
+    opened_at: datetime,
+    close: ReconciledClose,
+) -> JournalTrade:
+    entry_credit_dollars = strategy_entry_credit(strategy)
+    entry_debit_dollars = strategy_entry_debit(strategy)
+    entry_credit = (
+        round(entry_credit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
+        if entry_credit_dollars is not None
+        else None
+    )
+    entry_debit = (
+        round(entry_debit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
+        if entry_debit_dollars is not None
+        else None
+    )
+    max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+    premium_capture_value = (
+        round(close.realised_pnl / entry_credit_dollars, 4)
+        if entry_credit_dollars not in {None, 0}
+        else None
+    )
+    return JournalTrade(
+        trade_id=history_spx_0dte_trade_id(source_account, open_order_id, strategy),
+        opened_at=opened_at.isoformat(timespec="seconds"),
+        closed_at=close.closed_at,
+        symbol=strategy.underlying,
+        strategy_type=strategy.strategy,
+        expiration=strategy.expiration.isoformat(),
+        dte_at_entry=0,
+        quantity=strategy.quantity,
+        strikes=strategy_strikes(strategy),
+        entry_credit=entry_credit,
+        exit_debit=close.exit_debit,
+        max_risk=max_risk,
+        realised_pnl=close.realised_pnl,
+        pnl_pct_of_max=round(close.realised_pnl / max_risk, 4) if max_risk not in {None, 0} else None,
+        winner=close.realised_pnl > 0,
+        status="CLOSED",
+        notes=f"SPX 0DTE history backfill; open order {open_order_id}; close order {close_order_id}",
+        tags="[SPX-0DTE] [HISTORY-BACKFILL]",
+        source_account=source_account,
+        entry_debit=entry_debit,
+        exit_credit=close.exit_credit,
+        net_opening_cashflow=strategy_net_credit(strategy.legs),
+        net_closing_cashflow=close.net_closing_cashflow,
+        realised_pnl_source=close.source,
+        legs_json=journal_leg_payload(strategy),
+        opening_side=strategy.opening_side,
+        max_profit=entry_credit_dollars,
+        premium_capture=premium_capture_value,
+    )
+
+
+def spx_0dte_history_trades_from_records(
+    records: list[dict[str, Any]],
+    source_account: str | None,
+    existing: list[JournalTrade],
+) -> tuple[list[JournalTrade], int]:
+    open_groups = [group for group in history_order_groups(records, {"sell to open", "buy to open"}) if spx_zero_dte_open_group(group)]
+    close_groups = history_order_groups(records, {"sell to close", "buy to close"})
+    used_close_order_ids: set[str] = set()
+    trades: list[JournalTrade] = []
+    skipped = 0
+    for group in open_groups:
+        opened_at = group.executed_at
+        if opened_at is None:
+            skipped += 1
+            continue
+        strategies = group_open_strategies([position_leg_from_open_history_fill(fill) for fill in group.fills])
+        if len(strategies) != 1 or strategies[0].strategy not in {"put-credit-spread", "call-credit-spread", "iron-condor"}:
+            skipped += 1
+            continue
+        strategy = strategies[0]
+        matched_close = history_close_group_for_strategy(strategy, close_groups, opened_at, used_close_order_ids)
+        if matched_close is None:
+            skipped += 1
+            continue
+        close_order_id, close = matched_close
+        trade = journal_trade_from_spx_0dte_history(strategy, source_account, group.order_id, close_order_id, opened_at, close)
+        if equivalent_history_trade_exists(trade, existing + trades):
+            skipped += 1
+            used_close_order_ids.add(close_order_id)
+            continue
+        trades.append(trade)
+        used_close_order_ids.add(close_order_id)
+    return trades, skipped
+
+
+async def backfill_spx_0dte_history_trades(
+    session: Any,
+    account: Any,
+    source_account: str | None,
+    days: int,
+    debug: bool = False,
+) -> tuple[int, int]:
+    end = date.today()
+    start = end - timedelta(days=max(int(days), 1))
+    try:
+        records = await fetch_account_history(session, account, start, end, None)
+    except Exception as exc:
+        if debug:
+            console.print(f"[yellow]SPX 0DTE history backfill unavailable: {type(exc).__name__}: {exc}[/yellow]")
+        return 0, 0
+    existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    trades, skipped = spx_0dte_history_trades_from_records(records, source_account, existing)
+    imported = 0
+    for trade in trades:
+        if journal_db.upsert_trade(trade, DB_PATH):
+            imported += 1
+    if debug:
+        console.print(f"SPX 0DTE history backfill candidates {len(trades)} imported {imported} skipped {skipped}")
+    return imported, skipped
+
+
 def closed_unknown_journal_trades(source_account: str | None) -> list[JournalTrade]:
     trades = journal_db.list_trades({"status": "CLOSED", "limit": 100000}, DB_PATH)
     return [
@@ -5690,6 +5994,13 @@ async def sync_journal(args: argparse.Namespace) -> None:
     repaired, repair_unknown = await repair_closed_unknown_journal_trades(
         session, account, source_account, closed_at, debug_fills
     )
+    spx_history_days = int(getattr(args, "spx_0dte_backfill_days", 7) or 0)
+    spx_history_imported = 0
+    spx_history_skipped = 0
+    if spx_history_days > 0:
+        spx_history_imported, spx_history_skipped = await backfill_spx_0dte_history_trades(
+            session, account, source_account, spx_history_days, debug_fills
+        )
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
@@ -5700,6 +6011,8 @@ async def sync_journal(args: argparse.Namespace) -> None:
         f"closed trades unknown {unknown_closed}",
         f"closed unknown repairs {repaired}",
         f"closed unknown still unknown {repair_unknown}",
+        f"SPX 0DTE history backfilled {spx_history_imported}",
+        f"SPX 0DTE history skipped {spx_history_skipped}",
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
@@ -7011,6 +7324,12 @@ More detail:
     sync_p.add_argument("--debug", action="store_true")
     sync_p.add_argument("--debug-fills", action="store_true")
     sync_p.add_argument("--debug-adjustments", action="store_true")
+    sync_p.add_argument(
+        "--spx-0dte-backfill-days",
+        type=int,
+        default=7,
+        help="Backfill closed SPX/SPXW 0DTE spreads from recent account history; set 0 to disable.",
+    )
 
     history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
     history_import_p.add_argument("--start-date", type=parse_cli_date, required=True)
