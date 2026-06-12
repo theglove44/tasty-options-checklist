@@ -9,8 +9,10 @@ from typing import Any, Literal
 
 from .models import (
     JournalTrade,
+    NormalizedHistoryFill,
     RawAccountTransaction,
     TradeEvent,
+    NORMALIZED_HISTORY_FILL_COLUMNS,
     RAW_ACCOUNT_TRANSACTION_COLUMNS,
     TRADE_COLUMNS,
     TRADE_EVENT_COLUMNS,
@@ -93,6 +95,44 @@ CREATE TABLE IF NOT EXISTS raw_account_transactions (
 """
 
 
+NORMALIZED_HISTORY_FILL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS normalized_history_fills (
+    fill_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    raw_id INTEGER NOT NULL,
+    source_account TEXT NOT NULL,
+    external_id TEXT,
+    order_id TEXT,
+    global_order_id TEXT,
+    leg_count INTEGER,
+    executed_at TEXT,
+    transaction_date TEXT,
+    transaction_type TEXT,
+    transaction_sub_type TEXT,
+    action TEXT,
+    instrument_type TEXT,
+    symbol TEXT,
+    underlying_symbol TEXT,
+    occ_symbol TEXT,
+    expiration TEXT,
+    strike REAL,
+    option_type TEXT,
+    quantity REAL,
+    price REAL,
+    gross_value REAL,
+    net_value REAL,
+    commission REAL,
+    clearing_fees REAL,
+    regulatory_fees REAL,
+    proprietary_index_option_fees REAL,
+    open_close TEXT,
+    side TEXT,
+    normalization_status TEXT NOT NULL,
+    normalization_reason TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+)
+"""
+
+
 MIGRATIONS: dict[str, str] = {
     "trade_id": "ALTER TABLE trades ADD COLUMN trade_id TEXT",
     "opened_at": "ALTER TABLE trades ADD COLUMN opened_at TEXT",
@@ -159,6 +199,42 @@ RAW_ACCOUNT_TRANSACTION_MIGRATIONS: dict[str, str] = {
 }
 
 
+NORMALIZED_HISTORY_FILL_MIGRATIONS: dict[str, str] = {
+    "fill_id": "ALTER TABLE normalized_history_fills ADD COLUMN fill_id INTEGER",
+    "raw_id": "ALTER TABLE normalized_history_fills ADD COLUMN raw_id INTEGER",
+    "source_account": "ALTER TABLE normalized_history_fills ADD COLUMN source_account TEXT",
+    "external_id": "ALTER TABLE normalized_history_fills ADD COLUMN external_id TEXT",
+    "order_id": "ALTER TABLE normalized_history_fills ADD COLUMN order_id TEXT",
+    "global_order_id": "ALTER TABLE normalized_history_fills ADD COLUMN global_order_id TEXT",
+    "leg_count": "ALTER TABLE normalized_history_fills ADD COLUMN leg_count INTEGER",
+    "executed_at": "ALTER TABLE normalized_history_fills ADD COLUMN executed_at TEXT",
+    "transaction_date": "ALTER TABLE normalized_history_fills ADD COLUMN transaction_date TEXT",
+    "transaction_type": "ALTER TABLE normalized_history_fills ADD COLUMN transaction_type TEXT",
+    "transaction_sub_type": "ALTER TABLE normalized_history_fills ADD COLUMN transaction_sub_type TEXT",
+    "action": "ALTER TABLE normalized_history_fills ADD COLUMN action TEXT",
+    "instrument_type": "ALTER TABLE normalized_history_fills ADD COLUMN instrument_type TEXT",
+    "symbol": "ALTER TABLE normalized_history_fills ADD COLUMN symbol TEXT",
+    "underlying_symbol": "ALTER TABLE normalized_history_fills ADD COLUMN underlying_symbol TEXT",
+    "occ_symbol": "ALTER TABLE normalized_history_fills ADD COLUMN occ_symbol TEXT",
+    "expiration": "ALTER TABLE normalized_history_fills ADD COLUMN expiration TEXT",
+    "strike": "ALTER TABLE normalized_history_fills ADD COLUMN strike REAL",
+    "option_type": "ALTER TABLE normalized_history_fills ADD COLUMN option_type TEXT",
+    "quantity": "ALTER TABLE normalized_history_fills ADD COLUMN quantity REAL",
+    "price": "ALTER TABLE normalized_history_fills ADD COLUMN price REAL",
+    "gross_value": "ALTER TABLE normalized_history_fills ADD COLUMN gross_value REAL",
+    "net_value": "ALTER TABLE normalized_history_fills ADD COLUMN net_value REAL",
+    "commission": "ALTER TABLE normalized_history_fills ADD COLUMN commission REAL",
+    "clearing_fees": "ALTER TABLE normalized_history_fills ADD COLUMN clearing_fees REAL",
+    "regulatory_fees": "ALTER TABLE normalized_history_fills ADD COLUMN regulatory_fees REAL",
+    "proprietary_index_option_fees": "ALTER TABLE normalized_history_fills ADD COLUMN proprietary_index_option_fees REAL",
+    "open_close": "ALTER TABLE normalized_history_fills ADD COLUMN open_close TEXT",
+    "side": "ALTER TABLE normalized_history_fills ADD COLUMN side TEXT",
+    "normalization_status": "ALTER TABLE normalized_history_fills ADD COLUMN normalization_status TEXT",
+    "normalization_reason": "ALTER TABLE normalized_history_fills ADD COLUMN normalization_reason TEXT DEFAULT ''",
+    "created_at": "ALTER TABLE normalized_history_fills ADD COLUMN created_at TEXT",
+}
+
+
 def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
@@ -213,6 +289,7 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         conn.execute(SCHEMA)
         conn.execute(EVENT_SCHEMA)
         conn.execute(RAW_ACCOUNT_TRANSACTION_SCHEMA)
+        conn.execute(NORMALIZED_HISTORY_FILL_SCHEMA)
         rows = table_info(conn)
         if legacy_constraints_need_rebuild(rows):
             rebuild_trades_table(conn, rows)
@@ -228,6 +305,10 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         raw_existing = {row["name"] for row in conn.execute("PRAGMA table_info(raw_account_transactions)").fetchall()}
         for column, statement in RAW_ACCOUNT_TRANSACTION_MIGRATIONS.items():
             if column not in raw_existing:
+                conn.execute(statement)
+        normalized_existing = {row["name"] for row in conn.execute("PRAGMA table_info(normalized_history_fills)").fetchall()}
+        for column, statement in NORMALIZED_HISTORY_FILL_MIGRATIONS.items():
+            if column not in normalized_existing:
                 conn.execute(statement)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_trade_id ON trades(trade_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status)")
@@ -251,6 +332,36 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
             """
             CREATE INDEX IF NOT EXISTS idx_raw_account_transactions_status
             ON raw_account_transactions(normalization_status)
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_normalized_history_fills_raw_id
+            ON normalized_history_fills(raw_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_normalized_history_fills_account_executed_at
+            ON normalized_history_fills(source_account, executed_at)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_normalized_history_fills_account_order_id
+            ON normalized_history_fills(source_account, order_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_normalized_history_fills_underlying_expiration
+            ON normalized_history_fills(underlying_symbol, expiration)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_normalized_history_fills_status
+            ON normalized_history_fills(normalization_status)
             """
         )
 
@@ -281,6 +392,14 @@ def row_to_raw_account_transaction(row: sqlite3.Row) -> RawAccountTransaction:
     data["normalization_status"] = data["normalization_status"] or "RAW"
     data["notes"] = data["notes"] or ""
     return RawAccountTransaction(**data)
+
+
+def row_to_normalized_history_fill(row: sqlite3.Row) -> NormalizedHistoryFill:
+    data = {column: row[column] if column in row.keys() else None for column in NORMALIZED_HISTORY_FILL_COLUMNS}
+    data["raw_id"] = int(data["raw_id"])
+    data["normalization_status"] = data["normalization_status"] or "MISSING_REQUIRED_FIELD"
+    data["normalization_reason"] = data["normalization_reason"] or ""
+    return NormalizedHistoryFill(**data)
 
 
 def canonical_raw_json(raw_payload: Any) -> str:
@@ -366,6 +485,55 @@ def list_raw_account_transactions(
             params + [limit],
         ).fetchall()
     return [row_to_raw_account_transaction(row) for row in rows]
+
+
+def upsert_normalized_history_fill(
+    fill: NormalizedHistoryFill,
+    path: Path = DEFAULT_DB_PATH,
+) -> Literal["inserted", "skipped"]:
+    init_db(path)
+    data = asdict(fill)
+    columns = [column for column in NORMALIZED_HISTORY_FILL_COLUMNS if column != "fill_id"]
+    values = [data[column] for column in columns]
+    with connect(path) as conn:
+        cur = conn.execute(
+            f"""
+            INSERT OR IGNORE INTO normalized_history_fills ({", ".join(columns)})
+            VALUES ({", ".join("?" for _ in columns)})
+            """,
+            values,
+        )
+        return "inserted" if cur.rowcount else "skipped"
+
+
+def list_normalized_history_fills(
+    filters: dict[str, Any] | None = None,
+    path: Path = DEFAULT_DB_PATH,
+) -> list[NormalizedHistoryFill]:
+    init_db(path)
+    filters = filters or {}
+    where: list[str] = []
+    params: list[Any] = []
+    if account := filters.get("account"):
+        where.append("source_account = ?")
+        params.append(str(account))
+    if status := filters.get("status"):
+        where.append("normalization_status = ?")
+        params.append(str(status))
+    limit = int(filters.get("limit") or 50)
+    where_clause = f"WHERE {' AND '.join(where)}" if where else ""
+    with connect(path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(NORMALIZED_HISTORY_FILL_COLUMNS)}
+            FROM normalized_history_fills
+            {where_clause}
+            ORDER BY COALESCE(executed_at, transaction_date, created_at) DESC, fill_id DESC
+            LIMIT ?
+            """,
+            params + [limit],
+        ).fetchall()
+    return [row_to_normalized_history_fill(row) for row in rows]
 
 
 def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:

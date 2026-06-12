@@ -15,6 +15,7 @@ import traceback
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -33,6 +34,14 @@ from journal import db as journal_db
 from journal.models import JournalTrade, TradeEvent
 from journal.stats import best_worst_setup, group_stats, stat_block
 from tasty.history import fetch_account_history, raw_history_external_id, raw_history_transaction_time
+from tasty.history_normalization import (
+    MISSING_REQUIRED_FIELD,
+    NON_TRADE,
+    NORMALIZED,
+    UNPARSEABLE_SYMBOL,
+    UNSUPPORTED_INSTRUMENT,
+    normalize_raw_account_transaction,
+)
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
 
@@ -6981,6 +6990,114 @@ def show_history_raw(args: argparse.Namespace) -> None:
         console.print(Panel("\n".join(f"{row.raw_id}: {row.raw_json}" for row in rows), title="Raw JSON", border_style="blue", box=box.ROUNDED))
 
 
+def history_normalize(args: argparse.Namespace) -> None:
+    raw_rows = journal_db.list_raw_account_transactions(
+        {
+            "account": args.account,
+            "status": "RAW",
+            "limit": args.limit,
+        },
+        DB_PATH,
+    )
+    counts: Counter[str] = Counter()
+    skipped = 0
+    errors = 0
+    debug_lines: list[str] = []
+    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for raw in raw_rows:
+        try:
+            candidate = normalize_raw_account_transaction(raw, created_at=created_at)
+            result = journal_db.upsert_normalized_history_fill(candidate, DB_PATH)
+        except Exception as exc:
+            errors += 1
+            if args.debug:
+                debug_lines.append(f"raw_id {raw.raw_id}: {type(exc).__name__}: {exc}")
+            continue
+        if result == "inserted":
+            counts[candidate.normalization_status] += 1
+            if args.debug and candidate.normalization_status != NORMALIZED:
+                debug_lines.append(
+                    f"raw_id {raw.raw_id}: {candidate.normalization_status} - {candidate.normalization_reason}"
+                )
+        else:
+            skipped += 1
+
+    print("History normalize")
+    print(f"Read raw rows: {len(raw_rows)}")
+    print(f"Normalized: {counts[NORMALIZED]}")
+    print(f"Unsupported instrument: {counts[UNSUPPORTED_INSTRUMENT]}")
+    print(f"Non-trade: {counts[NON_TRADE]}")
+    print(f"Unparseable: {counts[UNPARSEABLE_SYMBOL]}")
+    print(f"Missing fields: {counts[MISSING_REQUIRED_FIELD]}")
+    print(f"Skipped existing: {skipped}")
+    print(f"Errors: {errors}")
+    print("No journal rows were changed.")
+    if args.debug and debug_lines:
+        console.print(
+            Panel(
+                "\n".join(debug_lines[:200]),
+                title="History Normalize Debug",
+                border_style="blue",
+                box=box.ROUNDED,
+            )
+        )
+
+
+def format_history_fill_number(value: float | None) -> str:
+    if value is None:
+        return ""
+    return f"{value:g}"
+
+
+def show_history_fills(args: argparse.Namespace) -> None:
+    rows = journal_db.list_normalized_history_fills(
+        {
+            "account": args.account,
+            "status": args.status,
+            "limit": args.limit,
+        },
+        DB_PATH,
+    )
+    console.print(Panel(f"Rows: {len(rows)}\nNo journal rows were changed.", title="History Fills", border_style="cyan", box=box.ROUNDED))
+    table = Table(title="Normalized History Fills", box=box.SIMPLE_HEAVY)
+    table.add_column("fill_id", justify="right")
+    table.add_column("raw_id", justify="right")
+    table.add_column("account")
+    table.add_column("executed_at")
+    table.add_column("status")
+    table.add_column("underlying")
+    table.add_column("expiry")
+    table.add_column("strike", justify="right")
+    table.add_column("type")
+    table.add_column("side")
+    table.add_column("open_close")
+    table.add_column("order_id")
+    for row in rows:
+        table.add_row(
+            str(row.fill_id or ""),
+            str(row.raw_id),
+            row.source_account,
+            row.executed_at or row.transaction_date or "",
+            row.normalization_status,
+            row.underlying_symbol or "",
+            row.expiration or "",
+            format_history_fill_number(row.strike),
+            row.option_type or "",
+            row.side or "",
+            row.open_close or "",
+            row.order_id or "",
+        )
+    console.print(table)
+    if args.debug and rows:
+        lines = [
+            f"{row.fill_id}: raw_id {row.raw_id} {row.normalization_status} {row.normalization_reason}".rstrip()
+            for row in rows
+            if row.normalization_reason
+        ]
+        if lines:
+            console.print(Panel("\n".join(lines), title="Normalization Reasons", border_style="blue", box=box.ROUNDED))
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -7350,6 +7467,17 @@ More detail:
     history_raw_p.add_argument("--status")
     history_raw_p.add_argument("--debug", action="store_true")
 
+    history_normalize_p = sub.add_parser("history-normalize", help="Normalize raw account history into candidate fill rows.")
+    history_normalize_p.add_argument("--limit", type=int, default=100)
+    history_normalize_p.add_argument("--account")
+    history_normalize_p.add_argument("--debug", action="store_true")
+
+    history_fills_p = sub.add_parser("history-fills", help="Show normalized account-history candidate fills.")
+    history_fills_p.add_argument("--limit", type=int, default=50)
+    history_fills_p.add_argument("--account")
+    history_fills_p.add_argument("--status")
+    history_fills_p.add_argument("--debug", action="store_true")
+
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
@@ -7438,6 +7566,10 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await history_import(args)
     elif args.command == "history-raw":
         show_history_raw(args)
+    elif args.command == "history-normalize":
+        history_normalize(args)
+    elif args.command == "history-fills":
+        show_history_fills(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":

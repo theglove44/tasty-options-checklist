@@ -17,6 +17,8 @@ Do not describe planned or desired behavior as current behavior.
 - Default database path is `trades.sqlite3`.
 - Schema and migrations are defined in `journal/db.py`.
 - Trade rows map to `JournalTrade` in `journal/models.py`.
+- Raw historical account-history rows are stored in `raw_account_transactions`.
+- Stage 3 normalized historical candidate rows are stored in `normalized_history_fills`, linked one-to-one by `raw_id`.
 - Journal rows support credit and debit openings with nullable `entry_credit`, `entry_debit`, `opening_side`, `max_risk`, `max_profit`, and `premium_capture`.
 - `init_db()` creates the `trades` table and missing known columns.
 - Indexes are created for:
@@ -24,6 +26,8 @@ Do not describe planned or desired behavior as current behavior.
   - `status`
   - `symbol`
   - `strategy_type`
+  - raw transaction account/hash/status lookups
+  - normalized history fill raw id, account/time, account/order, underlying/expiration, and status lookups
 
 ## Confirmed Commands
 
@@ -31,6 +35,10 @@ Do not describe planned or desired behavior as current behavior.
   - `.venv/bin/python tasty_checklist.py sync-journal`
   - `.venv/bin/python tasty_checklist.py journal`
   - `.venv/bin/python tasty_checklist.py stats`
+  - `.venv/bin/python tasty_checklist.py history-import`
+  - `.venv/bin/python tasty_checklist.py history-raw`
+  - `.venv/bin/python tasty_checklist.py history-normalize`
+  - `.venv/bin/python tasty_checklist.py history-fills`
   - `.venv/bin/python tasty_checklist.py spx-0dte-add`
   - `.venv/bin/python tasty_checklist.py spx-0dte-dashboard`
 - `journal` filters confirmed by help/code:
@@ -68,6 +76,9 @@ Do not describe planned or desired behavior as current behavior.
 - The dashboard's default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index.
 - Dashboard inclusion is based on zero-DTE journal rows: explicit `dte_at_entry = 0`, or same opened date and expiration when DTE is missing.
 - Dashboard day cells show compact per-trade P/L values with the normalized index label only, while daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
+- `history-import` stores raw tastytrade account-history payloads without writing to `trades` or `trade_events`.
+- `history-normalize` reads RAW account-history rows and writes one audit candidate row per raw row to `normalized_history_fills`, marking futures options as `UNSUPPORTED_INSTRUMENT` and money movements as `NON_TRADE`.
+- `history-fills` displays normalized historical candidate rows without reconstructing lifecycles or mutating journal rows.
 
 ## Do Not
 

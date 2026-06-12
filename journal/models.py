@@ -69,6 +69,42 @@ class RawAccountTransaction:
     notes: str = ""
 
 
+@dataclass(frozen=True)
+class NormalizedHistoryFill:
+    fill_id: int | None
+    raw_id: int
+    source_account: str
+    external_id: str | None = None
+    order_id: str | None = None
+    global_order_id: str | None = None
+    leg_count: int | None = None
+    executed_at: str | None = None
+    transaction_date: str | None = None
+    transaction_type: str | None = None
+    transaction_sub_type: str | None = None
+    action: str | None = None
+    instrument_type: str | None = None
+    symbol: str | None = None
+    underlying_symbol: str | None = None
+    occ_symbol: str | None = None
+    expiration: str | None = None
+    strike: float | None = None
+    option_type: str | None = None
+    quantity: float | None = None
+    price: float | None = None
+    gross_value: float | None = None
+    net_value: float | None = None
+    commission: float | None = None
+    clearing_fees: float | None = None
+    regulatory_fees: float | None = None
+    proprietary_index_option_fees: float | None = None
+    open_close: str | None = None
+    side: str | None = None
+    normalization_status: str = "MISSING_REQUIRED_FIELD"
+    normalization_reason: str = ""
+    created_at: str = ""
+
+
 TRADE_COLUMNS = [
     "trade_id",
     "opened_at",
@@ -132,4 +168,40 @@ RAW_ACCOUNT_TRANSACTION_COLUMNS = [
     "raw_hash",
     "normalization_status",
     "notes",
+]
+
+
+NORMALIZED_HISTORY_FILL_COLUMNS = [
+    "fill_id",
+    "raw_id",
+    "source_account",
+    "external_id",
+    "order_id",
+    "global_order_id",
+    "leg_count",
+    "executed_at",
+    "transaction_date",
+    "transaction_type",
+    "transaction_sub_type",
+    "action",
+    "instrument_type",
+    "symbol",
+    "underlying_symbol",
+    "occ_symbol",
+    "expiration",
+    "strike",
+    "option_type",
+    "quantity",
+    "price",
+    "gross_value",
+    "net_value",
+    "commission",
+    "clearing_fees",
+    "regulatory_fees",
+    "proprietary_index_option_fees",
+    "open_close",
+    "side",
+    "normalization_status",
+    "normalization_reason",
+    "created_at",
 ]
