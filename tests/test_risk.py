@@ -2208,6 +2208,7 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     html = written.read_text(encoding="utf-8")
     assert written == output
     assert "INDEX 0DTE Dashboard" in html
+    assert '<meta http-equiv="refresh" content="30">' in html
     assert "+$75 - SPX" in html
     assert "+$70 - RUT" in html
     assert "UNKNOWN - SPX" in html
@@ -2220,10 +2221,49 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert "-$25" not in html
 
 
+def test_sync_journal_updates_persistent_index_zero_dte_dashboard(monkeypatch, tmp_path, capsys):
+    db_path = tmp_path / "journal.sqlite3"
+    output = tmp_path / "index-0dte-dashboard.html"
+    trade_date = date.today().replace(day=1).isoformat()
+    journal_db.upsert_trade(sample_spx_0dte_trade("SPX-TRADE-ID", trade_date, -115.0, symbol="SPX"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("RUT-TRADE-ID", trade_date, 70.0, symbol="RUT"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("SPY-TRADE-ID", trade_date, 999.0, symbol="SPY"), db_path)
+    install_sync_journal_fakes(monkeypatch, [], db_path, [])
+
+    asyncio.run(
+        sync_journal(
+            SimpleNamespace(
+                account=None,
+                quote_timeout=0,
+                debug=False,
+                debug_fills=False,
+                debug_adjustments=False,
+                index_0dte_backfill_days=0,
+                dashboard_output=str(output),
+                no_dashboard=False,
+            )
+        )
+    )
+
+    html = output.read_text(encoding="utf-8")
+    assert "+$70 - RUT" in html
+    assert "-$115 - SPX" in html
+    assert "+$999" not in html
+    assert "SPY-TRADE-ID" not in html
+    assert "0DTE dashboard updated" in capsys.readouterr().out
+
+
 def test_zero_dte_dashboard_parser_defaults_to_index_view():
     args = build_parser().parse_args(["spx-0dte-dashboard"])
 
     assert args.symbol == "INDEX"
+
+
+def test_sync_journal_parser_updates_dashboard_by_default():
+    args = build_parser().parse_args(["sync-journal"])
+
+    assert args.dashboard_output == "index-0dte-dashboard.html"
+    assert args.no_dashboard is False
 
 
 def test_spx_zero_dte_add_creates_dashboard_visible_journal_row(tmp_path, monkeypatch):
