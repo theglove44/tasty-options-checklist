@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import calendar
+import html
 import inspect
 import json
 import os
@@ -12,6 +14,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -29,6 +32,7 @@ from rich.text import Text
 from journal import db as journal_db
 from journal.models import JournalTrade, TradeEvent
 from journal.stats import best_worst_setup, group_stats, stat_block
+from tasty.history import fetch_account_history, raw_history_external_id, raw_history_transaction_time
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
 
@@ -484,6 +488,16 @@ class ReconciledClose:
     exit_credit: float | None
     exit_debit: float | None
     source: str = "FILL_RECONCILED"
+
+
+@dataclass(frozen=True)
+class HistoryOrderFills:
+    order_id: str
+    executed_at: datetime | None
+    fills: tuple[ClosingFill, ...]
+
+
+INDEX_0DTE_HISTORY_ROOTS = {"SPX", "SPXW", "RUT", "RUTW"}
 
 
 class PortfolioBucket(BaseModel):
@@ -5283,6 +5297,304 @@ async def fetch_recent_closing_fills(
     return fills
 
 
+def raw_history_value(payload: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if payload.get(key) is not None:
+            return payload.get(key)
+    return None
+
+
+def history_order_id(payload: dict[str, Any]) -> str:
+    value = raw_history_value(
+        payload,
+        "order-id",
+        "order_id",
+        "ext-global-order-number",
+        "ext_global_order_number",
+        "id",
+    )
+    if value is not None:
+        return str(value)
+    symbol = raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "UNKNOWN"
+    timestamp = raw_history_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date") or "UNKNOWN"
+    action = raw_history_value(payload, "action", "transaction-sub-type", "transaction_sub_type") or "UNKNOWN"
+    return f"{symbol}-{timestamp}-{action}"
+
+
+def history_fill_from_raw(payload: dict[str, Any]) -> ClosingFill | None:
+    symbol = str(raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "")
+    parsed = parse_option_symbol(symbol)
+    if not parsed:
+        return None
+    action = normalize_order_action(raw_history_value(payload, "action", "transaction-sub-type", "transaction_sub_type"))
+    if action not in {"sell to open", "buy to open", "sell to close", "buy to close"}:
+        return None
+    try:
+        quantity = int(abs(float(raw_history_value(payload, "quantity"))))
+        price = float(raw_history_value(payload, "price"))
+    except (TypeError, ValueError):
+        return None
+    timestamp = raw_history_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date")
+    executed_at = parse_opened_at(str(timestamp)) if timestamp else None
+    underlying = raw_history_value(payload, "underlying-symbol", "underlying_symbol", "underlying")
+    return ClosingFill(
+        underlying=str(underlying or parsed["underlying"]).upper(),
+        expiration=parsed["expiration"],
+        option_type=parsed["option_type"],
+        strike=float(parsed["strike"]),
+        action=action,
+        quantity=quantity,
+        price=price,
+        executed_at=executed_at,
+        symbol=symbol,
+    )
+
+
+def history_order_groups(records: list[dict[str, Any]], actions: set[str]) -> list[HistoryOrderFills]:
+    grouped: dict[str, list[ClosingFill]] = {}
+    for record in records:
+        raw = record.get("raw", record)
+        if not isinstance(raw, dict):
+            continue
+        fill = history_fill_from_raw(raw)
+        if fill is None or normalize_order_action(fill.action) not in actions:
+            continue
+        grouped.setdefault(history_order_id(raw), []).append(fill)
+    groups = [
+        HistoryOrderFills(
+            order_id=order_id,
+            executed_at=min((fill.executed_at for fill in fills if fill.executed_at), default=None),
+            fills=tuple(sorted(fills, key=lambda fill: (fill.option_type, fill.strike, fill.action))),
+        )
+        for order_id, fills in grouped.items()
+    ]
+    return sorted(groups, key=lambda group: (group.executed_at or datetime.min.replace(tzinfo=timezone.utc), group.order_id))
+
+
+def index_zero_dte_open_group(group: HistoryOrderFills) -> bool:
+    if not group.fills or group.executed_at is None:
+        return False
+    opened_on = group.executed_at.date()
+    return all(
+        fill.underlying.upper() in INDEX_0DTE_HISTORY_ROOTS
+        and fill.expiration == opened_on
+        and normalize_order_action(fill.action) in {"sell to open", "buy to open"}
+        for fill in group.fills
+    )
+
+
+def position_leg_from_open_history_fill(fill: ClosingFill) -> PositionLeg:
+    action = normalize_order_action(fill.action)
+    quantity = -abs(fill.quantity) if action == "sell to open" else abs(fill.quantity)
+    return PositionLeg(
+        symbol=fill.symbol or "",
+        underlying=fill.underlying.upper(),
+        expiration=fill.expiration,
+        option_type=fill.option_type,
+        strike=fill.strike,
+        quantity=quantity,
+        average_open_price=fill.price,
+    )
+
+
+def history_close_group_for_strategy(
+    strategy: OpenStrategy,
+    close_groups: list[HistoryOrderFills],
+    opened_at: datetime,
+    used_close_order_ids: set[str],
+) -> tuple[str, ReconciledClose] | None:
+    for group in close_groups:
+        if group.order_id in used_close_order_ids:
+            continue
+        if group.executed_at is None or group.executed_at < opened_at:
+            continue
+        used: set[int] = set()
+        matched: list[ClosingFill] = []
+        for leg in strategy.legs:
+            needed = abs(leg.quantity)
+            closed_qty = 0
+            for idx, fill in enumerate(group.fills):
+                if idx in used or not fill_matches_leg(fill, leg, opened_at):
+                    continue
+                used.add(idx)
+                matched.append(fill)
+                closed_qty += abs(fill.quantity)
+                if closed_qty >= needed:
+                    break
+            if closed_qty < needed:
+                break
+        else:
+            opening_cashflow = strategy_net_credit(strategy.legs)
+            closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
+            realised = round(opening_cashflow + closing_cashflow, 2)
+            per_share = abs(closing_cashflow) / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER)
+            return (
+                group.order_id,
+                ReconciledClose(
+                    closed_at=group.executed_at.isoformat(timespec="seconds"),
+                    net_closing_cashflow=closing_cashflow,
+                    realised_pnl=realised,
+                    exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
+                    exit_debit=round(per_share, 4) if closing_cashflow < 0 else None,
+                ),
+            )
+    return None
+
+
+def history_index_0dte_trade_id(source_account: str | None, open_order_id: str, strategy: OpenStrategy) -> str:
+    raw = "|".join(
+        [
+            source_account or "default",
+            "index-0dte-history",
+            open_order_id,
+            strategy.underlying,
+            strategy.strategy,
+            strategy.expiration.isoformat(),
+            strategy_strikes(strategy),
+            str(strategy.quantity),
+        ]
+    )
+    return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)[:160]
+
+
+def equivalent_history_trade_exists(trade: JournalTrade, existing: list[JournalTrade]) -> bool:
+    opened_on = journal_date(trade.opened_at)
+    for row in existing:
+        if row.trade_id == trade.trade_id:
+            return True
+        if journal_date(row.opened_at) != opened_on:
+            continue
+        if row.expiration != trade.expiration or row.strategy_type != trade.strategy_type:
+            continue
+        if row.strikes != trade.strikes or abs(row.quantity) != abs(trade.quantity):
+            continue
+        if row.symbol.upper() not in zero_dte_symbol_aliases(trade.symbol):
+            continue
+        if row.realised_pnl is not None and trade.realised_pnl is not None and round(row.realised_pnl, 2) != round(trade.realised_pnl, 2):
+            continue
+        return True
+    return False
+
+
+def journal_trade_from_index_0dte_history(
+    strategy: OpenStrategy,
+    source_account: str | None,
+    open_order_id: str,
+    close_order_id: str,
+    opened_at: datetime,
+    close: ReconciledClose,
+) -> JournalTrade:
+    entry_credit_dollars = strategy_entry_credit(strategy)
+    entry_debit_dollars = strategy_entry_debit(strategy)
+    entry_credit = (
+        round(entry_credit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
+        if entry_credit_dollars is not None
+        else None
+    )
+    entry_debit = (
+        round(entry_debit_dollars / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER), 4)
+        if entry_debit_dollars is not None
+        else None
+    )
+    max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+    premium_capture_value = (
+        round(close.realised_pnl / entry_credit_dollars, 4)
+        if entry_credit_dollars not in {None, 0}
+        else None
+    )
+    return JournalTrade(
+        trade_id=history_index_0dte_trade_id(source_account, open_order_id, strategy),
+        opened_at=opened_at.isoformat(timespec="seconds"),
+        closed_at=close.closed_at,
+        symbol=strategy.underlying,
+        strategy_type=strategy.strategy,
+        expiration=strategy.expiration.isoformat(),
+        dte_at_entry=0,
+        quantity=strategy.quantity,
+        strikes=strategy_strikes(strategy),
+        entry_credit=entry_credit,
+        exit_debit=close.exit_debit,
+        max_risk=max_risk,
+        realised_pnl=close.realised_pnl,
+        pnl_pct_of_max=round(close.realised_pnl / max_risk, 4) if max_risk not in {None, 0} else None,
+        winner=close.realised_pnl > 0,
+        status="CLOSED",
+        notes=f"{strategy.underlying} 0DTE history backfill; open order {open_order_id}; close order {close_order_id}",
+        tags=f"[{strategy.underlying}-0DTE] [INDEX-0DTE] [HISTORY-BACKFILL]",
+        source_account=source_account,
+        entry_debit=entry_debit,
+        exit_credit=close.exit_credit,
+        net_opening_cashflow=strategy_net_credit(strategy.legs),
+        net_closing_cashflow=close.net_closing_cashflow,
+        realised_pnl_source=close.source,
+        legs_json=journal_leg_payload(strategy),
+        opening_side=strategy.opening_side,
+        max_profit=entry_credit_dollars,
+        premium_capture=premium_capture_value,
+    )
+
+
+def index_0dte_history_trades_from_records(
+    records: list[dict[str, Any]],
+    source_account: str | None,
+    existing: list[JournalTrade],
+) -> tuple[list[JournalTrade], int]:
+    open_groups = [group for group in history_order_groups(records, {"sell to open", "buy to open"}) if index_zero_dte_open_group(group)]
+    close_groups = history_order_groups(records, {"sell to close", "buy to close"})
+    used_close_order_ids: set[str] = set()
+    trades: list[JournalTrade] = []
+    skipped = 0
+    for group in open_groups:
+        opened_at = group.executed_at
+        if opened_at is None:
+            skipped += 1
+            continue
+        strategies = group_open_strategies([position_leg_from_open_history_fill(fill) for fill in group.fills])
+        if len(strategies) != 1 or strategies[0].strategy not in {"put-credit-spread", "call-credit-spread", "iron-condor"}:
+            skipped += 1
+            continue
+        strategy = strategies[0]
+        matched_close = history_close_group_for_strategy(strategy, close_groups, opened_at, used_close_order_ids)
+        if matched_close is None:
+            skipped += 1
+            continue
+        close_order_id, close = matched_close
+        trade = journal_trade_from_index_0dte_history(strategy, source_account, group.order_id, close_order_id, opened_at, close)
+        if equivalent_history_trade_exists(trade, existing + trades):
+            skipped += 1
+            used_close_order_ids.add(close_order_id)
+            continue
+        trades.append(trade)
+        used_close_order_ids.add(close_order_id)
+    return trades, skipped
+
+
+async def backfill_index_0dte_history_trades(
+    session: Any,
+    account: Any,
+    source_account: str | None,
+    days: int,
+    debug: bool = False,
+) -> tuple[int, int]:
+    end = date.today()
+    start = end - timedelta(days=max(int(days), 1))
+    try:
+        records = await fetch_account_history(session, account, start, end, None)
+    except Exception as exc:
+        if debug:
+            console.print(f"[yellow]Index 0DTE history backfill unavailable: {type(exc).__name__}: {exc}[/yellow]")
+        return 0, 0
+    existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    trades, skipped = index_0dte_history_trades_from_records(records, source_account, existing)
+    imported = 0
+    for trade in trades:
+        if journal_db.upsert_trade(trade, DB_PATH):
+            imported += 1
+    if debug:
+        console.print(f"Index 0DTE history backfill candidates {len(trades)} imported {imported} skipped {skipped}")
+    return imported, skipped
+
+
 def closed_unknown_journal_trades(source_account: str | None) -> list[JournalTrade]:
     trades = journal_db.list_trades({"status": "CLOSED", "limit": 100000}, DB_PATH)
     return [
@@ -5686,6 +5998,15 @@ async def sync_journal(args: argparse.Namespace) -> None:
     repaired, repair_unknown = await repair_closed_unknown_journal_trades(
         session, account, source_account, closed_at, debug_fills
     )
+    index_history_days = int(
+        getattr(args, "index_0dte_backfill_days", getattr(args, "spx_0dte_backfill_days", 7)) or 0
+    )
+    index_history_imported = 0
+    index_history_skipped = 0
+    if index_history_days > 0:
+        index_history_imported, index_history_skipped = await backfill_index_0dte_history_trades(
+            session, account, source_account, index_history_days, debug_fills
+        )
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
@@ -5696,6 +6017,8 @@ async def sync_journal(args: argparse.Namespace) -> None:
         f"closed trades unknown {unknown_closed}",
         f"closed unknown repairs {repaired}",
         f"closed unknown still unknown {repair_unknown}",
+        f"Index 0DTE history backfilled {index_history_imported}",
+        f"Index 0DTE history skipped {index_history_skipped}",
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
@@ -5827,6 +6150,78 @@ def add_journal_adjustment(args: argparse.Namespace) -> None:
     console.print(Panel(f"Adjustment event {event_id} added to {trade.trade_id}", title="Journal Adjustment Added", border_style="cyan", box=box.ROUNDED))
 
 
+def manual_spx_0dte_trade_id(trade_date: date, strategy: str, strikes: str, quantity: int, pnl: float | None) -> str:
+    pnl_key = "open" if pnl is None else f"{pnl:.2f}"
+    raw = f"SPX-0DTE-{trade_date.isoformat()}-{strategy}-{strikes}-{quantity}-{pnl_key}"
+    return re.sub(r"[^A-Z0-9]+", "-", raw.upper()).strip("-")[:120]
+
+
+def manual_spx_0dte_opening_side(entry_credit: float | None, entry_debit: float | None) -> str:
+    if entry_credit is not None:
+        return "CREDIT"
+    if entry_debit is not None:
+        return "DEBIT"
+    return "UNKNOWN"
+
+
+def build_manual_spx_0dte_trade(args: argparse.Namespace) -> JournalTrade:
+    if args.entry_credit is not None and args.entry_debit is not None:
+        raise ValueError("use either --entry-credit or --entry-debit, not both")
+    if args.exit_credit is not None and args.exit_debit is not None:
+        raise ValueError("use either --exit-credit or --exit-debit, not both")
+    trade_date = args.date
+    realised = round(float(args.pnl), 2) if args.pnl is not None else None
+    status = args.status or ("CLOSED" if realised is not None else "OPEN")
+    quantity = int(args.quantity or 1)
+    max_risk = round(float(args.max_risk), 2) if args.max_risk is not None else None
+    pnl_pct = round(realised / max_risk, 4) if realised is not None and max_risk not in {None, 0} else None
+    trade_id = args.trade_id or manual_spx_0dte_trade_id(trade_date, args.strategy, args.strikes, quantity, realised)
+    notes = append_note(args.notes or "", "manual SPX 0DTE entry")
+    tags = append_tag(args.tags or "", "[SPX-0DTE]")
+    return JournalTrade(
+        trade_id=trade_id,
+        opened_at=trade_date.isoformat(),
+        closed_at=(args.closed_at.isoformat() if args.closed_at else trade_date.isoformat()) if status == "CLOSED" else None,
+        symbol="SPX",
+        strategy_type=args.strategy,
+        expiration=trade_date.isoformat(),
+        dte_at_entry=0,
+        quantity=quantity,
+        strikes=args.strikes,
+        entry_credit=args.entry_credit,
+        exit_debit=args.exit_debit,
+        max_risk=max_risk,
+        realised_pnl=realised,
+        pnl_pct_of_max=pnl_pct,
+        winner=None if realised is None else realised > 0,
+        status=status,
+        notes=notes,
+        tags=tags,
+        source_account=args.account,
+        entry_debit=args.entry_debit,
+        exit_credit=args.exit_credit,
+        realised_pnl_source="MANUAL" if realised is not None else "UNKNOWN",
+        opening_side=manual_spx_0dte_opening_side(args.entry_credit, args.entry_debit),
+    )
+
+
+def add_manual_spx_0dte_trade(args: argparse.Namespace) -> None:
+    try:
+        trade = build_manual_spx_0dte_trade(args)
+    except ValueError as exc:
+        console.print(Panel(str(exc), title="SPX 0DTE Add Error", border_style="red", box=box.ROUNDED))
+        return
+    journal_db.upsert_trade(trade, DB_PATH)
+    console.print(
+        Panel(
+            f"{trade.trade_id}\n{trade.symbol} {trade.strategy_type} {trade.strikes} {trade.opened_at} {format_money(trade.realised_pnl)}",
+            title="SPX 0DTE Trade Added",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+
 def format_money(value: float | None, unknown: str = "UNKNOWN") -> str:
     if value is None:
         return unknown
@@ -5836,6 +6231,433 @@ def format_money(value: float | None, unknown: str = "UNKNOWN") -> str:
 
 def format_percent(value: float | None) -> str:
     return "UNKNOWN" if value is None else f"{value:.0%}"
+
+
+@dataclass(frozen=True)
+class ZeroDteCalendarDay:
+    day: date
+    in_month: bool
+    trades: tuple[JournalTrade, ...]
+    realised_pnl: float
+    unknown_pnl_count: int
+
+    @property
+    def trade_count(self) -> int:
+        return len(self.trades)
+
+
+@dataclass(frozen=True)
+class ZeroDteCalendar:
+    symbol: str
+    month_start: date
+    weeks: tuple[tuple[ZeroDteCalendarDay, ...], ...]
+
+    @property
+    def days(self) -> dict[date, ZeroDteCalendarDay]:
+        return {day.day: day for week in self.weeks for day in week}
+
+    @property
+    def realised_pnl(self) -> float:
+        return round(sum(day.realised_pnl for week in self.weeks for day in week if day.in_month), 2)
+
+    @property
+    def known_trade_count(self) -> int:
+        return sum(1 for week in self.weeks for day in week for trade in day.trades if trade.realised_pnl is not None and day.in_month)
+
+    @property
+    def unknown_pnl_count(self) -> int:
+        return sum(day.unknown_pnl_count for week in self.weeks for day in week if day.in_month)
+
+    @property
+    def trade_count(self) -> int:
+        return sum(day.trade_count for week in self.weeks for day in week if day.in_month)
+
+
+def parse_dashboard_month(value: str | None, today: date | None = None) -> date:
+    if not value:
+        current = today or date.today()
+        return current.replace(day=1)
+    try:
+        parsed = datetime.strptime(value, "%Y-%m").date()
+    except ValueError as exc:
+        raise ValueError("--month must use YYYY-MM format") from exc
+    return parsed.replace(day=1)
+
+
+def journal_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    parsed = parse_opened_at(value)
+    return parsed.date() if parsed else None
+
+
+def journal_expiration_date(trade: JournalTrade) -> date | None:
+    try:
+        return date.fromisoformat(str(trade.expiration))
+    except ValueError:
+        return None
+
+
+def is_zero_dte_trade(trade: JournalTrade) -> bool:
+    if trade.dte_at_entry is not None:
+        return int(trade.dte_at_entry) == 0
+    opened_on = journal_date(trade.opened_at)
+    expiration = journal_expiration_date(trade)
+    return opened_on is not None and expiration == opened_on
+
+
+def calendar_trade_open_date(trade: JournalTrade) -> date | None:
+    if not is_zero_dte_trade(trade):
+        return None
+    return journal_date(trade.opened_at)
+
+
+def month_end(month_start: date) -> date:
+    _, days_in_month = calendar.monthrange(month_start.year, month_start.month)
+    return month_start.replace(day=days_in_month)
+
+
+def zero_dte_symbol_aliases(symbol: str) -> set[str]:
+    target = symbol.upper()
+    if target in {"INDEX", "INDICES", "ALL"}:
+        return {"SPX", "SPXW", "RUT", "RUTW"}
+    if target in {"SPX", "SPXW"}:
+        return {"SPX", "SPXW"}
+    if target in {"RUT", "RUTW"}:
+        return {"RUT", "RUTW"}
+    return {target}
+
+
+def spx_zero_dte_trades_for_month(trades: list[JournalTrade], month_start: date, symbol: str = "SPX") -> dict[date, list[JournalTrade]]:
+    targets = zero_dte_symbol_aliases(symbol)
+    end = month_end(month_start)
+    grouped: dict[date, list[JournalTrade]] = {}
+    for trade in trades:
+        opened_on = calendar_trade_open_date(trade)
+        if trade.symbol.upper() not in targets or opened_on is None:
+            continue
+        if not month_start <= opened_on <= end:
+            continue
+        grouped.setdefault(opened_on, []).append(trade)
+    for rows in grouped.values():
+        rows.sort(key=lambda item: (item.opened_at, item.strategy_type, item.strikes, item.trade_id))
+    return grouped
+
+
+def build_zero_dte_calendar(trades: list[JournalTrade], month_start: date, symbol: str = "SPX") -> ZeroDteCalendar:
+    grouped = spx_zero_dte_trades_for_month(trades, month_start, symbol)
+    cal = calendar.Calendar(firstweekday=calendar.MONDAY)
+    weeks: list[tuple[ZeroDteCalendarDay, ...]] = []
+    for week in cal.monthdatescalendar(month_start.year, month_start.month):
+        days: list[ZeroDteCalendarDay] = []
+        for day in week:
+            rows = tuple(grouped.get(day, [])) if day.month == month_start.month else ()
+            realised = round(sum(float(trade.realised_pnl or 0) for trade in rows if trade.realised_pnl is not None), 2)
+            unknown = sum(1 for trade in rows if trade.realised_pnl is None)
+            days.append(ZeroDteCalendarDay(day, day.month == month_start.month, rows, realised, unknown))
+        weeks.append(tuple(days))
+    return ZeroDteCalendar(symbol.upper(), month_start, tuple(weeks))
+
+
+def zero_dte_week_total(week: tuple[ZeroDteCalendarDay, ...]) -> float:
+    return round(sum(day.realised_pnl for day in week if day.in_month), 2)
+
+
+def pnl_class(value: float | None) -> str:
+    if value is None:
+        return "unknown"
+    if value > 0:
+        return "profit"
+    if value < 0:
+        return "loss"
+    return "flat"
+
+
+def zero_dte_display_symbol(symbol: str) -> str:
+    target = symbol.upper()
+    if target in {"SPX", "SPXW"}:
+        return "SPX"
+    if target in {"RUT", "RUTW"}:
+        return "RUT"
+    return target
+
+
+def render_zero_dte_trade(trade: JournalTrade) -> str:
+    pnl = format_money(trade.realised_pnl)
+    label = f"{pnl} - {zero_dte_display_symbol(trade.symbol)}"
+    return (
+        "<li>"
+        f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(label)}</em>"
+        "</li>"
+    )
+
+
+def render_zero_dte_day(day: ZeroDteCalendarDay) -> str:
+    classes = ["day"]
+    if not day.in_month:
+        classes.append("outside")
+    if day.in_month and day.trade_count:
+        classes.append("active")
+    trade_items = "".join(render_zero_dte_trade(trade) for trade in day.trades)
+    unknown = f"<span class=\"unknown-note\">{day.unknown_pnl_count} unresolved</span>" if day.unknown_pnl_count else ""
+    pnl_text = html.escape(format_money(day.realised_pnl)) if day.in_month else "&nbsp;"
+    return (
+        f"<section class=\"{' '.join(classes)}\">"
+        f"<header><span>{day.day.day}</span><strong class=\"{pnl_class(day.realised_pnl)}\">{pnl_text}</strong></header>"
+        f"<ul>{trade_items}</ul>"
+        f"<footer>{day.trade_count} trade{'s' if day.trade_count != 1 else ''}{unknown}</footer>"
+        "</section>"
+    )
+
+
+def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
+    month_label = dashboard.month_start.strftime("%B %Y")
+    week_headers = "".join(f"<div>{label}</div>" for label in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Net"])
+    week_rows: list[str] = []
+    for week in dashboard.weeks:
+        day_cells = "".join(render_zero_dte_day(day) for day in week)
+        total = zero_dte_week_total(week)
+        trades = sum(day.trade_count for day in week if day.in_month)
+        unknown = sum(day.unknown_pnl_count for day in week if day.in_month)
+        unresolved = f"<span>{unknown} unresolved</span>" if unknown else ""
+        week_rows.append(
+            "<div class=\"week-row\">"
+            f"{day_cells}"
+            "<aside class=\"week-total\">"
+            f"<span>Week Net</span><strong class=\"{pnl_class(total)}\">{html.escape(format_money(total))}</strong>"
+            f"<small>{trades} trade{'s' if trades != 1 else ''}</small>{unresolved}"
+            "</aside>"
+            "</div>"
+        )
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(dashboard.symbol)} 0DTE Dashboard - {html.escape(month_label)}</title>
+  <style>
+    :root {{
+      --bg: #f6f4ef;
+      --surface: #ffffff;
+      --ink: #1f2933;
+      --muted: #667085;
+      --line: #d6d3ca;
+      --profit: #0b7a4b;
+      --loss: #b42318;
+      --flat: #475467;
+      --accent: #2f5d8c;
+      --warn: #b54708;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      letter-spacing: 0;
+    }}
+    main {{
+      width: min(1480px, calc(100vw - 32px));
+      margin: 0 auto;
+      padding: 24px 0 40px;
+    }}
+    .topbar {{
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+    }}
+    h1 {{
+      margin: 0;
+      font-size: clamp(1.6rem, 2.3vw, 2.4rem);
+      line-height: 1.1;
+    }}
+    .subtitle {{
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: .95rem;
+    }}
+    .summary {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }}
+    .metric {{
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 8px;
+      padding: 12px 14px;
+      min-width: 0;
+    }}
+    .metric span, .week-total span, .day footer {{
+      display: block;
+      color: var(--muted);
+      font-size: .78rem;
+      line-height: 1.25;
+    }}
+    .metric strong {{
+      display: block;
+      margin-top: 4px;
+      font-size: 1.35rem;
+    }}
+    .calendar-wrap {{
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 8px;
+    }}
+    .calendar {{
+      min-width: 1080px;
+    }}
+    .weekday-row, .week-row {{
+      display: grid;
+      grid-template-columns: repeat(7, minmax(132px, 1fr)) minmax(132px, .82fr);
+    }}
+    .weekday-row {{
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: #ebe7dc;
+      border-bottom: 1px solid var(--line);
+    }}
+    .weekday-row div {{
+      padding: 10px;
+      color: #344054;
+      font-weight: 700;
+      font-size: .78rem;
+      text-transform: uppercase;
+    }}
+    .week-row + .week-row {{
+      border-top: 1px solid var(--line);
+    }}
+    .day, .week-total {{
+      min-height: 116px;
+      border-right: 1px solid var(--line);
+      padding: 10px;
+    }}
+    .day header {{
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 8px;
+    }}
+    .day header span {{
+      font-weight: 800;
+    }}
+    .day ul {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 6px;
+    }}
+    .day li {{
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      background: #f9fafb;
+      padding: 5px 8px;
+      border-radius: 6px;
+      min-width: 0;
+    }}
+    .day li em {{
+      font-style: normal;
+      font-weight: 800;
+      font-size: .95rem;
+      white-space: nowrap;
+    }}
+    .day footer {{
+      margin-top: 8px;
+      min-height: 1rem;
+    }}
+    .outside {{
+      background: #f2f1ec;
+      color: #98a2b3;
+    }}
+    .active {{
+      background: #fffefa;
+    }}
+    .week-total {{
+      border-right: 0;
+      background: #f5f8fb;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 6px;
+    }}
+    .week-total strong {{
+      font-size: 1.35rem;
+    }}
+    .week-total small {{
+      color: var(--muted);
+    }}
+    .profit {{ color: var(--profit); }}
+    .loss {{ color: var(--loss); }}
+    .flat {{ color: var(--flat); }}
+    .unknown {{ color: var(--warn); }}
+    .unknown-note {{
+      color: var(--warn);
+      margin-top: 2px;
+    }}
+    @media (max-width: 720px) {{
+      main {{ width: calc(100vw - 20px); padding-top: 14px; }}
+      .topbar {{ display: block; }}
+      .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="topbar">
+      <div>
+        <h1>{html.escape(dashboard.symbol)} 0DTE Dashboard</h1>
+        <div class="subtitle">{html.escape(month_label)} · realised P/L by trade-open date · generated {html.escape(generated_at)}</div>
+      </div>
+    </div>
+    <section class="summary">
+      <div class="metric"><span>Month Net</span><strong class="{pnl_class(dashboard.realised_pnl)}">{html.escape(format_money(dashboard.realised_pnl))}</strong></div>
+      <div class="metric"><span>Total Trades</span><strong>{dashboard.trade_count}</strong></div>
+      <div class="metric"><span>Known P/L Trades</span><strong>{dashboard.known_trade_count}</strong></div>
+      <div class="metric"><span>Unresolved P/L</span><strong class="unknown">{dashboard.unknown_pnl_count}</strong></div>
+    </section>
+    <section class="calendar-wrap">
+      <div class="calendar">
+        <div class="weekday-row">{week_headers}</div>
+        {''.join(week_rows)}
+      </div>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
+    month_start = parse_dashboard_month(args.month)
+    trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    if getattr(args, "account", None):
+        trades = [trade for trade in trades if trade.source_account == args.account]
+    dashboard = build_zero_dte_calendar(trades, month_start, args.symbol)
+    output = Path(args.output) if args.output else Path(f"{dashboard.symbol.lower()}-0dte-dashboard-{month_start:%Y-%m}.html")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_zero_dte_dashboard_html(dashboard), encoding="utf-8")
+    return output
+
+
+def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
+    try:
+        output = write_zero_dte_dashboard(args)
+    except ValueError as exc:
+        console.print(Panel(str(exc), title="Dashboard Error", border_style="red", box=box.ROUNDED))
+        return
+    path = output.resolve()
+    if args.open:
+        webbrowser.open(path.as_uri())
+    console.print(Panel(f"Dashboard written to {path}", title=f"{str(args.symbol).upper()} 0DTE Dashboard", border_style="cyan", box=box.ROUNDED))
 
 
 def journal_filters(args: argparse.Namespace) -> dict[str, Any]:
@@ -6052,6 +6874,113 @@ async def auth_check() -> None:
     print(f"Authenticated. Net liq source value: ${net_liq:,.0f}")
 
 
+def parse_cli_date(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected date in YYYY-MM-DD format") from exc
+
+
+async def history_import(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    account = await get_account(session, settings, args.account)
+    source_account = str(getattr(account, "account_number", None) or settings.account_number or args.account or "")
+    if not account or not source_account:
+        console.print(Panel("History import failed: no account found.", border_style="red", box=box.ROUNDED))
+        return
+    if args.end_date < args.start_date:
+        console.print(Panel("History import failed: --end-date must be on or after --start-date.", border_style="red", box=box.ROUNDED))
+        return
+
+    fetched = 0
+    inserted = 0
+    skipped = 0
+    errors = 0
+    records: list[dict[str, Any]] = []
+    try:
+        records = await fetch_account_history(session, account, args.start_date, args.end_date, args.limit)
+        fetched = len(records)
+    except Exception as exc:
+        errors += 1
+        if args.debug:
+            console.print(f"[yellow]History fetch failed: {type(exc).__name__}: {exc}[/yellow]")
+
+    fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if not args.dry_run and not errors:
+        for record in records:
+            raw_payload = record.get("raw")
+            if not isinstance(raw_payload, dict):
+                errors += 1
+                if args.debug:
+                    console.print("[yellow]Skipped non-dict history payload.[/yellow]")
+                continue
+            try:
+                result = journal_db.upsert_raw_account_transaction(
+                    source_account=source_account,
+                    source_type="account_history",
+                    external_id=raw_history_external_id(raw_payload),
+                    transaction_time=raw_history_transaction_time(raw_payload),
+                    import_start_date=args.start_date.isoformat(),
+                    import_end_date=args.end_date.isoformat(),
+                    page_offset=str(record["page_offset"]) if record.get("page_offset") is not None else None,
+                    fetched_at=fetched_at,
+                    raw_payload=raw_payload,
+                    path=DB_PATH,
+                )
+            except Exception as exc:
+                errors += 1
+                if args.debug:
+                    console.print(f"[yellow]Raw transaction store failed: {type(exc).__name__}: {exc}[/yellow]")
+                continue
+            if result == "inserted":
+                inserted += 1
+            else:
+                skipped += 1
+
+    print("History import")
+    print(f"Account: {source_account}")
+    print(f"Range: {args.start_date.isoformat()} -> {args.end_date.isoformat()}")
+    print(f"Fetched: {fetched}")
+    print(f"Inserted: {inserted}")
+    print(f"Skipped existing: {skipped}")
+    print(f"Errors: {errors}")
+    print("No journal rows were changed.")
+
+
+def show_history_raw(args: argparse.Namespace) -> None:
+    rows = journal_db.list_raw_account_transactions(
+        {
+            "account": args.account,
+            "status": args.status,
+            "limit": args.limit,
+        },
+        DB_PATH,
+    )
+    console.print(Panel(f"Rows: {len(rows)}\nNo journal rows were changed.", title="History Raw", border_style="cyan", box=box.ROUNDED))
+    table = Table(title="Raw Account Transactions", box=box.SIMPLE_HEAVY)
+    table.add_column("ID", justify="right")
+    table.add_column("Account")
+    table.add_column("Source")
+    table.add_column("Time")
+    table.add_column("Status")
+    table.add_column("Hash")
+    table.add_column("External ID")
+    for row in rows:
+        table.add_row(
+            str(row.raw_id or ""),
+            row.source_account,
+            row.source_type,
+            row.transaction_time or "",
+            row.normalization_status,
+            row.raw_hash[:12],
+            row.external_id or "",
+        )
+    console.print(table)
+    if args.debug and rows:
+        console.print(Panel("\n".join(f"{row.raw_id}: {row.raw_json}" for row in rows), title="Raw JSON", border_style="blue", box=box.ROUNDED))
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -6244,6 +7173,8 @@ def build_parser() -> argparse.ArgumentParser:
   toc sync          Sync latest account activity into the journal
   toc m             Review open positions and alerts
   toc journal       Review open and closed trades
+  toc spx-0dte-add  Manually add an SPX 0DTE journal row
+  toc spx-0dte-dashboard  Build SPX 0DTE calendar dashboard HTML
   toc chris         Scan Chris Historical Trades watchlist
   toc high          Scan High Options Volume watchlist
   toc scan SPY      Scan one symbol manually
@@ -6396,6 +7327,28 @@ More detail:
     sync_p.add_argument("--debug", action="store_true")
     sync_p.add_argument("--debug-fills", action="store_true")
     sync_p.add_argument("--debug-adjustments", action="store_true")
+    sync_p.add_argument(
+        "--index-0dte-backfill-days",
+        "--spx-0dte-backfill-days",
+        dest="index_0dte_backfill_days",
+        type=int,
+        default=7,
+        help="Backfill closed SPX/SPXW and RUT/RUTW 0DTE spreads from recent account history; set 0 to disable.",
+    )
+
+    history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
+    history_import_p.add_argument("--start-date", type=parse_cli_date, required=True)
+    history_import_p.add_argument("--end-date", type=parse_cli_date, required=True)
+    history_import_p.add_argument("--account")
+    history_import_p.add_argument("--dry-run", action="store_true")
+    history_import_p.add_argument("--limit", type=int)
+    history_import_p.add_argument("--debug", action="store_true")
+
+    history_raw_p = sub.add_parser("history-raw", help="Show stored raw account history rows.")
+    history_raw_p.add_argument("--limit", type=int, default=20)
+    history_raw_p.add_argument("--account")
+    history_raw_p.add_argument("--status")
+    history_raw_p.add_argument("--debug", action="store_true")
 
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
@@ -6414,6 +7367,24 @@ More detail:
     )
     adjustment_pnl_p.add_argument("event_id", type=int)
     adjustment_pnl_p.add_argument("--realised-pnl", type=float, required=True)
+
+    spx_0dte_add_p = sub.add_parser("spx-0dte-add", help="Manually add an SPX 0DTE trade to the local journal.")
+    spx_0dte_add_p.add_argument("--date", type=parse_cli_date, required=True, help="Trade-open date as YYYY-MM-DD. Expiration is set to the same date.")
+    spx_0dte_add_p.add_argument("--strategy", required=True, help="Strategy label, e.g. call-credit-spread, put-credit-spread, iron-condor.")
+    spx_0dte_add_p.add_argument("--strikes", required=True, help="Strike summary to show in journal/dashboard, e.g. 6000/6010C.")
+    spx_0dte_add_p.add_argument("--pnl", type=float, help="Realised profit/loss in dollars. Omit to show the trade as unresolved.")
+    spx_0dte_add_p.add_argument("--quantity", type=int, default=1)
+    spx_0dte_add_p.add_argument("--entry-credit", type=float)
+    spx_0dte_add_p.add_argument("--entry-debit", type=float)
+    spx_0dte_add_p.add_argument("--exit-credit", type=float)
+    spx_0dte_add_p.add_argument("--exit-debit", type=float)
+    spx_0dte_add_p.add_argument("--max-risk", type=float)
+    spx_0dte_add_p.add_argument("--status", choices=["OPEN", "CLOSED", "ADJUSTED", "REVIEW"])
+    spx_0dte_add_p.add_argument("--closed-at", type=parse_cli_date)
+    spx_0dte_add_p.add_argument("--account")
+    spx_0dte_add_p.add_argument("--trade-id")
+    spx_0dte_add_p.add_argument("--notes", default="")
+    spx_0dte_add_p.add_argument("--tags", default="")
 
     journal = sub.add_parser("journal", help="Show journaled trades and live P/L context.")
     journal.add_argument("--open", action="store_true")
@@ -6437,6 +7408,13 @@ More detail:
     stats_p.add_argument("--days", type=int)
     stats_p.add_argument("--json", action="store_true")
     stats_p.add_argument("--telegram", action="store_true")
+
+    dashboard_p = sub.add_parser("spx-0dte-dashboard", help="Build a browser calendar dashboard for index 0DTE journal trades.")
+    dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
+    dashboard_p.add_argument("--symbol", default="INDEX", help="Symbol set to include. Defaults to INDEX (SPX/SPXW/RUT/RUTW); use SPX or RUT for one index.")
+    dashboard_p.add_argument("--account", help="Only include journal rows for this source account.")
+    dashboard_p.add_argument("--output", help="HTML output path. Defaults to SYMBOL-0dte-dashboard-YYYY-MM.html.")
+    dashboard_p.add_argument("--open", action="store_true", help="Open the generated HTML file in the default browser.")
     return parser
 
 
@@ -6456,16 +7434,24 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await monitor(args)
     elif args.command == "sync-journal":
         await sync_journal(args)
+    elif args.command == "history-import":
+        await history_import(args)
+    elif args.command == "history-raw":
+        show_history_raw(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":
         add_journal_adjustment(args)
     elif args.command == "journal-set-adjustment-pnl":
         set_journal_adjustment_pnl(args)
+    elif args.command == "spx-0dte-add":
+        add_manual_spx_0dte_trade(args)
     elif args.command == "journal":
         await show_journal(args)
     elif args.command == "stats":
         show_stats(args)
+    elif args.command == "spx-0dte-dashboard":
+        show_zero_dte_dashboard(args)
 
 
 def main() -> None:

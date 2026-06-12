@@ -34,6 +34,8 @@ Fill in `.env` with your tastytrade OAuth `client_secret` and personal grant
 .venv/bin/python tasty_checklist.py journal --open --debug-live-pnl
 .venv/bin/python tasty_checklist.py journal-set-exit TRADE_ID --exit-price 0.55
 .venv/bin/python tasty_checklist.py stats
+.venv/bin/python tasty_checklist.py spx-0dte-add --date 2026-06-10 --strategy call-credit-spread --strikes 6000/6010C --pnl 125
+.venv/bin/python tasty_checklist.py spx-0dte-dashboard --month 2026-06 --open
 ```
 
 ## Scanner Behavior
@@ -65,10 +67,27 @@ portfolio risk, and flags expiry, defense, profit-taking, and review cases.
 Use `--include-legs`, `--only-alerts`, or `--debug-live-pnl` when needed.
 
 `sync-journal` imports currently open grouped strategies into the local SQLite
-journal and reconciles missing/closed trades where possible. `journal` displays
-stored trades with filters such as `--open`, `--closed`, `--symbol`,
+journal, reconciles missing/closed trades where possible, and backfills recent
+closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from filled account
+history. Use `--index-0dte-backfill-days` to adjust that lookback or set it to
+`0` to disable the index 0DTE history pass. The older
+`--spx-0dte-backfill-days` flag is still accepted as an alias. `journal`
+displays stored trades with filters such as `--open`, `--closed`, `--symbol`,
 `--strategy`, `--only-winners`, and `--only-losers`. Use `journal-set-exit` to
 manually set a closing fill for a stored trade.
+
+`spx-0dte-dashboard` writes a standalone HTML month calendar for index 0DTE
+journal rows. The default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`;
+use `--symbol SPX` or `--symbol RUT` for one index. Each day shows the day net
+realised P/L plus compact per-trade P/L values with the index label, and the
+final box in each week row shows that week's net realised P/L. Rows with unknown
+realised P/L stay visible but are not added to daily, weekly, or monthly totals.
+
+Use `spx-0dte-add` when a trade needs to be entered manually. It writes an
+SPX-only 0DTE journal row with the trade date as expiration, so it appears on
+the dashboard immediately. For automatic capture, run `sync-journal`; the
+dashboard will include synced SPX/SPXW and RUT/RUTW rows once they have
+`dte_at_entry = 0` and known or unresolved realised P/L.
 
 ## Verification
 

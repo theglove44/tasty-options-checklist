@@ -25,6 +25,7 @@ from tasty_checklist import (
     annotate_candidate_market_data,
     best_actionable_setup,
     best_existing_position_blocked_setup,
+    build_zero_dte_calendar,
     bucket_open_strategies,
     calculate_defined_risk_max_loss,
     build_candidates,
@@ -90,12 +91,15 @@ from tasty_checklist import (
     scored_entry_quality,
     smallest_available_candidate,
     sort_symbol_results,
+    index_0dte_history_trades_from_records,
     strategy_live_pnl,
     SymbolScanResult,
     sync_journal,
     validate_candidate_structure,
     verdict_line,
     watchlist_status,
+    write_zero_dte_dashboard,
+    zero_dte_week_total,
 )
 
 
@@ -2141,6 +2145,153 @@ def sample_journal_trade(trade_id="T1", symbol="SPY", strategy="put-credit-sprea
     )
 
 
+def sample_spx_0dte_trade(trade_id, opened_at, pnl, dte=0, expiration=None, symbol="SPX", account=None):
+    trade_date = opened_at[:10]
+    return replace(
+        sample_journal_trade(trade_id=trade_id, symbol=symbol, pnl=pnl),
+        opened_at=opened_at,
+        closed_at=trade_date if pnl is not None else None,
+        expiration=expiration or trade_date,
+        dte_at_entry=dte,
+        source_account=account,
+        winner=None if pnl is None else pnl > 0,
+        pnl_pct_of_max=None if pnl is None else pnl / 400.0,
+        exit_debit=None if pnl is None else 0.5,
+        status="CLOSED" if pnl is not None else "OPEN",
+    )
+
+
+def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
+    trades = [
+        sample_spx_0dte_trade("T1", "2026-06-01T14:31:00+00:00", 120.0),
+        sample_spx_0dte_trade("T2", "2026-06-01T15:20:00+00:00", -50.0),
+        sample_spx_0dte_trade("T3", "2026-06-05", 30.0, dte=None),
+        sample_spx_0dte_trade("SPXW", "2026-06-05", 20.0, symbol="SPXW"),
+        sample_spx_0dte_trade("RUT", "2026-06-01", 70.0, symbol="RUT"),
+        sample_spx_0dte_trade("UNKNOWN", "2026-06-01", None),
+        sample_spx_0dte_trade("SPY", "2026-06-01", 999.0, symbol="SPY"),
+        sample_spx_0dte_trade("NOT0", "2026-06-02", 999.0, dte=1, expiration="2026-06-03"),
+    ]
+
+    dashboard = build_zero_dte_calendar(trades, date(2026, 6, 1), "SPX")
+
+    june_1 = dashboard.days[date(2026, 6, 1)]
+    assert june_1.trade_count == 3
+    assert june_1.realised_pnl == 70.0
+    assert june_1.unknown_pnl_count == 1
+    assert zero_dte_week_total(dashboard.weeks[0]) == 120.0
+    assert dashboard.realised_pnl == 120.0
+    assert dashboard.trade_count == 5
+    assert dashboard.known_trade_count == 4
+    assert dashboard.unknown_pnl_count == 1
+
+    index_dashboard = build_zero_dte_calendar(trades, date(2026, 6, 1), "INDEX")
+    assert index_dashboard.symbol == "INDEX"
+    assert index_dashboard.days[date(2026, 6, 1)].trade_count == 4
+    assert index_dashboard.days[date(2026, 6, 1)].realised_pnl == 140.0
+    assert index_dashboard.realised_pnl == 190.0
+
+
+def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    output = tmp_path / "dashboard.html"
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("VISIBLE-TRADE-ID", "2026-06-08", 75.0, account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("RUT-TRADE-ID", "2026-06-08", 70.0, symbol="RUT", account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("OTHER-ACCOUNT-ID", "2026-06-09", -25.0, account="other"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("UNKNOWN-PNL-ID", "2026-06-10", None, account="acct"), db_path)
+
+    written = write_zero_dte_dashboard(
+        SimpleNamespace(month="2026-06", symbol="INDEX", account="acct", output=str(output))
+    )
+
+    html = written.read_text(encoding="utf-8")
+    assert written == output
+    assert "INDEX 0DTE Dashboard" in html
+    assert "+$75 - SPX" in html
+    assert "+$70 - RUT" in html
+    assert "UNKNOWN - SPX" in html
+    assert "1 unresolved" in html
+    assert "VISIBLE-TRADE-ID" not in html
+    assert "RUT-TRADE-ID" not in html
+    assert "UNKNOWN-PNL-ID" not in html
+    assert "put-credit-spread" not in html
+    assert "500/495P" not in html
+    assert "-$25" not in html
+
+
+def test_zero_dte_dashboard_parser_defaults_to_index_view():
+    args = build_parser().parse_args(["spx-0dte-dashboard"])
+
+    assert args.symbol == "INDEX"
+
+
+def test_spx_zero_dte_add_creates_dashboard_visible_journal_row(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    args = build_parser().parse_args(
+        [
+            "spx-0dte-add",
+            "--date",
+            "2026-06-11",
+            "--strategy",
+            "call-credit-spread",
+            "--strikes",
+            "6000/6010C",
+            "--pnl",
+            "125",
+            "--entry-credit",
+            "1.25",
+            "--exit-debit",
+            "0.00",
+            "--max-risk",
+            "875",
+            "--account",
+            "acct",
+        ]
+    )
+
+    checklist_module.add_manual_spx_0dte_trade(args)
+
+    rows = journal_db.list_trades({"symbol": "SPX", "limit": 10}, db_path)
+    assert len(rows) == 1
+    assert rows[0].symbol == "SPX"
+    assert rows[0].expiration == "2026-06-11"
+    assert rows[0].dte_at_entry == 0
+    assert rows[0].realised_pnl == 125.0
+    assert rows[0].realised_pnl_source == "MANUAL"
+    dashboard = build_zero_dte_calendar(rows, date(2026, 6, 1), "SPX")
+    assert dashboard.days[date(2026, 6, 11)].realised_pnl == 125.0
+
+
+def test_spx_zero_dte_add_rejects_conflicting_entry_cashflows():
+    args = SimpleNamespace(
+        date=date(2026, 6, 11),
+        strategy="put-credit-spread",
+        strikes="5900/5890P",
+        pnl=25.0,
+        quantity=1,
+        entry_credit=1.0,
+        entry_debit=0.5,
+        exit_credit=None,
+        exit_debit=None,
+        max_risk=None,
+        status=None,
+        closed_at=None,
+        account=None,
+        trade_id=None,
+        notes="",
+        tags="",
+    )
+
+    try:
+        checklist_module.build_manual_spx_0dte_trade(args)
+    except ValueError as exc:
+        assert "--entry-credit" in str(exc)
+    else:
+        assert False, "expected conflicting cashflow validation to fail"
+
+
 def test_grouped_trade_persistence(tmp_path):
     strategy = monitor_put_spread()
     trade = journal_trade_from_strategy(strategy, "acct", date(2026, 5, 8))
@@ -2562,6 +2713,130 @@ def closed_unknown_long_call_trade() -> JournalTrade:
     )
 
 
+def spxw_history_record(
+    symbol: str,
+    action: str,
+    quantity: int,
+    price: float,
+    executed_at: str,
+    order_id: str,
+    underlying: str | None = None,
+) -> dict:
+    raw = {
+        "symbol": symbol,
+        "action": action,
+        "quantity": quantity,
+        "price": price,
+        "executed-at": executed_at,
+        "ext-global-order-number": order_id,
+    }
+    if underlying:
+        raw["underlying-symbol"] = underlying
+    return {"raw": raw}
+
+
+def june_10_spxw_history_records() -> list[dict]:
+    return [
+        spxw_history_record("SPXW  260610P07360000", "Sell to Open", 1, 12.25, "2026-06-10T14:25:07+00:00", "474721951"),
+        spxw_history_record("SPXW  260610P07355000", "Buy to Open", 1, 11.05, "2026-06-10T14:25:07+00:00", "474721951"),
+        spxw_history_record("SPXW  260610P07360000", "Buy to Close", 1, 37.30, "2026-06-10T14:59:16+00:00", "474723008"),
+        spxw_history_record("SPXW  260610P07355000", "Sell to Close", 1, 34.90, "2026-06-10T14:59:16+00:00", "474723008"),
+        spxw_history_record("SPXW  260610C07360000", "Sell to Open", 1, 9.50, "2026-06-10T15:16:00+00:00", "474781552"),
+        spxw_history_record("SPXW  260610C07365000", "Buy to Open", 1, 8.25, "2026-06-10T15:16:00+00:00", "474781552"),
+        spxw_history_record("SPXW  260610C07365000", "Sell to Close", 1, 2.10, "2026-06-10T17:10:17+00:00", "474782276"),
+        spxw_history_record("SPXW  260610C07360000", "Buy to Close", 1, 2.60, "2026-06-10T17:10:17+00:00", "474782276"),
+    ]
+
+
+def june_11_rutw_history_records() -> list[dict]:
+    return [
+        spxw_history_record("RUTW  260611P02855000", "Buy to Open", 1, 5.02, "2026-06-11T15:14:49.207000Z", "475168763", "RUT"),
+        spxw_history_record("RUTW  260611P02860000", "Sell to Open", 1, 6.22, "2026-06-11T15:14:49.207000Z", "475168763", "RUT"),
+        spxw_history_record("RUTW  260611P02855000", "Sell to Close", 1, 3.51, "2026-06-11T17:28:51.030000Z", "475169148", "RUT"),
+        spxw_history_record("RUTW  260611P02860000", "Buy to Close", 1, 4.01, "2026-06-11T17:28:51.030000Z", "475169148", "RUT"),
+    ]
+
+
+def test_index_0dte_history_backfill_reconstructs_closed_intraday_spreads():
+    trades, skipped = index_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
+    by_strategy = {trade.strategy_type: trade for trade in trades}
+
+    assert skipped == 0
+    assert set(by_strategy) == {"put-credit-spread", "call-credit-spread"}
+
+    put = by_strategy["put-credit-spread"]
+    assert put.symbol == "SPXW"
+    assert put.expiration == "2026-06-10"
+    assert put.dte_at_entry == 0
+    assert put.opened_at == "2026-06-10T14:25:07+00:00"
+    assert put.closed_at == "2026-06-10T14:59:16+00:00"
+    assert put.strikes == "7360/7355P"
+    assert put.entry_credit == 1.2
+    assert put.exit_debit == 2.4
+    assert put.net_opening_cashflow == 120.0
+    assert put.net_closing_cashflow == -240.0
+    assert put.realised_pnl == -120.0
+    assert put.max_risk == 380.0
+    assert put.realised_pnl_source == "FILL_RECONCILED"
+    assert put.status == "CLOSED"
+
+    call = by_strategy["call-credit-spread"]
+    assert call.strikes == "7360/7365C"
+    assert call.entry_credit == 1.25
+    assert call.exit_debit == 0.5
+    assert call.net_opening_cashflow == 125.0
+    assert call.net_closing_cashflow == -50.0
+    assert call.realised_pnl == 75.0
+    assert call.max_risk == 375.0
+
+
+def test_index_0dte_history_backfill_reconstructs_rutw_trade_as_rut():
+    trades, skipped = index_0dte_history_trades_from_records(june_11_rutw_history_records(), "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.symbol == "RUT"
+    assert trade.strategy_type == "put-credit-spread"
+    assert trade.expiration == "2026-06-11"
+    assert trade.dte_at_entry == 0
+    assert trade.opened_at == "2026-06-11T15:14:49+00:00"
+    assert trade.closed_at == "2026-06-11T17:28:51+00:00"
+    assert trade.strikes == "2860/2855P"
+    assert trade.entry_credit == 1.2
+    assert trade.exit_debit == 0.5
+    assert trade.net_opening_cashflow == 120.0
+    assert trade.net_closing_cashflow == -50.0
+    assert trade.realised_pnl == 70.0
+    assert trade.max_risk == 380.0
+    assert "[RUT-0DTE]" in trade.tags
+
+
+def test_index_0dte_history_backfill_skips_existing_equivalent_trade():
+    trades, _ = index_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
+    existing_call = next(trade for trade in trades if trade.strategy_type == "call-credit-spread")
+
+    new_trades, skipped = index_0dte_history_trades_from_records(
+        june_10_spxw_history_records(),
+        "acct",
+        [replace(existing_call, trade_id="already-synced")],
+    )
+
+    assert skipped == 1
+    assert len(new_trades) == 1
+    assert new_trades[0].strategy_type == "put-credit-spread"
+
+
+def test_index_0dte_history_backfill_skips_existing_rutw_alias_trade():
+    trades, _ = index_0dte_history_trades_from_records(june_11_rutw_history_records(), "acct", [])
+    existing = replace(trades[0], trade_id="already-synced-rutw", symbol="RUTW")
+
+    new_trades, skipped = index_0dte_history_trades_from_records(june_11_rutw_history_records(), "acct", [existing])
+
+    assert skipped == 1
+    assert new_trades == []
+
+
 def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured=None):
     async def fake_get_account(session, settings, account_number):
         return SimpleNamespace(account_number="acct")
@@ -2587,11 +2862,15 @@ def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured
             )
         return fills
 
+    async def fake_backfill_index_0dte_history_trades(session, account, source_account, days, debug=False):
+        return (0, 0)
+
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
     monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
     monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
     monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
     monkeypatch.setattr(checklist_module, "fetch_recent_closing_fills", fake_fetch_recent_closing_fills)
+    monkeypatch.setattr(checklist_module, "backfill_index_0dte_history_trades", fake_backfill_index_0dte_history_trades)
 
 
 def gm_iron_condor(put_short=70, put_long=67.5, call_short=82.5, call_long=85, put_avg=(0.55, 0.20), call_avg=(0.50, 0.00)):

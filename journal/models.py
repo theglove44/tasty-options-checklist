@@ -52,6 +52,23 @@ class TradeEvent:
     notes: str = ""
 
 
+@dataclass(frozen=True)
+class RawAccountTransaction:
+    raw_id: int | None
+    source_account: str
+    source_type: str
+    external_id: str | None
+    transaction_time: str | None
+    import_start_date: str
+    import_end_date: str
+    page_offset: str | None
+    fetched_at: str
+    raw_json: str
+    raw_hash: str
+    normalization_status: str = "RAW"
+    notes: str = ""
+
+
 TRADE_COLUMNS = [
     "trade_id",
     "opened_at",
@@ -97,5 +114,22 @@ TRADE_EVENT_COLUMNS = [
     "realised_pnl",
     "net_cashflow",
     "linked_trade_id",
+    "notes",
+]
+
+
+RAW_ACCOUNT_TRANSACTION_COLUMNS = [
+    "raw_id",
+    "source_account",
+    "source_type",
+    "external_id",
+    "transaction_time",
+    "import_start_date",
+    "import_end_date",
+    "page_offset",
+    "fetched_at",
+    "raw_json",
+    "raw_hash",
+    "normalization_status",
     "notes",
 ]

@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from .models import JournalTrade, TradeEvent, TRADE_COLUMNS, TRADE_EVENT_COLUMNS
+from .models import (
+    JournalTrade,
+    RawAccountTransaction,
+    TradeEvent,
+    RAW_ACCOUNT_TRANSACTION_COLUMNS,
+    TRADE_COLUMNS,
+    TRADE_EVENT_COLUMNS,
+)
 
 
 DEFAULT_DB_PATH = Path("trades.sqlite3")
@@ -65,6 +74,25 @@ CREATE TABLE IF NOT EXISTS trade_events (
 """
 
 
+RAW_ACCOUNT_TRANSACTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS raw_account_transactions (
+    raw_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_account TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    external_id TEXT,
+    transaction_time TEXT,
+    import_start_date TEXT NOT NULL,
+    import_end_date TEXT NOT NULL,
+    page_offset TEXT,
+    fetched_at TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    raw_hash TEXT NOT NULL,
+    normalization_status TEXT NOT NULL DEFAULT 'RAW',
+    notes TEXT DEFAULT ''
+)
+"""
+
+
 MIGRATIONS: dict[str, str] = {
     "trade_id": "ALTER TABLE trades ADD COLUMN trade_id TEXT",
     "opened_at": "ALTER TABLE trades ADD COLUMN opened_at TEXT",
@@ -111,6 +139,23 @@ EVENT_MIGRATIONS: dict[str, str] = {
     "net_cashflow": "ALTER TABLE trade_events ADD COLUMN net_cashflow REAL",
     "linked_trade_id": "ALTER TABLE trade_events ADD COLUMN linked_trade_id TEXT",
     "notes": "ALTER TABLE trade_events ADD COLUMN notes TEXT DEFAULT ''",
+}
+
+
+RAW_ACCOUNT_TRANSACTION_MIGRATIONS: dict[str, str] = {
+    "raw_id": "ALTER TABLE raw_account_transactions ADD COLUMN raw_id INTEGER",
+    "source_account": "ALTER TABLE raw_account_transactions ADD COLUMN source_account TEXT",
+    "source_type": "ALTER TABLE raw_account_transactions ADD COLUMN source_type TEXT",
+    "external_id": "ALTER TABLE raw_account_transactions ADD COLUMN external_id TEXT",
+    "transaction_time": "ALTER TABLE raw_account_transactions ADD COLUMN transaction_time TEXT",
+    "import_start_date": "ALTER TABLE raw_account_transactions ADD COLUMN import_start_date TEXT",
+    "import_end_date": "ALTER TABLE raw_account_transactions ADD COLUMN import_end_date TEXT",
+    "page_offset": "ALTER TABLE raw_account_transactions ADD COLUMN page_offset TEXT",
+    "fetched_at": "ALTER TABLE raw_account_transactions ADD COLUMN fetched_at TEXT",
+    "raw_json": "ALTER TABLE raw_account_transactions ADD COLUMN raw_json TEXT",
+    "raw_hash": "ALTER TABLE raw_account_transactions ADD COLUMN raw_hash TEXT",
+    "normalization_status": "ALTER TABLE raw_account_transactions ADD COLUMN normalization_status TEXT DEFAULT 'RAW'",
+    "notes": "ALTER TABLE raw_account_transactions ADD COLUMN notes TEXT DEFAULT ''",
 }
 
 
@@ -167,6 +212,7 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
     with connect(path) as conn:
         conn.execute(SCHEMA)
         conn.execute(EVENT_SCHEMA)
+        conn.execute(RAW_ACCOUNT_TRANSACTION_SCHEMA)
         rows = table_info(conn)
         if legacy_constraints_need_rebuild(rows):
             rebuild_trades_table(conn, rows)
@@ -179,12 +225,34 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         for column, statement in EVENT_MIGRATIONS.items():
             if column not in event_existing:
                 conn.execute(statement)
+        raw_existing = {row["name"] for row in conn.execute("PRAGMA table_info(raw_account_transactions)").fetchall()}
+        for column, statement in RAW_ACCOUNT_TRANSACTION_MIGRATIONS.items():
+            if column not in raw_existing:
+                conn.execute(statement)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_trade_id ON trades(trade_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_events_trade_id ON trade_events(trade_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_events_type ON trade_events(event_type)")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_account_transactions_account_source_hash
+            ON raw_account_transactions(source_account, source_type, raw_hash)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_raw_account_transactions_account_time
+            ON raw_account_transactions(source_account, transaction_time)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_raw_account_transactions_status
+            ON raw_account_transactions(normalization_status)
+            """
+        )
 
 
 def row_to_trade(row: sqlite3.Row) -> JournalTrade:
@@ -206,6 +274,98 @@ def row_to_event(row: sqlite3.Row) -> TradeEvent:
     data["legs_opened"] = data["legs_opened"] or "[]"
     data["notes"] = data["notes"] or ""
     return TradeEvent(**data)
+
+
+def row_to_raw_account_transaction(row: sqlite3.Row) -> RawAccountTransaction:
+    data = {column: row[column] if column in row.keys() else None for column in RAW_ACCOUNT_TRANSACTION_COLUMNS}
+    data["normalization_status"] = data["normalization_status"] or "RAW"
+    data["notes"] = data["notes"] or ""
+    return RawAccountTransaction(**data)
+
+
+def canonical_raw_json(raw_payload: Any) -> str:
+    return json.dumps(raw_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def raw_transaction_hash(raw_payload: Any) -> str:
+    return hashlib.sha256(canonical_raw_json(raw_payload).encode("utf-8")).hexdigest()
+
+
+def upsert_raw_account_transaction(
+    *,
+    source_account: str,
+    source_type: str,
+    raw_payload: dict[str, Any],
+    import_start_date: str,
+    import_end_date: str,
+    fetched_at: str,
+    external_id: str | None = None,
+    transaction_time: str | None = None,
+    page_offset: str | None = None,
+    normalization_status: str = "RAW",
+    notes: str = "",
+    path: Path = DEFAULT_DB_PATH,
+) -> Literal["inserted", "skipped"]:
+    init_db(path)
+    raw_json = canonical_raw_json(raw_payload)
+    raw_hash = raw_transaction_hash(raw_payload)
+    columns = [column for column in RAW_ACCOUNT_TRANSACTION_COLUMNS if column != "raw_id"]
+    values = [
+        source_account,
+        source_type,
+        external_id,
+        transaction_time,
+        import_start_date,
+        import_end_date,
+        page_offset,
+        fetched_at,
+        raw_json,
+        raw_hash,
+        normalization_status,
+        notes,
+    ]
+    with connect(path) as conn:
+        cur = conn.execute(
+            f"""
+            INSERT OR IGNORE INTO raw_account_transactions ({", ".join(columns)})
+            VALUES ({", ".join("?" for _ in columns)})
+            """,
+            values,
+        )
+        return "inserted" if cur.rowcount else "skipped"
+
+
+def list_raw_account_transactions(
+    filters: dict[str, Any] | None = None,
+    path: Path = DEFAULT_DB_PATH,
+) -> list[RawAccountTransaction]:
+    init_db(path)
+    filters = filters or {}
+    where: list[str] = []
+    params: list[Any] = []
+    if account := filters.get("account"):
+        where.append("source_account = ?")
+        params.append(str(account))
+    if source_type := filters.get("source_type"):
+        where.append("source_type = ?")
+        params.append(str(source_type))
+    if status := filters.get("status"):
+        where.append("normalization_status = ?")
+        params.append(str(status))
+    limit = int(filters.get("limit") or 20)
+    where_clause = f"WHERE {' AND '.join(where)}" if where else ""
+    with connect(path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(RAW_ACCOUNT_TRANSACTION_COLUMNS)}
+            FROM raw_account_transactions
+            {where_clause}
+            ORDER BY COALESCE(transaction_time, fetched_at) DESC, raw_id DESC
+            LIMIT ?
+            """,
+            params + [limit],
+        ).fetchall()
+    return [row_to_raw_account_transaction(row) for row in rows]
 
 
 def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
