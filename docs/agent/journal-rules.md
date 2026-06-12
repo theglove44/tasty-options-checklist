@@ -64,6 +64,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` marks missing open trades closed for the selected source account only when no related adjusted structure is retained.
 - `sync-journal` backfills recent closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from filled account history so intraday trades opened and closed between sync runs can still become journal rows.
 - Index 0DTE history backfill is fill-derived only: it reconstructs supported spread structures from matched opening/closing fills and skips rows it cannot classify or match without inventing P/L.
+- `sync-journal` updates the persistent `index-0dte-dashboard.html` browser dashboard by default after syncing; use `--dashboard-output` to choose another path or `--no-dashboard` to skip the write.
 - Sync output warns that closed order import is best-effort and unknown exits stay `NULL`.
 - Open journal rows can show live P/L when matching live strategy and quotes are available.
 - Journal summaries include adjusted lifecycle count. Linked split-repair parent rows show current linked structure, current risk, live P/L when available, and unknown lifecycle P/L instead of plain closed-unknown text.
@@ -74,6 +75,7 @@ Do not describe planned or desired behavior as current behavior.
 - `spx-0dte-add` manually creates SPX-only zero-DTE journal rows for dashboard use; it sets expiration to the trade date, `dte_at_entry = 0`, and marks realised P/L as `MANUAL` when `--pnl` is provided.
 - `spx-0dte-dashboard` writes a standalone HTML month calendar from journal rows for a selected symbol set, defaulting to `INDEX`.
 - The dashboard's default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index.
+- The generated dashboard HTML includes a 30-second browser refresh so an open persistent file reloads after later syncs update it.
 - Dashboard inclusion is based on zero-DTE journal rows: explicit `dte_at_entry = 0`, or same opened date and expiration when DTE is missing.
 - Dashboard day cells show compact per-trade P/L values with the normalized index label only, while daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
 - `history-import` stores raw tastytrade account-history payloads without writing to `trades` or `trade_events`.

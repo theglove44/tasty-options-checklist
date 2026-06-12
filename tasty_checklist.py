@@ -47,6 +47,8 @@ from tasty.watchlists import resolve_symbols
 
 
 DB_PATH = Path("trades.sqlite3")
+DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
+INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
@@ -6016,6 +6018,16 @@ async def sync_journal(args: argparse.Namespace) -> None:
         index_history_imported, index_history_skipped = await backfill_index_0dte_history_trades(
             session, account, source_account, index_history_days, debug_fills
         )
+    dashboard_status: str | None = None
+    if bool(getattr(args, "no_dashboard", False)):
+        dashboard_status = "0DTE dashboard update disabled"
+    elif getattr(args, "dashboard_output", None):
+        try:
+            dashboard_path = write_index_zero_dte_dashboard(Path(args.dashboard_output)).resolve()
+            dashboard_status = f"0DTE dashboard updated {dashboard_path}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
+            dashboard_status = f"0DTE dashboard update failed {error}"
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
@@ -6028,6 +6040,7 @@ async def sync_journal(args: argparse.Namespace) -> None:
         f"closed unknown still unknown {repair_unknown}",
         f"Index 0DTE history backfilled {index_history_imported}",
         f"Index 0DTE history skipped {index_history_skipped}",
+        *([dashboard_status] if dashboard_status else []),
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
@@ -6443,6 +6456,7 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="refresh" content="{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(dashboard.symbol)} 0DTE Dashboard - {html.escape(month_label)}</title>
   <style>
@@ -6652,6 +6666,15 @@ def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
         trades = [trade for trade in trades if trade.source_account == args.account]
     dashboard = build_zero_dte_calendar(trades, month_start, args.symbol)
     output = Path(args.output) if args.output else Path(f"{dashboard.symbol.lower()}-0dte-dashboard-{month_start:%Y-%m}.html")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_zero_dte_dashboard_html(dashboard), encoding="utf-8")
+    return output
+
+
+def write_index_zero_dte_dashboard(output: Path) -> Path:
+    month_start = date.today().replace(day=1)
+    trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    dashboard = build_zero_dte_calendar(trades, month_start, "INDEX")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_zero_dte_dashboard_html(dashboard), encoding="utf-8")
     return output
@@ -7451,6 +7474,16 @@ More detail:
         type=int,
         default=7,
         help="Backfill closed SPX/SPXW and RUT/RUTW 0DTE spreads from recent account history; set 0 to disable.",
+    )
+    sync_p.add_argument(
+        "--dashboard-output",
+        default=str(DEFAULT_INDEX_0DTE_DASHBOARD_PATH),
+        help="Persistent INDEX 0DTE dashboard HTML path updated after each sync.",
+    )
+    sync_p.add_argument(
+        "--no-dashboard",
+        action="store_true",
+        help="Do not update the persistent INDEX 0DTE dashboard after syncing.",
     )
 
     history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
