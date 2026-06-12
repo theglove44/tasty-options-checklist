@@ -8,5 +8,6 @@ __pycache__/
 *.db
 spx-0dte-dashboard-*.html
 index-0dte-dashboard-*.html
+index-0dte-dashboard.html
 *.egg-info/
 .DS_Store

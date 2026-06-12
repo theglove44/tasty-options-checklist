@@ -35,6 +35,7 @@ Fill in `.env` with your tastytrade OAuth `client_secret` and personal grant
 .venv/bin/python tasty_checklist.py journal-set-exit TRADE_ID --exit-price 0.55
 .venv/bin/python tasty_checklist.py stats
 .venv/bin/python tasty_checklist.py spx-0dte-add --date 2026-06-10 --strategy call-credit-spread --strikes 6000/6010C --pnl 125
+.venv/bin/python tasty_checklist.py sync-journal --dashboard-output index-0dte-dashboard.html
 .venv/bin/python tasty_checklist.py spx-0dte-dashboard --month 2026-06 --open
 ```
 
@@ -71,17 +72,22 @@ journal, reconciles missing/closed trades where possible, and backfills recent
 closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from filled account
 history. Use `--index-0dte-backfill-days` to adjust that lookback or set it to
 `0` to disable the index 0DTE history pass. The older
-`--spx-0dte-backfill-days` flag is still accepted as an alias. `journal`
+`--spx-0dte-backfill-days` flag is still accepted as an alias. Each sync also
+updates the persistent browser dashboard at `index-0dte-dashboard.html` by
+default. Open that file once and leave it open; the page refreshes itself every
+30 seconds after future syncs rewrite it. Use `--dashboard-output PATH` to
+choose another file or `--no-dashboard` to skip the dashboard write. `journal`
 displays stored trades with filters such as `--open`, `--closed`, `--symbol`,
 `--strategy`, `--only-winners`, and `--only-losers`. Use `journal-set-exit` to
 manually set a closing fill for a stored trade.
 
-`spx-0dte-dashboard` writes a standalone HTML month calendar for index 0DTE
-journal rows. The default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`;
-use `--symbol SPX` or `--symbol RUT` for one index. Each day shows the day net
-realised P/L plus compact per-trade P/L values with the index label, and the
-final box in each week row shows that week's net realised P/L. Rows with unknown
-realised P/L stay visible but are not added to daily, weekly, or monthly totals.
+`spx-0dte-dashboard` can also write a standalone dated HTML month calendar for
+index 0DTE journal rows. The default `INDEX` view includes `SPX`/`SPXW` and
+`RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index. Each day shows
+the day net realised P/L plus compact per-trade P/L values with the index label,
+and the final box in each week row shows that week's net realised P/L. Rows with
+unknown realised P/L stay visible but are not added to daily, weekly, or monthly
+totals.
 
 Use `spx-0dte-add` when a trade needs to be entered manually. It writes an
 SPX-only 0DTE journal row with the trade date as expiration, so it appears on
