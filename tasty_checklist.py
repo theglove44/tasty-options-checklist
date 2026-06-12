@@ -6373,11 +6373,21 @@ def pnl_class(value: float | None) -> str:
     return "flat"
 
 
+def zero_dte_display_symbol(symbol: str) -> str:
+    target = symbol.upper()
+    if target in {"SPX", "SPXW"}:
+        return "SPX"
+    if target in {"RUT", "RUTW"}:
+        return "RUT"
+    return target
+
+
 def render_zero_dte_trade(trade: JournalTrade) -> str:
     pnl = format_money(trade.realised_pnl)
+    label = f"{pnl} - {zero_dte_display_symbol(trade.symbol)}"
     return (
         "<li>"
-        f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(pnl)}</em>"
+        f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(label)}</em>"
         "</li>"
     )
 

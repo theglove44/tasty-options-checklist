@@ -2208,9 +2208,9 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     html = written.read_text(encoding="utf-8")
     assert written == output
     assert "INDEX 0DTE Dashboard" in html
-    assert "+$75" in html
-    assert "+$70" in html
-    assert "UNKNOWN" in html
+    assert "+$75 - SPX" in html
+    assert "+$70 - RUT" in html
+    assert "UNKNOWN - SPX" in html
     assert "1 unresolved" in html
     assert "VISIBLE-TRADE-ID" not in html
     assert "RUT-TRADE-ID" not in html

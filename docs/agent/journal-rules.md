@@ -67,7 +67,7 @@ Do not describe planned or desired behavior as current behavior.
 - `spx-0dte-dashboard` writes a standalone HTML month calendar from journal rows for a selected symbol set, defaulting to `INDEX`.
 - The dashboard's default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index.
 - Dashboard inclusion is based on zero-DTE journal rows: explicit `dte_at_entry = 0`, or same opened date and expiration when DTE is missing.
-- Dashboard day cells show compact per-trade P/L values only, while daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
+- Dashboard day cells show compact per-trade P/L values with the normalized index label only, while daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
 
 ## Do Not
 

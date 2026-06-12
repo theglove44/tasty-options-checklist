@@ -54,7 +54,7 @@ Do not describe planned or desired behavior as current behavior.
 - `stats` prints overall stats and group stats by strategy, symbol, and DTE.
 - `sync-journal` prints index 0DTE history backfill imported/skipped counts when the recent account-history backfill is enabled.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
-- `spx-0dte-dashboard` writes a browser-viewable month calendar where each day shows compact per-trade P/L values, the day net realised P/L, and a final weekly total box for each week row.
+- `spx-0dte-dashboard` writes a browser-viewable month calendar where each day shows compact per-trade P/L values with index labels, the day net realised P/L, and a final weekly total box for each week row.
 - The default index dashboard includes `SPX`/`SPXW` and `RUT`/`RUTW` journal rows.
 - Dashboard totals do not include trades with unknown realised P/L; those trades stay visible as unresolved entries.
 
