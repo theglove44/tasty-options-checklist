@@ -76,18 +76,18 @@ displays stored trades with filters such as `--open`, `--closed`, `--symbol`,
 `--strategy`, `--only-winners`, and `--only-losers`. Use `journal-set-exit` to
 manually set a closing fill for a stored trade.
 
-`spx-0dte-dashboard` writes a standalone HTML month calendar for SPX 0DTE
-journal rows, including tastytrade `SPXW` weekly rows in the default SPX view.
-Each day shows the day net realised P/L plus compact per-trade P/L values, and
-the final box in each week row shows that week's net realised P/L. Rows with
-unknown realised P/L stay visible but are not added to daily, weekly, or monthly
-totals.
+`spx-0dte-dashboard` writes a standalone HTML month calendar for index 0DTE
+journal rows. The default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`;
+use `--symbol SPX` or `--symbol RUT` for one index. Each day shows the day net
+realised P/L plus compact per-trade P/L values, and the final box in each week
+row shows that week's net realised P/L. Rows with unknown realised P/L stay
+visible but are not added to daily, weekly, or monthly totals.
 
 Use `spx-0dte-add` when a trade needs to be entered manually. It writes an
 SPX-only 0DTE journal row with the trade date as expiration, so it appears on
 the dashboard immediately. For automatic capture, run `sync-journal`; the
-dashboard will include synced SPX/SPXW rows once they have `dte_at_entry = 0`
-and known or unresolved realised P/L.
+dashboard will include synced SPX/SPXW and RUT/RUTW rows once they have
+`dte_at_entry = 0` and known or unresolved realised P/L.
 
 ## Verification
 

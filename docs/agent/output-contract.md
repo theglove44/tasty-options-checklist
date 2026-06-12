@@ -55,7 +55,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` prints index 0DTE history backfill imported/skipped counts when the recent account-history backfill is enabled.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
 - `spx-0dte-dashboard` writes a browser-viewable month calendar where each day shows compact per-trade P/L values, the day net realised P/L, and a final weekly total box for each week row.
-- The default SPX dashboard includes both `SPX` and tastytrade `SPXW` journal rows.
+- The default index dashboard includes `SPX`/`SPXW` and `RUT`/`RUTW` journal rows.
 - Dashboard totals do not include trades with unknown realised P/L; those trades stay visible as unresolved entries.
 
 ## Do Not

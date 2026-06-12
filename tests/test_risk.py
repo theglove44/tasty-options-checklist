@@ -2167,6 +2167,7 @@ def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
         sample_spx_0dte_trade("T2", "2026-06-01T15:20:00+00:00", -50.0),
         sample_spx_0dte_trade("T3", "2026-06-05", 30.0, dte=None),
         sample_spx_0dte_trade("SPXW", "2026-06-05", 20.0, symbol="SPXW"),
+        sample_spx_0dte_trade("RUT", "2026-06-01", 70.0, symbol="RUT"),
         sample_spx_0dte_trade("UNKNOWN", "2026-06-01", None),
         sample_spx_0dte_trade("SPY", "2026-06-01", 999.0, symbol="SPY"),
         sample_spx_0dte_trade("NOT0", "2026-06-02", 999.0, dte=1, expiration="2026-06-03"),
@@ -2184,30 +2185,45 @@ def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
     assert dashboard.known_trade_count == 4
     assert dashboard.unknown_pnl_count == 1
 
+    index_dashboard = build_zero_dte_calendar(trades, date(2026, 6, 1), "INDEX")
+    assert index_dashboard.symbol == "INDEX"
+    assert index_dashboard.days[date(2026, 6, 1)].trade_count == 4
+    assert index_dashboard.days[date(2026, 6, 1)].realised_pnl == 140.0
+    assert index_dashboard.realised_pnl == 190.0
+
 
 def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monkeypatch):
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "dashboard.html"
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("VISIBLE-TRADE-ID", "2026-06-08", 75.0, account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("RUT-TRADE-ID", "2026-06-08", 70.0, symbol="RUT", account="acct"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("OTHER-ACCOUNT-ID", "2026-06-09", -25.0, account="other"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("UNKNOWN-PNL-ID", "2026-06-10", None, account="acct"), db_path)
 
     written = write_zero_dte_dashboard(
-        SimpleNamespace(month="2026-06", symbol="SPX", account="acct", output=str(output))
+        SimpleNamespace(month="2026-06", symbol="INDEX", account="acct", output=str(output))
     )
 
     html = written.read_text(encoding="utf-8")
     assert written == output
-    assert "SPX 0DTE Dashboard" in html
+    assert "INDEX 0DTE Dashboard" in html
     assert "+$75" in html
+    assert "+$70" in html
     assert "UNKNOWN" in html
     assert "1 unresolved" in html
     assert "VISIBLE-TRADE-ID" not in html
+    assert "RUT-TRADE-ID" not in html
     assert "UNKNOWN-PNL-ID" not in html
     assert "put-credit-spread" not in html
     assert "500/495P" not in html
     assert "-$25" not in html
+
+
+def test_zero_dte_dashboard_parser_defaults_to_index_view():
+    args = build_parser().parse_args(["spx-0dte-dashboard"])
+
+    assert args.symbol == "INDEX"
 
 
 def test_spx_zero_dte_add_creates_dashboard_visible_journal_row(tmp_path, monkeypatch):

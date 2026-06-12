@@ -64,8 +64,8 @@ Do not describe planned or desired behavior as current behavior.
 - Stats include win rate, realised P/L, expectancy, premium capture for credit trades, return on debit for debit trades, hold days, and group tables.
 - Stats count active `ADJUSTED` and `REVIEW` rows as open lifecycle trades but exclude linked split-repair marker rows from active open counts; unknown adjustment P/L is not included in realised expectancy.
 - `spx-0dte-add` manually creates SPX-only zero-DTE journal rows for dashboard use; it sets expiration to the trade date, `dte_at_entry = 0`, and marks realised P/L as `MANUAL` when `--pnl` is provided.
-- `spx-0dte-dashboard` writes a standalone HTML month calendar from journal rows for a selected symbol, defaulting to SPX.
-- The dashboard's default SPX view includes both `SPX` and tastytrade `SPXW` rows.
+- `spx-0dte-dashboard` writes a standalone HTML month calendar from journal rows for a selected symbol set, defaulting to `INDEX`.
+- The dashboard's default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index.
 - Dashboard inclusion is based on zero-DTE journal rows: explicit `dte_at_entry = 0`, or same opened date and expiration when DTE is missing.
 - Dashboard day cells show compact per-trade P/L values only, while daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
 

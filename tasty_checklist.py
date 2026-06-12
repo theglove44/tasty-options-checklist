@@ -6319,6 +6319,8 @@ def month_end(month_start: date) -> date:
 
 def zero_dte_symbol_aliases(symbol: str) -> set[str]:
     target = symbol.upper()
+    if target in {"INDEX", "INDICES", "ALL"}:
+        return {"SPX", "SPXW", "RUT", "RUTW"}
     if target in {"SPX", "SPXW"}:
         return {"SPX", "SPXW"}
     if target in {"RUT", "RUTW"}:
@@ -6645,7 +6647,7 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
     path = output.resolve()
     if args.open:
         webbrowser.open(path.as_uri())
-    console.print(Panel(f"Dashboard written to {path}", title="SPX 0DTE Dashboard", border_style="cyan", box=box.ROUNDED))
+    console.print(Panel(f"Dashboard written to {path}", title=f"{str(args.symbol).upper()} 0DTE Dashboard", border_style="cyan", box=box.ROUNDED))
 
 
 def journal_filters(args: argparse.Namespace) -> dict[str, Any]:
@@ -7397,11 +7399,11 @@ More detail:
     stats_p.add_argument("--json", action="store_true")
     stats_p.add_argument("--telegram", action="store_true")
 
-    dashboard_p = sub.add_parser("spx-0dte-dashboard", help="Build a browser calendar dashboard for SPX 0DTE journal trades.")
+    dashboard_p = sub.add_parser("spx-0dte-dashboard", help="Build a browser calendar dashboard for index 0DTE journal trades.")
     dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
-    dashboard_p.add_argument("--symbol", default="SPX", help="Underlying symbol to include. Defaults to SPX.")
+    dashboard_p.add_argument("--symbol", default="INDEX", help="Symbol set to include. Defaults to INDEX (SPX/SPXW/RUT/RUTW); use SPX or RUT for one index.")
     dashboard_p.add_argument("--account", help="Only include journal rows for this source account.")
-    dashboard_p.add_argument("--output", help="HTML output path. Defaults to spx-0dte-dashboard-YYYY-MM.html.")
+    dashboard_p.add_argument("--output", help="HTML output path. Defaults to SYMBOL-0dte-dashboard-YYYY-MM.html.")
     dashboard_p.add_argument("--open", action="store_true", help="Open the generated HTML file in the default browser.")
     return parser
 
