@@ -89,11 +89,11 @@ The raw JSON is the SDK transaction object converted to JSON-compatible data, us
 
 ## Recommended Stage 3 Scope
 
-Stage 3 should normalize stored raw rows into candidate fill records without mutating journal rows:
+Stage 3 should normalize stored raw rows into candidate fill records without mutating journal rows. The instrument boundary is documented in `docs/history_import_stage3_normalization_design.md`: normalize standard equity/index options first and mark futures options as `UNSUPPORTED_INSTRUMENT`.
 
 1. Add a separate normalized fills table.
-2. Parse only transaction action/quantity/price/symbol/time fields that are present.
+2. Parse only transaction action/quantity/price/symbol/time fields that are present and confidently understood.
 3. Preserve links back to `raw_account_transactions.raw_id`.
-4. Mark unsupported transaction types explicitly.
+4. Mark unsupported transaction and instrument types explicitly.
 5. Add audit output comparing raw rows to candidate fills.
 6. Keep `trades` and `trade_events` untouched until reconstruction can be reviewed safely.
