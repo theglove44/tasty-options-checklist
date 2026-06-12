@@ -68,12 +68,13 @@ Use `--include-legs`, `--only-alerts`, or `--debug-live-pnl` when needed.
 
 `sync-journal` imports currently open grouped strategies into the local SQLite
 journal, reconciles missing/closed trades where possible, and backfills recent
-closed SPX/SPXW 0DTE defined-risk spreads from filled account history. Use
-`--spx-0dte-backfill-days` to adjust that lookback or set it to `0` to disable
-the SPX 0DTE history pass. `journal` displays stored trades with filters such
-as `--open`, `--closed`, `--symbol`, `--strategy`, `--only-winners`, and
-`--only-losers`. Use `journal-set-exit` to manually set a closing fill for a
-stored trade.
+closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from filled account
+history. Use `--index-0dte-backfill-days` to adjust that lookback or set it to
+`0` to disable the index 0DTE history pass. The older
+`--spx-0dte-backfill-days` flag is still accepted as an alias. `journal`
+displays stored trades with filters such as `--open`, `--closed`, `--symbol`,
+`--strategy`, `--only-winners`, and `--only-losers`. Use `journal-set-exit` to
+manually set a closing fill for a stored trade.
 
 `spx-0dte-dashboard` writes a standalone HTML month calendar for SPX 0DTE
 journal rows, including tastytrade `SPXW` weekly rows in the default SPX view.

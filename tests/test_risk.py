@@ -91,7 +91,7 @@ from tasty_checklist import (
     scored_entry_quality,
     smallest_available_candidate,
     sort_symbol_results,
-    spx_0dte_history_trades_from_records,
+    index_0dte_history_trades_from_records,
     strategy_live_pnl,
     SymbolScanResult,
     sync_journal,
@@ -2700,17 +2700,19 @@ def spxw_history_record(
     price: float,
     executed_at: str,
     order_id: str,
+    underlying: str | None = None,
 ) -> dict:
-    return {
-        "raw": {
-            "symbol": symbol,
-            "action": action,
-            "quantity": quantity,
-            "price": price,
-            "executed-at": executed_at,
-            "ext-global-order-number": order_id,
-        }
+    raw = {
+        "symbol": symbol,
+        "action": action,
+        "quantity": quantity,
+        "price": price,
+        "executed-at": executed_at,
+        "ext-global-order-number": order_id,
     }
+    if underlying:
+        raw["underlying-symbol"] = underlying
+    return {"raw": raw}
 
 
 def june_10_spxw_history_records() -> list[dict]:
@@ -2726,8 +2728,17 @@ def june_10_spxw_history_records() -> list[dict]:
     ]
 
 
-def test_spx_0dte_history_backfill_reconstructs_closed_intraday_spreads():
-    trades, skipped = spx_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
+def june_11_rutw_history_records() -> list[dict]:
+    return [
+        spxw_history_record("RUTW  260611P02855000", "Buy to Open", 1, 5.02, "2026-06-11T15:14:49.207000Z", "475168763", "RUT"),
+        spxw_history_record("RUTW  260611P02860000", "Sell to Open", 1, 6.22, "2026-06-11T15:14:49.207000Z", "475168763", "RUT"),
+        spxw_history_record("RUTW  260611P02855000", "Sell to Close", 1, 3.51, "2026-06-11T17:28:51.030000Z", "475169148", "RUT"),
+        spxw_history_record("RUTW  260611P02860000", "Buy to Close", 1, 4.01, "2026-06-11T17:28:51.030000Z", "475169148", "RUT"),
+    ]
+
+
+def test_index_0dte_history_backfill_reconstructs_closed_intraday_spreads():
+    trades, skipped = index_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
     by_strategy = {trade.strategy_type: trade for trade in trades}
 
     assert skipped == 0
@@ -2759,11 +2770,33 @@ def test_spx_0dte_history_backfill_reconstructs_closed_intraday_spreads():
     assert call.max_risk == 375.0
 
 
-def test_spx_0dte_history_backfill_skips_existing_equivalent_trade():
-    trades, _ = spx_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
+def test_index_0dte_history_backfill_reconstructs_rutw_trade_as_rut():
+    trades, skipped = index_0dte_history_trades_from_records(june_11_rutw_history_records(), "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.symbol == "RUT"
+    assert trade.strategy_type == "put-credit-spread"
+    assert trade.expiration == "2026-06-11"
+    assert trade.dte_at_entry == 0
+    assert trade.opened_at == "2026-06-11T15:14:49+00:00"
+    assert trade.closed_at == "2026-06-11T17:28:51+00:00"
+    assert trade.strikes == "2860/2855P"
+    assert trade.entry_credit == 1.2
+    assert trade.exit_debit == 0.5
+    assert trade.net_opening_cashflow == 120.0
+    assert trade.net_closing_cashflow == -50.0
+    assert trade.realised_pnl == 70.0
+    assert trade.max_risk == 380.0
+    assert "[RUT-0DTE]" in trade.tags
+
+
+def test_index_0dte_history_backfill_skips_existing_equivalent_trade():
+    trades, _ = index_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
     existing_call = next(trade for trade in trades if trade.strategy_type == "call-credit-spread")
 
-    new_trades, skipped = spx_0dte_history_trades_from_records(
+    new_trades, skipped = index_0dte_history_trades_from_records(
         june_10_spxw_history_records(),
         "acct",
         [replace(existing_call, trade_id="already-synced")],
@@ -2772,6 +2805,16 @@ def test_spx_0dte_history_backfill_skips_existing_equivalent_trade():
     assert skipped == 1
     assert len(new_trades) == 1
     assert new_trades[0].strategy_type == "put-credit-spread"
+
+
+def test_index_0dte_history_backfill_skips_existing_rutw_alias_trade():
+    trades, _ = index_0dte_history_trades_from_records(june_11_rutw_history_records(), "acct", [])
+    existing = replace(trades[0], trade_id="already-synced-rutw", symbol="RUTW")
+
+    new_trades, skipped = index_0dte_history_trades_from_records(june_11_rutw_history_records(), "acct", [existing])
+
+    assert skipped == 1
+    assert new_trades == []
 
 
 def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured=None):
@@ -2799,7 +2842,7 @@ def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured
             )
         return fills
 
-    async def fake_backfill_spx_0dte_history_trades(session, account, source_account, days, debug=False):
+    async def fake_backfill_index_0dte_history_trades(session, account, source_account, days, debug=False):
         return (0, 0)
 
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
@@ -2807,7 +2850,7 @@ def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured
     monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
     monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
     monkeypatch.setattr(checklist_module, "fetch_recent_closing_fills", fake_fetch_recent_closing_fills)
-    monkeypatch.setattr(checklist_module, "backfill_spx_0dte_history_trades", fake_backfill_spx_0dte_history_trades)
+    monkeypatch.setattr(checklist_module, "backfill_index_0dte_history_trades", fake_backfill_index_0dte_history_trades)
 
 
 def gm_iron_condor(put_short=70, put_long=67.5, call_short=82.5, call_long=85, put_avg=(0.55, 0.20), call_avg=(0.50, 0.00)):
