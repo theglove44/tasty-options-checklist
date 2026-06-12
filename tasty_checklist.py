@@ -6371,19 +6371,10 @@ def pnl_class(value: float | None) -> str:
     return "flat"
 
 
-def dashboard_trade_label(trade: JournalTrade) -> str:
-    pieces = [trade.strategy_type, trade.strikes]
-    return " ".join(piece for piece in pieces if piece)
-
-
 def render_zero_dte_trade(trade: JournalTrade) -> str:
-    label = html.escape(dashboard_trade_label(trade) or trade.trade_id)
-    trade_id = html.escape(trade.trade_id)
-    status = html.escape(trade.status)
     pnl = format_money(trade.realised_pnl)
     return (
         "<li>"
-        f"<div><strong>{label}</strong><span>{status} · {trade_id}</span></div>"
         f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(pnl)}</em>"
         "</li>"
     )
@@ -6489,7 +6480,7 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       padding: 12px 14px;
       min-width: 0;
     }}
-    .metric span, .week-total span, .day footer, .day li span {{
+    .metric span, .week-total span, .day footer {{
       display: block;
       color: var(--muted);
       font-size: .78rem;
@@ -6531,7 +6522,7 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       border-top: 1px solid var(--line);
     }}
     .day, .week-total {{
-      min-height: 150px;
+      min-height: 116px;
       border-right: 1px solid var(--line);
       padding: 10px;
     }}
@@ -6553,26 +6544,18 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       gap: 6px;
     }}
     .day li {{
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px;
-      align-items: start;
-      border-left: 3px solid var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
       background: #f9fafb;
-      padding: 7px 8px;
+      padding: 5px 8px;
       border-radius: 6px;
       min-width: 0;
-    }}
-    .day li strong {{
-      display: block;
-      font-size: .78rem;
-      line-height: 1.25;
-      overflow-wrap: anywhere;
     }}
     .day li em {{
       font-style: normal;
       font-weight: 800;
-      font-size: .82rem;
+      font-size: .95rem;
       white-space: nowrap;
     }}
     .day footer {{

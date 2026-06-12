@@ -2189,9 +2189,9 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "dashboard.html"
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
-    journal_db.upsert_trade(sample_spx_0dte_trade("A", "2026-06-08", 75.0, account="acct"), db_path)
-    journal_db.upsert_trade(sample_spx_0dte_trade("B", "2026-06-09", -25.0, account="other"), db_path)
-    journal_db.upsert_trade(sample_spx_0dte_trade("C", "2026-06-10", None, account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("VISIBLE-TRADE-ID", "2026-06-08", 75.0, account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("OTHER-ACCOUNT-ID", "2026-06-09", -25.0, account="other"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("UNKNOWN-PNL-ID", "2026-06-10", None, account="acct"), db_path)
 
     written = write_zero_dte_dashboard(
         SimpleNamespace(month="2026-06", symbol="SPX", account="acct", output=str(output))
@@ -2203,6 +2203,10 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert "+$75" in html
     assert "UNKNOWN" in html
     assert "1 unresolved" in html
+    assert "VISIBLE-TRADE-ID" not in html
+    assert "UNKNOWN-PNL-ID" not in html
+    assert "put-credit-spread" not in html
+    assert "500/495P" not in html
     assert "-$25" not in html
 
 
