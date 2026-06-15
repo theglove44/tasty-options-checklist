@@ -471,7 +471,10 @@ def list_raw_account_transactions(
     if status := filters.get("status"):
         where.append("normalization_status = ?")
         params.append(str(status))
-    limit = int(filters.get("limit") or 20)
+    limit_value = filters["limit"] if "limit" in filters else 20
+    limit = None if limit_value is None else int(limit_value)
+    limit_clause = "" if limit is None else "LIMIT ?"
+    query_params = params if limit is None else params + [limit]
     where_clause = f"WHERE {' AND '.join(where)}" if where else ""
     with connect(path) as conn:
         rows = conn.execute(
@@ -480,9 +483,9 @@ def list_raw_account_transactions(
             FROM raw_account_transactions
             {where_clause}
             ORDER BY COALESCE(transaction_time, fetched_at) DESC, raw_id DESC
-            LIMIT ?
+            {limit_clause}
             """,
-            params + [limit],
+            query_params,
         ).fetchall()
     return [row_to_raw_account_transaction(row) for row in rows]
 

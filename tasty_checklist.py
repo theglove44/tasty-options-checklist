@@ -47,6 +47,7 @@ from tasty.watchlists import resolve_symbols
 
 
 DB_PATH = Path("trades.sqlite3")
+DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
 DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 CONTRACT_MULTIPLIER = 100
@@ -7014,11 +7015,13 @@ def show_history_raw(args: argparse.Namespace) -> None:
 
 
 def history_normalize(args: argparse.Namespace) -> None:
+    default_batch = not getattr(args, "all", False) and args.limit is None
+    limit = None if getattr(args, "all", False) else args.limit if args.limit is not None else DEFAULT_HISTORY_NORMALIZE_LIMIT
     raw_rows = journal_db.list_raw_account_transactions(
         {
             "account": args.account,
             "status": "RAW",
-            "limit": args.limit,
+            "limit": limit,
         },
         DB_PATH,
     )
@@ -7046,6 +7049,12 @@ def history_normalize(args: argparse.Namespace) -> None:
             skipped += 1
 
     print("History normalize")
+    if getattr(args, "all", False):
+        print("Batch: all RAW rows")
+    elif default_batch:
+        print(f"Batch limit: {limit} (default; use --all for every RAW row)")
+    else:
+        print(f"Batch limit: {limit}")
     print(f"Read raw rows: {len(raw_rows)}")
     print(f"Normalized: {counts[NORMALIZED]}")
     print(f"Unsupported instrument: {counts[UNSUPPORTED_INSTRUMENT]}")
@@ -7501,7 +7510,13 @@ More detail:
     history_raw_p.add_argument("--debug", action="store_true")
 
     history_normalize_p = sub.add_parser("history-normalize", help="Normalize raw account history into candidate fill rows.")
-    history_normalize_p.add_argument("--limit", type=int, default=100)
+    history_normalize_scope = history_normalize_p.add_mutually_exclusive_group()
+    history_normalize_scope.add_argument(
+        "--limit",
+        type=int,
+        help=f"Process at most N RAW rows. Defaults to {DEFAULT_HISTORY_NORMALIZE_LIMIT} when neither --limit nor --all is used.",
+    )
+    history_normalize_scope.add_argument("--all", action="store_true", help="Process every RAW row.")
     history_normalize_p.add_argument("--account")
     history_normalize_p.add_argument("--debug", action="store_true")
 

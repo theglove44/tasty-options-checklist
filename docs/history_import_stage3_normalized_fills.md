@@ -18,16 +18,28 @@ This stage still does not update the journal.
 
 ## Commands
 
-Normalize recent raw rows into candidate fills:
+Normalize the default batch of 100 RAW rows into candidate fills:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-normalize --limit 100
+.venv/bin/python tasty_checklist.py history-normalize
+```
+
+Normalize an explicit test batch:
+
+```bash
+.venv/bin/python tasty_checklist.py history-normalize --limit 100 --debug
+```
+
+Normalize every RAW row:
+
+```bash
+.venv/bin/python tasty_checklist.py history-normalize --all --debug
 ```
 
 Normalize raw rows for one account:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-normalize --account ACCOUNT_NUMBER --limit 100 --debug
+.venv/bin/python tasty_checklist.py history-normalize --account ACCOUNT_NUMBER --all --debug
 ```
 
 Inspect normalized candidate rows:

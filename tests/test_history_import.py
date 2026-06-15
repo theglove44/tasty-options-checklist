@@ -10,6 +10,7 @@ from tasty.history_normalization import (
     UNSUPPORTED_INSTRUMENT,
     normalize_raw_account_transaction,
 )
+import tasty_checklist as checklist_module
 from tasty_checklist import build_parser
 
 
@@ -54,6 +55,29 @@ def store_raw_transaction(tmp_path, payload, source_account="acct-1"):
         path=tmp_path,
     )
     return journal_db.list_raw_account_transactions({"account": source_account, "limit": 1}, tmp_path)[0]
+
+
+def store_standard_raw_transactions(db_path, count):
+    for index in range(count):
+        payload = valid_standard_option_payload(
+            id=f"txn-{index}",
+            **{
+                "order-id": f"order-{index}",
+                "executed-at": f"2025-03-03T15:{index % 60:02d}:{index // 60:02d}+00:00",
+            },
+        )
+        journal_db.upsert_raw_account_transaction(
+            source_account="acct-1",
+            source_type="account_history",
+            external_id=str(payload["id"]),
+            transaction_time=payload["executed-at"],
+            import_start_date="2025-01-01",
+            import_end_date="2025-12-31",
+            page_offset="0",
+            fetched_at="2026-06-12T12:00:00+00:00",
+            raw_payload=payload,
+            path=db_path,
+        )
 
 
 def test_init_db_creates_raw_account_transactions_table_and_indexes(tmp_path):
@@ -282,7 +306,66 @@ def test_malformed_and_missing_symbol_rows_do_not_crash(tmp_path):
     assert malformed_fill.normalization_status == UNPARSEABLE_SYMBOL
 
 
-def test_normalization_does_not_write_trades_or_trade_events(tmp_path):
+def test_history_normalize_default_uses_100_row_batch(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    store_standard_raw_transactions(db_path, 101)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-normalize"])
+    checklist_module.history_normalize(args)
+    output = capsys.readouterr().out
+
+    assert "Batch limit: 100 (default; use --all for every RAW row)" in output
+    assert "Read raw rows: 100" in output
+    assert len(journal_db.list_normalized_history_fills({"limit": 1000}, db_path)) == 100
+
+
+def test_history_normalize_limit_processes_requested_batch(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    store_standard_raw_transactions(db_path, 5)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-normalize", "--limit", "2"])
+    checklist_module.history_normalize(args)
+    output = capsys.readouterr().out
+
+    assert "Batch limit: 2" in output
+    assert "Read raw rows: 2" in output
+    assert len(journal_db.list_normalized_history_fills({"limit": 1000}, db_path)) == 2
+
+
+def test_history_normalize_all_processes_every_raw_row(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    store_standard_raw_transactions(db_path, 5)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-normalize", "--all"])
+    checklist_module.history_normalize(args)
+    output = capsys.readouterr().out
+
+    assert "Batch: all RAW rows" in output
+    assert "Read raw rows: 5" in output
+    assert len(journal_db.list_normalized_history_fills({"limit": 1000}, db_path)) == 5
+
+
+def test_history_normalize_all_is_idempotent(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    store_standard_raw_transactions(db_path, 5)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    args = build_parser().parse_args(["history-normalize", "--all"])
+
+    checklist_module.history_normalize(args)
+    capsys.readouterr()
+    checklist_module.history_normalize(args)
+    output = capsys.readouterr().out
+
+    assert "Read raw rows: 5" in output
+    assert "Normalized: 0" in output
+    assert "Skipped existing: 5" in output
+    assert len(journal_db.list_normalized_history_fills({"limit": 1000}, db_path)) == 5
+
+
+def test_history_normalize_command_does_not_write_trades_or_trade_events(tmp_path, monkeypatch):
     db_path = tmp_path / "history.sqlite3"
     journal_db.init_db(db_path)
     with journal_db.connect(db_path) as conn:
@@ -295,9 +378,10 @@ def test_normalization_does_not_write_trades_or_trade_events(tmp_path):
             "events": conn.execute("SELECT COUNT(*) AS count FROM trade_events").fetchone()["count"],
         }
 
-    raw = store_raw_transaction(db_path, valid_standard_option_payload())
-    fill = normalize_raw_account_transaction(raw, created_at="2026-06-12T12:00:00+00:00")
-    journal_db.upsert_normalized_history_fill(fill, db_path)
+    store_standard_raw_transactions(db_path, 1)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    args = build_parser().parse_args(["history-normalize", "--all"])
+    checklist_module.history_normalize(args)
 
     with journal_db.connect(db_path) as conn:
         after = {
@@ -368,8 +452,26 @@ def test_history_normalize_parser_accepts_expected_flags():
 
     assert args.command == "history-normalize"
     assert args.limit == 100
+    assert not args.all
     assert args.account == "acct"
     assert args.debug
+
+
+def test_history_normalize_parser_accepts_all_flag():
+    args = build_parser().parse_args(["history-normalize", "--all", "--debug"])
+
+    assert args.command == "history-normalize"
+    assert args.all
+    assert args.limit is None
+    assert args.debug
+
+
+def test_history_normalize_parser_default_batch_is_implicit():
+    args = build_parser().parse_args(["history-normalize"])
+
+    assert args.command == "history-normalize"
+    assert args.limit is None
+    assert not args.all
 
 
 def test_history_fills_parser_accepts_expected_flags():
