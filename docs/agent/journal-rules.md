@@ -39,6 +39,7 @@ Do not describe planned or desired behavior as current behavior.
   - `.venv/bin/python tasty_checklist.py history-raw`
   - `.venv/bin/python tasty_checklist.py history-normalize`
   - `.venv/bin/python tasty_checklist.py history-fills`
+  - `.venv/bin/python tasty_checklist.py history-lifecycles-preview`
   - `.venv/bin/python tasty_checklist.py spx-0dte-add`
   - `.venv/bin/python tasty_checklist.py spx-0dte-dashboard`
 - `journal` filters confirmed by help/code:
@@ -81,6 +82,7 @@ Do not describe planned or desired behavior as current behavior.
 - `history-import` stores raw tastytrade account-history payloads without writing to `trades` or `trade_events`.
 - `history-normalize` reads RAW account-history rows and writes one audit candidate row per raw row to `normalized_history_fills`, marking futures options as `UNSUPPORTED_INSTRUMENT` and money movements as `NON_TRADE`.
 - `history-fills` displays normalized historical candidate rows without reconstructing lifecycles or mutating journal rows.
+- `history-lifecycles-preview` groups `NORMALIZED` history fills into preview-only order structures without matching opens to closes, calculating lifecycle P/L, or writing journal rows.
 
 ## Do Not
 

@@ -31,6 +31,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from journal import db as journal_db
+from journal.history_lifecycle_preview import build_history_lifecycle_previews
 from journal.models import JournalTrade, TradeEvent
 from journal.stats import best_worst_setup, group_stats, stat_block
 from tasty.history import fetch_account_history, raw_history_external_id, raw_history_transaction_time
@@ -7130,6 +7131,104 @@ def show_history_fills(args: argparse.Namespace) -> None:
             console.print(Panel("\n".join(lines), title="Normalization Reasons", border_style="blue", box=box.ROUNDED))
 
 
+def format_history_cashflow(value: float | None) -> str:
+    return "" if value is None else format_money(value)
+
+
+def history_lifecycles_preview(args: argparse.Namespace) -> None:
+    fills = journal_db.list_normalized_history_fills(
+        {
+            "status": NORMALIZED,
+            "limit": None,
+        },
+        DB_PATH,
+    )
+    previews = build_history_lifecycle_previews(fills)
+    strategy_counts = Counter(preview.strategy_preview for preview in previews)
+    confidence_counts = Counter(preview.confidence for preview in previews)
+
+    displayed = previews
+    if args.underlying:
+        wanted = str(args.underlying).strip().upper()
+        displayed = [preview for preview in displayed if str(preview.underlying_symbol or "").upper() == wanted]
+    if args.confidence:
+        displayed = [preview for preview in displayed if preview.confidence == args.confidence]
+    if args.limit is not None:
+        displayed = displayed[: args.limit]
+
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"Normalized fill rows read: {len(fills)}",
+                    f"Order groups built: {len(previews)}",
+                    f"Displayed: {len(displayed)}",
+                    "No journal rows were changed.",
+                ]
+            ),
+            title="History Lifecycles Preview",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    table = Table(title="Historical Lifecycle Preview", box=box.SIMPLE_HEAVY)
+    table.add_column("preview_id", justify="right")
+    table.add_column("account")
+    table.add_column("opened_or_closed")
+    table.add_column("executed_at")
+    table.add_column("underlying")
+    table.add_column("expiration")
+    table.add_column("strategy_preview")
+    table.add_column("legs")
+    table.add_column("order_id")
+    table.add_column("gross_cashflow", justify="right")
+    table.add_column("net_cashflow", justify="right")
+    table.add_column("confidence")
+    table.add_column("reason")
+    for preview in displayed:
+        table.add_row(
+            str(preview.preview_id),
+            preview.source_account,
+            preview.opened_or_closed,
+            preview.executed_at or "",
+            preview.underlying_symbol or "",
+            preview.expiration or "",
+            preview.strategy_preview,
+            preview.legs,
+            preview.order_id or "",
+            format_history_cashflow(preview.gross_cashflow),
+            format_history_cashflow(preview.net_cashflow),
+            preview.confidence,
+            preview.reason,
+        )
+    console.print(table)
+    if args.debug:
+        strategy_lines = [f"{name}: {count}" for name, count in sorted(strategy_counts.items())]
+        confidence_lines = [f"{name}: {confidence_counts.get(name, 0)}" for name in ("HIGH", "MEDIUM", "LOW")]
+        low_lines = [
+            f"{preview.preview_id}: {preview.strategy_preview} {preview.order_id or ''} - {preview.reason}"
+            for preview in previews
+            if preview.confidence == "LOW"
+        ]
+        sections = [
+            "Groups by strategy_preview:",
+            *(strategy_lines or ["none"]),
+            "",
+            "Groups by confidence:",
+            *confidence_lines,
+        ]
+        if low_lines:
+            sections.extend(["", "LOW confidence reasons:", *low_lines[:200]])
+        console.print(
+            Panel(
+                "\n".join(sections),
+                title="History Lifecycles Debug",
+                border_style="blue",
+                box=box.ROUNDED,
+            )
+        )
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -7526,6 +7625,15 @@ More detail:
     history_fills_p.add_argument("--status")
     history_fills_p.add_argument("--debug", action="store_true")
 
+    history_lifecycles_p = sub.add_parser(
+        "history-lifecycles-preview",
+        help="Preview historical lifecycle order groups without writing journal rows.",
+    )
+    history_lifecycles_p.add_argument("--underlying")
+    history_lifecycles_p.add_argument("--limit", type=int)
+    history_lifecycles_p.add_argument("--confidence", choices=["HIGH", "MEDIUM", "LOW"])
+    history_lifecycles_p.add_argument("--debug", action="store_true")
+
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
@@ -7618,6 +7726,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         history_normalize(args)
     elif args.command == "history-fills":
         show_history_fills(args)
+    elif args.command == "history-lifecycles-preview":
+        history_lifecycles_preview(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":

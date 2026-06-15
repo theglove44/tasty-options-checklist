@@ -523,7 +523,10 @@ def list_normalized_history_fills(
     if status := filters.get("status"):
         where.append("normalization_status = ?")
         params.append(str(status))
-    limit = int(filters.get("limit") or 50)
+    limit_value = filters["limit"] if "limit" in filters else 50
+    limit = None if limit_value is None else int(limit_value)
+    limit_clause = "" if limit is None else "LIMIT ?"
+    query_params = params if limit is None else params + [limit]
     where_clause = f"WHERE {' AND '.join(where)}" if where else ""
     with connect(path) as conn:
         rows = conn.execute(
@@ -532,9 +535,9 @@ def list_normalized_history_fills(
             FROM normalized_history_fills
             {where_clause}
             ORDER BY COALESCE(executed_at, transaction_date, created_at) DESC, fill_id DESC
-            LIMIT ?
+            {limit_clause}
             """,
-            params + [limit],
+            query_params,
         ).fetchall()
     return [row_to_normalized_history_fill(row) for row in rows]
 
