@@ -17,6 +17,15 @@ class HistoryLifecycleGroupKey:
 
 
 @dataclass(frozen=True)
+class HistoryLifecycleLeg:
+    side: str
+    open_close: str
+    option_type: str
+    strike: float | None
+    quantity: float | None
+
+
+@dataclass(frozen=True)
 class HistoryLifecyclePreview:
     preview_id: int
     source_account: str
@@ -28,6 +37,7 @@ class HistoryLifecyclePreview:
     legs: str
     leg_count: int
     leg_summaries: tuple[str, ...]
+    leg_details: tuple[HistoryLifecycleLeg, ...]
     order_id: str | None
     gross_cashflow: float | None
     net_cashflow: float | None
@@ -117,6 +127,20 @@ def legs_text(fills: list[NormalizedHistoryFill]) -> str:
 
 def leg_summaries_text(fills: list[NormalizedHistoryFill]) -> tuple[str, ...]:
     return tuple(leg_summary_text(fill) for fill in sorted(fills, key=_summary_sort_key))
+
+
+def lifecycle_leg(fill: NormalizedHistoryFill) -> HistoryLifecycleLeg:
+    return HistoryLifecycleLeg(
+        side=_norm(fill.side),
+        open_close=_norm(fill.open_close),
+        option_type=_option_type(fill),
+        strike=fill.strike,
+        quantity=fill.quantity,
+    )
+
+
+def lifecycle_legs(fills: list[NormalizedHistoryFill]) -> tuple[HistoryLifecycleLeg, ...]:
+    return tuple(lifecycle_leg(fill) for fill in sorted(fills, key=_summary_sort_key))
 
 
 def _single_strategy(fill: NormalizedHistoryFill, group_state: str) -> str | None:
@@ -283,6 +307,7 @@ def build_history_lifecycle_previews(
                 legs=legs_text(ordered_fills),
                 leg_count=len(ordered_fills),
                 leg_summaries=leg_summaries_text(ordered_fills),
+                leg_details=lifecycle_legs(ordered_fills),
                 order_id=key.order_id,
                 gross_cashflow=_money_sum(fill.gross_value for fill in ordered_fills),
                 net_cashflow=_money_sum(fill.net_value for fill in ordered_fills),

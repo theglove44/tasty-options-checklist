@@ -31,6 +31,11 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from journal import db as journal_db
+from journal.history_lifecycle_matches_preview import (
+    POSSIBLE_ADJUSTMENT,
+    build_history_lifecycle_match_audit,
+    normalize_match_status_filter,
+)
 from journal.history_lifecycle_preview import build_history_lifecycle_previews
 from journal.models import JournalTrade, TradeEvent
 from journal.stats import best_worst_setup, group_stats, stat_block
@@ -7440,6 +7445,142 @@ def history_lifecycles_preview(args: argparse.Namespace) -> None:
         )
 
 
+def filter_history_lifecycle_match_rows(rows: list[Any], args: argparse.Namespace) -> list[Any]:
+    displayed = rows
+    if getattr(args, "underlying", None):
+        wanted = str(args.underlying).strip().upper()
+        displayed = [row for row in displayed if str(row.underlying or "").upper() == wanted]
+    if getattr(args, "strategy", None):
+        wanted_strategy = normalize_history_preview_filter(args.strategy)
+        displayed = [row for row in displayed if normalize_history_preview_filter(row.strategy) == wanted_strategy]
+    if getattr(args, "status", None):
+        wanted_status = normalize_match_status_filter(args.status)
+        displayed = [row for row in displayed if row.status == wanted_status]
+    if getattr(args, "confidence", None):
+        displayed = [row for row in displayed if row.confidence == args.confidence]
+    if getattr(args, "limit", None) is not None:
+        displayed = displayed[: args.limit]
+    return displayed
+
+
+def history_lifecycle_match_detail(row: Any) -> str:
+    lines = [
+        f"Match ID: {row.match_id}",
+        f"Order: {row.open_order_id or row.close_order_id or 'UNKNOWN'}",
+        f"Underlying: {row.underlying or 'UNKNOWN'}",
+        f"Expiration: {row.expiration or 'UNKNOWN'}",
+        f"Status: {row.status}",
+        f"Confidence: {row.confidence}",
+        f"Reason: {row.reason}",
+        "",
+        "Legs:",
+        *[f"- {summary}" for summary in row.leg_summaries],
+        "",
+        f"Audit net cashflow: {format_history_cashflow(row.audit_net_cashflow) or 'UNKNOWN'}",
+        "No journal rows were changed.",
+    ]
+    return "\n".join(lines)
+
+
+def history_lifecycle_matches_debug_lines(summary: Any, displayed_count: int) -> list[str]:
+    lines = [
+        f"Preview groups read: {summary.preview_groups_read}",
+        f"Clean OPEN groups: {summary.clean_open_groups}",
+        f"Clean CLOSE groups: {summary.clean_close_groups}",
+        f"MATCHED lifecycles: {summary.matched_lifecycles}",
+        f"Unmatched opens: {summary.unmatched_opens}",
+        f"Unmatched closes: {summary.unmatched_closes}",
+        f"Possible adjustments: {summary.possible_adjustments}",
+        f"Ambiguous groups: {summary.ambiguous_groups}",
+        f"Ignored low confidence: {summary.ignored_low_confidence}",
+        f"Displayed audit rows: {displayed_count}",
+    ]
+    if summary.low_confidence_reasons:
+        lines.extend(["", "Low confidence reasons:", *summary.low_confidence_reasons[:200]])
+    return lines
+
+
+def history_lifecycle_matches_preview(args: argparse.Namespace) -> None:
+    fills = journal_db.list_normalized_history_fills(
+        {
+            "status": NORMALIZED,
+            "limit": None,
+        },
+        DB_PATH,
+    )
+    previews = build_history_lifecycle_previews(fills)
+    audit = build_history_lifecycle_match_audit(previews)
+    displayed = filter_history_lifecycle_match_rows(audit.rows, args)
+
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"Normalized fill rows read: {len(fills)}",
+                    f"Preview groups read: {audit.summary.preview_groups_read}",
+                    f"Audit rows built: {len(audit.rows)}",
+                    f"Displayed: {len(displayed)}",
+                    "No journal rows were changed.",
+                ]
+            ),
+            title="History Lifecycle Matches Preview",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    table = Table(title="Historical Lifecycle Match Audit", box=box.SIMPLE_HEAVY)
+    table.add_column("match_id", justify="right")
+    table.add_column("account")
+    table.add_column("underlying")
+    table.add_column("expiration")
+    table.add_column("strategy")
+    table.add_column("status")
+    table.add_column("open_time")
+    table.add_column("close_time")
+    table.add_column("open_order_id")
+    table.add_column("close_order_id")
+    table.add_column("open_cashflow", justify="right")
+    table.add_column("close_cashflow", justify="right")
+    table.add_column("audit_net_cashflow", justify="right")
+    table.add_column("confidence")
+    table.add_column("reason")
+    for row in displayed:
+        table.add_row(
+            str(row.match_id),
+            row.account,
+            row.underlying or "",
+            row.expiration or "",
+            row.strategy,
+            row.status,
+            row.open_time or "",
+            row.close_time or "",
+            row.open_order_id or "",
+            row.close_order_id or "",
+            format_history_cashflow(row.open_cashflow),
+            format_history_cashflow(row.close_cashflow),
+            format_history_cashflow(row.audit_net_cashflow),
+            row.confidence,
+            row.reason,
+        )
+    console.print(table)
+    adjustment_details = [
+        history_lifecycle_match_detail(row)
+        for row in displayed
+        if row.status == POSSIBLE_ADJUSTMENT and row.leg_summaries
+    ]
+    if adjustment_details:
+        console.print("\n\n".join(adjustment_details))
+    if args.debug:
+        console.print(
+            Panel(
+                "\n".join(history_lifecycle_matches_debug_lines(audit.summary, len(displayed))),
+                title="History Lifecycle Matches Debug",
+                border_style="blue",
+                box=box.ROUNDED,
+            )
+        )
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -7847,6 +7988,17 @@ More detail:
     history_lifecycles_p.add_argument("--order-id", help="Show only one broker order id and include detailed leg-level output.")
     history_lifecycles_p.add_argument("--debug", action="store_true", help="Show summary counts and detailed LOW-confidence preview rows.")
 
+    history_matches_p = sub.add_parser(
+        "history-lifecycle-matches-preview",
+        help="Preview historical OPEN/CLOSE lifecycle matches without writing journal rows.",
+    )
+    history_matches_p.add_argument("--underlying", help="Show only audit rows for this normalized underlying symbol.")
+    history_matches_p.add_argument("--strategy", help='Show only audit rows with this strategy label, e.g. "put credit spread".')
+    history_matches_p.add_argument("--status", help="Show only one audit status. OPEN_MATCHED is accepted as an alias for MATCHED.")
+    history_matches_p.add_argument("--confidence", choices=["HIGH", "MEDIUM", "LOW"], help="Show only audit rows with this confidence level.")
+    history_matches_p.add_argument("--limit", type=int, help="Limit the number of audit rows displayed after filters.")
+    history_matches_p.add_argument("--debug", action="store_true", help="Show lifecycle matching counts and low-confidence reasons.")
+
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
@@ -7941,6 +8093,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         show_history_fills(args)
     elif args.command == "history-lifecycles-preview":
         history_lifecycles_preview(args)
+    elif args.command == "history-lifecycle-matches-preview":
+        history_lifecycle_matches_preview(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":
