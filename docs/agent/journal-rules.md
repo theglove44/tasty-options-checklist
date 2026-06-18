@@ -63,8 +63,8 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` repairs already-split lifecycles by linking `CLOSED` unknown rows to related same-symbol/same-expiration open rows with a `POSSIBLE_ADJUSTMENT` event and no invented P/L.
 - If an adjusted lifecycle has closed-leg fills, only the disappeared legs contribute realised adjustment P/L. If fills cannot be reconciled, the trade stays open as adjusted and carries `[ADJUSTMENT-PNL-UNKNOWN]`.
 - `sync-journal` marks missing open trades closed for the selected source account only when no related adjusted structure is retained.
-- `sync-journal` backfills recent closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from filled account history so intraday trades opened and closed between sync runs can still become journal rows.
-- Index 0DTE history backfill is fill-derived only: it reconstructs supported spread structures from matched opening/closing fills and skips rows it cannot classify or match without inventing P/L.
+- `sync-journal` backfills recent closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from account history so intraday trades opened and closed between sync runs can still become journal rows.
+- Index 0DTE history backfill reconstructs supported spread structures from matched opening fills plus either closing fills, broker cash-settlement rows, or zero-value expiration removals. It skips rows it cannot classify or match without inventing P/L.
 - `sync-journal` updates the persistent `index-0dte-dashboard.html` browser dashboard by default after syncing; use `--dashboard-output` to choose another path or `--no-dashboard` to skip the write.
 - Sync output warns that closed order import is best-effort and unknown exits stay `NULL`.
 - Open journal rows can show live P/L when matching live strategy and quotes are available.

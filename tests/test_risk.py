@@ -2775,6 +2775,31 @@ def spxw_history_record(
     return {"raw": raw}
 
 
+def spxw_settlement_record(
+    symbol: str,
+    subtype: str,
+    quantity: int,
+    net_value: float,
+    executed_at: str,
+    record_id: str,
+    underlying: str | None = "SPX",
+    action: str | None = None,
+) -> dict:
+    raw = {
+        "id": record_id,
+        "symbol": symbol,
+        "action": action,
+        "quantity": quantity,
+        "net-value": net_value,
+        "executed-at": executed_at,
+        "transaction-sub-type": subtype,
+        "description": f"{subtype} of {symbol}",
+    }
+    if underlying:
+        raw["underlying-symbol"] = underlying
+    return {"raw": raw}
+
+
 def june_10_spxw_history_records() -> list[dict]:
     return [
         spxw_history_record("SPXW  260610P07360000", "Sell to Open", 1, 12.25, "2026-06-10T14:25:07+00:00", "474721951"),
@@ -2850,6 +2875,62 @@ def test_index_0dte_history_backfill_reconstructs_rutw_trade_as_rut():
     assert trade.realised_pnl == 70.0
     assert trade.max_risk == 380.0
     assert "[RUT-0DTE]" in trade.tags
+
+
+def test_index_0dte_history_backfill_reconstructs_cash_settled_spread():
+    records = [
+        spxw_history_record("SPXW  260617C07535000", "Sell to Open", 1, 43.75, "2026-06-17T14:49:30+00:00", "476800001", "SPX"),
+        spxw_history_record("SPXW  260617C07545000", "Buy to Open", 1, 34.40, "2026-06-17T14:49:30+00:00", "476800001", "SPX"),
+        spxw_settlement_record("SPXW  260617C07535000", "Cash Settled Assignment", 1, -5252.0, "2026-06-17T21:00:00Z", "settled-short", "SPX"),
+        spxw_settlement_record("SPXW  260617C07545000", "Cash Settled Exercise", 1, 4242.0, "2026-06-17T21:00:00Z", "settled-long", "SPX"),
+    ]
+
+    trades, skipped = index_0dte_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.symbol == "SPX"
+    assert trade.strategy_type == "call-credit-spread"
+    assert trade.expiration == "2026-06-17"
+    assert trade.dte_at_entry == 0
+    assert trade.opened_at == "2026-06-17T14:49:30+00:00"
+    assert trade.closed_at == "2026-06-17T21:00:00+00:00"
+    assert trade.strikes == "7535/7545C"
+    assert trade.entry_credit == 9.35
+    assert trade.exit_debit == 10.1
+    assert trade.net_opening_cashflow == 935.0
+    assert trade.net_closing_cashflow == -1010.0
+    assert trade.realised_pnl == -75.0
+    assert trade.max_risk == 65.0
+    assert trade.realised_pnl_source == "CASH_SETTLED"
+    assert trade.status == "CLOSED"
+
+
+def test_index_0dte_history_backfill_reconstructs_expired_worthless_spread():
+    records = [
+        spxw_history_record("SPXW  260617P07300000", "Sell to Open", 1, 1.20, "2026-06-17T15:05:00+00:00", "476800002", "SPX"),
+        spxw_history_record("SPXW  260617P07295000", "Buy to Open", 1, 0.40, "2026-06-17T15:05:00+00:00", "476800002", "SPX"),
+        spxw_settlement_record("SPXW  260617P07300000", "Expiration", 1, 0.0, "2026-06-17T20:00:00Z", "expired-short", "SPX", "Buy to Close"),
+        spxw_settlement_record("SPXW  260617P07295000", "Expiration", 1, 0.0, "2026-06-17T20:00:00Z", "expired-long", "SPX", "Sell to Close"),
+    ]
+
+    trades, skipped = index_0dte_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.symbol == "SPX"
+    assert trade.strategy_type == "put-credit-spread"
+    assert trade.strikes == "7300/7295P"
+    assert trade.entry_credit == 0.8
+    assert trade.exit_debit is None
+    assert trade.exit_credit is None
+    assert trade.net_opening_cashflow == 80.0
+    assert trade.net_closing_cashflow == 0.0
+    assert trade.realised_pnl == 80.0
+    assert trade.realised_pnl_source == "EXPIRED"
+    assert trade.status == "CLOSED"
 
 
 def test_index_0dte_history_backfill_skips_existing_equivalent_trade():

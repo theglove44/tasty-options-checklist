@@ -510,6 +510,19 @@ class HistoryOrderFills:
     fills: tuple[ClosingFill, ...]
 
 
+@dataclass(frozen=True)
+class HistorySettlement:
+    record_id: str
+    underlying: str
+    expiration: date
+    option_type: str
+    strike: float
+    quantity: int
+    net_value: float
+    executed_at: datetime | None
+    subtype: str
+
+
 INDEX_0DTE_HISTORY_ROOTS = {"SPX", "SPXW", "RUT", "RUTW"}
 
 
@@ -5334,6 +5347,20 @@ def history_order_id(payload: dict[str, Any]) -> str:
     return f"{symbol}-{timestamp}-{action}"
 
 
+def history_record_id(payload: dict[str, Any]) -> str:
+    value = raw_history_value(payload, "id", "transaction-id", "transaction_id")
+    if value is not None:
+        return str(value)
+    symbol = raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "UNKNOWN"
+    timestamp = raw_history_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date") or "UNKNOWN"
+    subtype = raw_history_value(payload, "transaction-sub-type", "transaction_sub_type") or "UNKNOWN"
+    return f"{symbol}-{timestamp}-{subtype}"
+
+
+def normalize_history_subtype(value: Any) -> str:
+    return str(value or "").strip().lower().replace("_", " ").replace("-", " ")
+
+
 def history_fill_from_raw(payload: dict[str, Any]) -> ClosingFill | None:
     symbol = str(raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "")
     parsed = parse_option_symbol(symbol)
@@ -5360,6 +5387,58 @@ def history_fill_from_raw(payload: dict[str, Any]) -> ClosingFill | None:
         price=price,
         executed_at=executed_at,
         symbol=symbol,
+    )
+
+
+def history_settlement_from_raw(payload: dict[str, Any]) -> HistorySettlement | None:
+    symbol = str(raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "")
+    parsed = parse_option_symbol(symbol)
+    if not parsed:
+        return None
+    subtype = normalize_history_subtype(raw_history_value(payload, "transaction-sub-type", "transaction_sub_type"))
+    description = str(raw_history_value(payload, "description") or "").lower()
+    if subtype in {"cash settled assignment", "cash settled exercise"}:
+        settlement_subtype = subtype
+    elif subtype == "expiration" or "due to expiration" in description:
+        settlement_subtype = "expiration"
+    else:
+        return None
+    try:
+        quantity = int(abs(float(raw_history_value(payload, "quantity"))))
+        raw_net_value = raw_history_value(payload, "net-value", "net_value")
+        if raw_net_value is None and settlement_subtype != "expiration":
+            return None
+        net_value = round(float(raw_net_value or 0.0), 2)
+    except (TypeError, ValueError):
+        return None
+    timestamp = raw_history_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date")
+    executed_at = parse_opened_at(str(timestamp)) if timestamp else None
+    underlying = raw_history_value(payload, "underlying-symbol", "underlying_symbol", "underlying")
+    return HistorySettlement(
+        record_id=history_record_id(payload),
+        underlying=str(underlying or parsed["underlying"]).upper(),
+        expiration=parsed["expiration"],
+        option_type=parsed["option_type"],
+        strike=float(parsed["strike"]),
+        quantity=quantity,
+        net_value=net_value,
+        executed_at=executed_at,
+        subtype=settlement_subtype,
+    )
+
+
+def history_settlement_records(records: list[dict[str, Any]]) -> list[HistorySettlement]:
+    settlements: list[HistorySettlement] = []
+    for record in records:
+        raw = record.get("raw", record)
+        if not isinstance(raw, dict):
+            continue
+        settlement = history_settlement_from_raw(raw)
+        if settlement:
+            settlements.append(settlement)
+    return sorted(
+        settlements,
+        key=lambda item: (item.executed_at or datetime.min.replace(tzinfo=timezone.utc), item.record_id),
     )
 
 
@@ -5452,6 +5531,72 @@ def history_close_group_for_strategy(
                 ),
             )
     return None
+
+
+def history_settlement_matches_leg(settlement: HistorySettlement, leg: PositionLeg, opened_at: datetime) -> bool:
+    if settlement.record_id == "":
+        return False
+    if settlement.executed_at is None or settlement.executed_at < opened_at:
+        return False
+    if settlement.underlying.upper() not in zero_dte_symbol_aliases(leg.underlying):
+        return False
+    if settlement.expiration != leg.expiration:
+        return False
+    if settlement.option_type != leg.option_type:
+        return False
+    if abs(settlement.strike - leg.strike) >= 0.001:
+        return False
+    if settlement.subtype == "cash settled assignment":
+        return leg.quantity < 0
+    if settlement.subtype == "cash settled exercise":
+        return leg.quantity > 0
+    return settlement.subtype == "expiration"
+
+
+def history_settlement_close_for_strategy(
+    strategy: OpenStrategy,
+    settlements: list[HistorySettlement],
+    opened_at: datetime,
+    used_settlement_ids: set[str],
+) -> tuple[str, ReconciledClose, set[str]] | None:
+    used: set[str] = set()
+    matched: list[HistorySettlement] = []
+    for leg in strategy.legs:
+        needed = abs(leg.quantity)
+        closed_qty = 0
+        for settlement in settlements:
+            if settlement.record_id in used_settlement_ids or settlement.record_id in used:
+                continue
+            if not history_settlement_matches_leg(settlement, leg, opened_at):
+                continue
+            used.add(settlement.record_id)
+            matched.append(settlement)
+            closed_qty += abs(settlement.quantity)
+            if closed_qty >= needed:
+                break
+        if closed_qty < needed:
+            return None
+    opening_cashflow = strategy_net_credit(strategy.legs)
+    closing_cashflow = round(sum(settlement.net_value for settlement in matched), 2)
+    realised = round(opening_cashflow + closing_cashflow, 2)
+    latest_time = max((settlement.executed_at for settlement in matched if settlement.executed_at), default=None)
+    effective_closed_at = latest_time.isoformat(timespec="seconds") if latest_time else strategy.expiration.isoformat()
+    per_share = abs(closing_cashflow) / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER)
+    source = "CASH_SETTLED" if any(settlement.subtype.startswith("cash settled") for settlement in matched) else "EXPIRED"
+    close_id_prefix = "cash-settlement" if source == "CASH_SETTLED" else "expiration"
+    close_id = f"{close_id_prefix}-{'-'.join(sorted(used))}"[:160]
+    return (
+        close_id,
+        ReconciledClose(
+            closed_at=effective_closed_at,
+            net_closing_cashflow=closing_cashflow,
+            realised_pnl=realised,
+            exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
+            exit_debit=round(per_share, 4) if closing_cashflow < 0 else None,
+            source=source,
+        ),
+        used,
+    )
 
 
 def history_index_0dte_trade_id(source_account: str | None, open_order_id: str, strategy: OpenStrategy) -> str:
@@ -5554,7 +5699,9 @@ def index_0dte_history_trades_from_records(
 ) -> tuple[list[JournalTrade], int]:
     open_groups = [group for group in history_order_groups(records, {"sell to open", "buy to open"}) if index_zero_dte_open_group(group)]
     close_groups = history_order_groups(records, {"sell to close", "buy to close"})
+    settlements = history_settlement_records(records)
     used_close_order_ids: set[str] = set()
+    used_settlement_ids: set[str] = set()
     trades: list[JournalTrade] = []
     skipped = 0
     for group in open_groups:
@@ -5568,17 +5715,28 @@ def index_0dte_history_trades_from_records(
             continue
         strategy = strategies[0]
         matched_close = history_close_group_for_strategy(strategy, close_groups, opened_at, used_close_order_ids)
+        settlement_ids: set[str] = set()
         if matched_close is None:
-            skipped += 1
-            continue
-        close_order_id, close = matched_close
+            matched_settlement = history_settlement_close_for_strategy(strategy, settlements, opened_at, used_settlement_ids)
+            if matched_settlement is None:
+                skipped += 1
+                continue
+            close_order_id, close, settlement_ids = matched_settlement
+        else:
+            close_order_id, close = matched_close
         trade = journal_trade_from_index_0dte_history(strategy, source_account, group.order_id, close_order_id, opened_at, close)
         if equivalent_history_trade_exists(trade, existing + trades):
             skipped += 1
-            used_close_order_ids.add(close_order_id)
+            if settlement_ids:
+                used_settlement_ids.update(settlement_ids)
+            else:
+                used_close_order_ids.add(close_order_id)
             continue
         trades.append(trade)
-        used_close_order_ids.add(close_order_id)
+        if settlement_ids:
+            used_settlement_ids.update(settlement_ids)
+        else:
+            used_close_order_ids.add(close_order_id)
     return trades, skipped
 
 
