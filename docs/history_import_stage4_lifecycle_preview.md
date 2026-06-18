@@ -23,6 +23,8 @@ The command reads normalized candidate fills and builds order-level preview grou
   - mixed legs -> `MIXED`
 - Shows order-level `gross_cashflow` and `net_cashflow` sums when all leg values are present.
 - Marks each preview group with a confidence level and reason.
+- Supports preview-only filters for `underlying`, `strategy_preview`, `order_id`, `confidence`, and displayed row count.
+- Shows detailed leg-level inspection output for `--order-id` and displayed `LOW` confidence rows when `--debug` is enabled.
 
 ## What This Deliberately Does Not Do
 
@@ -85,6 +87,27 @@ Inspect low-confidence groups:
 .venv/bin/python tasty_checklist.py history-lifecycles-preview --confidence LOW --debug
 ```
 
+Filter to one strategy preview:
+
+```bash
+.venv/bin/python tasty_checklist.py history-lifecycles-preview --strategy "unknown complex" --debug
+```
+
+Inspect one broker order id with leg-level detail:
+
+```bash
+.venv/bin/python tasty_checklist.py history-lifecycles-preview --order-id 418050153 --debug
+```
+
+## Options
+
+- `--underlying`: show only preview groups for one normalized underlying symbol.
+- `--limit`: limit the number of preview groups displayed after filters.
+- `--confidence`: show only preview groups with confidence `HIGH`, `MEDIUM`, or `LOW`.
+- `--strategy`: show only preview groups with a strategy label such as `unknown complex`.
+- `--order-id`: show only one broker order id and include detailed leg-level output.
+- `--debug`: show filtered summary counts and detailed `LOW` confidence preview rows.
+
 ## Example Output
 
 ```text
@@ -99,6 +122,26 @@ preview_id account opened_or_closed executed_at           underlying expiration 
 ```
 
 Cashflow values are order-level sums only. They are not realised P/L.
+
+Detailed order-id output includes the fields needed to inspect low-confidence rows:
+
+```text
+Order: 418050153
+Underlying: CSCO
+Opened/closed: MIXED
+Confidence: LOW
+Reason: mixed OPEN/CLOSE legs
+
+Legs:
+- SELL OPEN 69 put
+- BUY OPEN 67.5 put
+- SELL CLOSE 75 call
+- BUY CLOSE 77.5 call
+
+Gross cashflow: $110
+Net cashflow: $106
+No journal rows were changed.
+```
 
 ## Recommended Stage 5 Scope
 

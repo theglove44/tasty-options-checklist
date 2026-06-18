@@ -7293,6 +7293,54 @@ def format_history_cashflow(value: float | None) -> str:
     return "" if value is None else format_money(value)
 
 
+def normalize_history_preview_filter(value: str | None) -> str:
+    return " ".join(str(value or "").strip().lower().replace("_", " ").replace("-", " ").split())
+
+
+def filter_history_lifecycle_previews(previews: list[Any], args: argparse.Namespace) -> list[Any]:
+    displayed = previews
+    if getattr(args, "underlying", None):
+        wanted = str(args.underlying).strip().upper()
+        displayed = [preview for preview in displayed if str(preview.underlying_symbol or "").upper() == wanted]
+    if getattr(args, "confidence", None):
+        displayed = [preview for preview in displayed if preview.confidence == args.confidence]
+    if getattr(args, "strategy", None):
+        wanted_strategy = normalize_history_preview_filter(args.strategy)
+        displayed = [
+            preview
+            for preview in displayed
+            if normalize_history_preview_filter(preview.strategy_preview) == wanted_strategy
+        ]
+    if getattr(args, "order_id", None):
+        wanted_order = str(args.order_id).strip()
+        displayed = [preview for preview in displayed if str(preview.order_id or "") == wanted_order]
+    if getattr(args, "limit", None) is not None:
+        displayed = displayed[: args.limit]
+    return displayed
+
+
+def history_lifecycle_preview_detail(preview: Any) -> str:
+    lines = [
+        f"Preview ID: {preview.preview_id}",
+        f"Order: {preview.order_id or 'UNKNOWN'}",
+        f"Executed at: {preview.executed_at or 'UNKNOWN'}",
+        f"Underlying: {preview.underlying_symbol or 'UNKNOWN'}",
+        f"Expiration: {preview.expiration or 'UNKNOWN'}",
+        f"Opened/closed: {preview.opened_or_closed}",
+        f"Leg count: {preview.leg_count}",
+        f"Confidence: {preview.confidence}",
+        f"Reason: {preview.reason}",
+        "",
+        "Legs:",
+        *[f"- {summary}" for summary in preview.leg_summaries],
+        "",
+        f"Gross cashflow: {format_history_cashflow(preview.gross_cashflow) or 'UNKNOWN'}",
+        f"Net cashflow: {format_history_cashflow(preview.net_cashflow) or 'UNKNOWN'}",
+        "No journal rows were changed.",
+    ]
+    return "\n".join(lines)
+
+
 def history_lifecycles_preview(args: argparse.Namespace) -> None:
     fills = journal_db.list_normalized_history_fills(
         {
@@ -7302,17 +7350,8 @@ def history_lifecycles_preview(args: argparse.Namespace) -> None:
         DB_PATH,
     )
     previews = build_history_lifecycle_previews(fills)
-    strategy_counts = Counter(preview.strategy_preview for preview in previews)
-    confidence_counts = Counter(preview.confidence for preview in previews)
 
-    displayed = previews
-    if args.underlying:
-        wanted = str(args.underlying).strip().upper()
-        displayed = [preview for preview in displayed if str(preview.underlying_symbol or "").upper() == wanted]
-    if args.confidence:
-        displayed = [preview for preview in displayed if preview.confidence == args.confidence]
-    if args.limit is not None:
-        displayed = displayed[: args.limit]
+    displayed = filter_history_lifecycle_previews(previews, args)
 
     console.print(
         Panel(
@@ -7338,6 +7377,7 @@ def history_lifecycles_preview(args: argparse.Namespace) -> None:
     table.add_column("expiration")
     table.add_column("strategy_preview")
     table.add_column("legs")
+    table.add_column("leg_count", justify="right")
     table.add_column("order_id")
     table.add_column("gross_cashflow", justify="right")
     table.add_column("net_cashflow", justify="right")
@@ -7353,6 +7393,7 @@ def history_lifecycles_preview(args: argparse.Namespace) -> None:
             preview.expiration or "",
             preview.strategy_preview,
             preview.legs,
+            str(preview.leg_count),
             preview.order_id or "",
             format_history_cashflow(preview.gross_cashflow),
             format_history_cashflow(preview.net_cashflow),
@@ -7360,12 +7401,24 @@ def history_lifecycles_preview(args: argparse.Namespace) -> None:
             preview.reason,
         )
     console.print(table)
+    detailed = [
+        preview
+        for preview in displayed
+        if getattr(args, "order_id", None) or (getattr(args, "debug", False) and preview.confidence == "LOW")
+    ]
+    if detailed:
+        console.print("\n\n".join(history_lifecycle_preview_detail(preview) for preview in detailed))
     if args.debug:
+        strategy_counts = Counter(preview.strategy_preview for preview in displayed)
+        confidence_counts = Counter(preview.confidence for preview in displayed)
         strategy_lines = [f"{name}: {count}" for name, count in sorted(strategy_counts.items())]
         confidence_lines = [f"{name}: {confidence_counts.get(name, 0)}" for name in ("HIGH", "MEDIUM", "LOW")]
         low_lines = [
-            f"{preview.preview_id}: {preview.strategy_preview} {preview.order_id or ''} - {preview.reason}"
-            for preview in previews
+            (
+                f"{preview.preview_id}: {preview.strategy_preview} {preview.order_id or ''} "
+                f"{preview.opened_or_closed} {preview.leg_count} legs - {preview.reason}"
+            )
+            for preview in displayed
             if preview.confidence == "LOW"
         ]
         sections = [
@@ -7787,10 +7840,12 @@ More detail:
         "history-lifecycles-preview",
         help="Preview historical lifecycle order groups without writing journal rows.",
     )
-    history_lifecycles_p.add_argument("--underlying")
-    history_lifecycles_p.add_argument("--limit", type=int)
-    history_lifecycles_p.add_argument("--confidence", choices=["HIGH", "MEDIUM", "LOW"])
-    history_lifecycles_p.add_argument("--debug", action="store_true")
+    history_lifecycles_p.add_argument("--underlying", help="Show only preview groups for this normalized underlying symbol.")
+    history_lifecycles_p.add_argument("--limit", type=int, help="Limit the number of preview groups displayed after filters.")
+    history_lifecycles_p.add_argument("--confidence", choices=["HIGH", "MEDIUM", "LOW"], help="Show only preview groups with this confidence level.")
+    history_lifecycles_p.add_argument("--strategy", help='Show only preview groups with this strategy label, e.g. "unknown complex".')
+    history_lifecycles_p.add_argument("--order-id", help="Show only one broker order id and include detailed leg-level output.")
+    history_lifecycles_p.add_argument("--debug", action="store_true", help="Show summary counts and detailed LOW-confidence preview rows.")
 
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")

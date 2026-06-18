@@ -26,6 +26,8 @@ class HistoryLifecyclePreview:
     expiration: str | None
     strategy_preview: str
     legs: str
+    leg_count: int
+    leg_summaries: tuple[str, ...]
     order_id: str | None
     gross_cashflow: float | None
     net_cashflow: float | None
@@ -42,7 +44,17 @@ def _option_type(fill: NormalizedHistoryFill) -> str:
 
 
 def _sort_key(fill: NormalizedHistoryFill) -> tuple[str, float, str]:
-    return (_option_type(fill), float(fill.strike or 0.0), _norm(fill.side))
+    option_rank = {"put": "0", "call": "1"}.get(_option_type(fill), "2")
+    return (option_rank, float(fill.strike or 0.0), _norm(fill.side))
+
+
+def _summary_sort_key(fill: NormalizedHistoryFill) -> tuple[int, int, float, str]:
+    open_close_rank = {"OPEN": 0, "CLOSE": 1}.get(_norm(fill.open_close), 2)
+    option_type = _option_type(fill)
+    option_rank = {"put": 0, "call": 1}.get(option_type, 2)
+    strike = float(fill.strike or 0.0)
+    vertical_strike = -strike if option_type == "put" else strike
+    return (open_close_rank, option_rank, vertical_strike, _norm(fill.side))
 
 
 def _money_sum(values: Iterable[float | None]) -> float | None:
@@ -90,8 +102,21 @@ def leg_text(fill: NormalizedHistoryFill) -> str:
     return f"{side} {strike}{option_type} {quantity}"
 
 
+def leg_summary_text(fill: NormalizedHistoryFill) -> str:
+    side = _norm(fill.side) or "?"
+    open_close = _norm(fill.open_close) or "?"
+    option_type = _option_type(fill) or "?"
+    strike = f"{fill.strike:g}" if fill.strike is not None else "?"
+    quantity = f" x{abs(fill.quantity):g}" if fill.quantity not in {None, 1, 1.0} else ""
+    return f"{side} {open_close} {strike} {option_type}{quantity}"
+
+
 def legs_text(fills: list[NormalizedHistoryFill]) -> str:
     return " / ".join(leg_text(fill) for fill in sorted(fills, key=_sort_key))
+
+
+def leg_summaries_text(fills: list[NormalizedHistoryFill]) -> tuple[str, ...]:
+    return tuple(leg_summary_text(fill) for fill in sorted(fills, key=_summary_sort_key))
 
 
 def _single_strategy(fill: NormalizedHistoryFill, group_state: str) -> str | None:
@@ -256,6 +281,8 @@ def build_history_lifecycle_previews(
                 expiration=key.expiration,
                 strategy_preview=strategy,
                 legs=legs_text(ordered_fills),
+                leg_count=len(ordered_fills),
+                leg_summaries=leg_summaries_text(ordered_fills),
                 order_id=key.order_id,
                 gross_cashflow=_money_sum(fill.gross_value for fill in ordered_fills),
                 net_cashflow=_money_sum(fill.net_value for fill in ordered_fills),

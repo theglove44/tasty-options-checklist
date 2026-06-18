@@ -201,6 +201,99 @@ def test_history_lifecycles_preview_parser_accepts_flags():
     assert args.debug
 
 
+def test_history_lifecycles_preview_parser_accepts_strategy():
+    args = build_parser().parse_args(["history-lifecycles-preview", "--strategy", "unknown complex"])
+
+    assert args.command == "history-lifecycles-preview"
+    assert args.strategy == "unknown complex"
+
+
+def test_history_lifecycles_preview_parser_accepts_order_id():
+    args = build_parser().parse_args(["history-lifecycles-preview", "--order-id", "418050153"])
+
+    assert args.command == "history-lifecycles-preview"
+    assert args.order_id == "418050153"
+
+
+def write_fills(db_path, fills):
+    journal_db.init_db(db_path)
+    for item in fills:
+        journal_db.upsert_normalized_history_fill(item, db_path)
+
+
+def mixed_low_confidence_fills(order_id="418050153"):
+    return [
+        fill(1, order_id=order_id, underlying="CSCO", option_type="put", strike=69, side="SELL", open_close="OPEN", gross_value=120, net_value=119),
+        fill(2, order_id=order_id, underlying="CSCO", option_type="put", strike=67.5, side="BUY", open_close="OPEN", gross_value=-40, net_value=-41),
+        fill(3, order_id=order_id, underlying="CSCO", option_type="call", strike=75, side="SELL", open_close="CLOSE", gross_value=50, net_value=49),
+        fill(4, order_id=order_id, underlying="CSCO", option_type="call", strike=77.5, side="BUY", open_close="CLOSE", gross_value=-20, net_value=-21),
+    ]
+
+
+def unknown_complex_fills(order_id="unknown-order"):
+    return [
+        fill(20, order_id=order_id, underlying="CSCO", option_type="put", strike=69, side="SELL", open_close="OPEN", gross_value=120, net_value=119),
+        fill(21, order_id=order_id, underlying="CSCO", option_type="call", strike=75, side="SELL", open_close="OPEN", gross_value=80, net_value=79),
+        fill(22, order_id=order_id, underlying="CSCO", option_type="call", strike=77.5, side="BUY", open_close="OPEN", gross_value=-20, net_value=-21),
+    ]
+
+
+def put_credit_spread_fills(order_id="spread-order"):
+    return [
+        fill(10, order_id=order_id, underlying="SPY", option_type="put", strike=500, side="SELL", gross_value=120, net_value=119),
+        fill(11, order_id=order_id, underlying="SPY", option_type="put", strike=495, side="BUY", gross_value=-30, net_value=-31),
+    ]
+
+
+def test_history_lifecycles_preview_strategy_filter_outputs_matching_rows(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path, [*unknown_complex_fills("unknown-order"), *put_credit_spread_fills("spread-order")])
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-lifecycles-preview", "--strategy", "unknown complex", "--debug"])
+    checklist_module.history_lifecycles_preview(args)
+    output = capsys.readouterr().out
+
+    assert "Displayed: 1" in output
+    assert "unknown complex" in output
+    assert "unknown-order" in output
+    assert "put credit spread" not in output
+    assert "spread-order" not in output
+
+
+def test_history_lifecycles_preview_order_id_filter_outputs_matching_row(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path, [*mixed_low_confidence_fills("418050153"), *put_credit_spread_fills("other-order")])
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-lifecycles-preview", "--order-id", "418050153", "--debug"])
+    checklist_module.history_lifecycles_preview(args)
+    output = capsys.readouterr().out
+
+    assert "Displayed: 1" in output
+    assert "Order: 418050153" in output
+    assert "Underlying: CSCO" in output
+    assert "other-order" not in output
+
+
+def test_history_lifecycles_preview_low_confidence_detail_includes_leg_summaries(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path, mixed_low_confidence_fills("418050153"))
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-lifecycles-preview", "--confidence", "LOW", "--debug"])
+    checklist_module.history_lifecycles_preview(args)
+    output = capsys.readouterr().out
+
+    assert "Preview ID:" in output
+    assert "Leg count: 4" in output
+    assert "Legs:" in output
+    assert "- SELL OPEN 69 put" in output
+    assert "- BUY OPEN 67.5 put" in output
+    assert "- SELL CLOSE 75 call" in output
+    assert "- BUY CLOSE 77.5 call" in output
+
+
 def test_history_lifecycles_preview_command_does_not_write_trades_or_trade_events(tmp_path, monkeypatch):
     db_path = tmp_path / "history.sqlite3"
     journal_db.init_db(db_path)
@@ -224,4 +317,40 @@ def test_history_lifecycles_preview_command_does_not_write_trades_or_trade_event
             "trades": conn.execute("SELECT COUNT(*) AS count FROM trades").fetchone()["count"],
             "events": conn.execute("SELECT COUNT(*) AS count FROM trade_events").fetchone()["count"],
         }
+    assert after == before
+
+
+def test_history_lifecycles_preview_command_does_not_write_trades(tmp_path, monkeypatch):
+    db_path = tmp_path / "history.sqlite3"
+    journal_db.init_db(db_path)
+    with journal_db.connect(db_path) as conn:
+        conn.execute("INSERT INTO trades (trade_id) VALUES ('sentinel-trade')")
+        before = conn.execute("SELECT COUNT(*) AS count FROM trades").fetchone()["count"]
+    write_fills(db_path, mixed_low_confidence_fills("418050153"))
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-lifecycles-preview", "--order-id", "418050153", "--debug"])
+    checklist_module.history_lifecycles_preview(args)
+
+    with journal_db.connect(db_path) as conn:
+        after = conn.execute("SELECT COUNT(*) AS count FROM trades").fetchone()["count"]
+    assert after == before
+
+
+def test_history_lifecycles_preview_command_does_not_write_trade_events(tmp_path, monkeypatch):
+    db_path = tmp_path / "history.sqlite3"
+    journal_db.init_db(db_path)
+    with journal_db.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO trade_events (trade_id, timestamp, event_type) VALUES ('sentinel-trade', '2025-01-01', 'NOTE')"
+        )
+        before = conn.execute("SELECT COUNT(*) AS count FROM trade_events").fetchone()["count"]
+    write_fills(db_path, mixed_low_confidence_fills("418050153"))
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-lifecycles-preview", "--order-id", "418050153", "--debug"])
+    checklist_module.history_lifecycles_preview(args)
+
+    with journal_db.connect(db_path) as conn:
+        after = conn.execute("SELECT COUNT(*) AS count FROM trade_events").fetchone()["count"]
     assert after == before
