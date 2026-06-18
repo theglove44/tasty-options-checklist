@@ -186,12 +186,94 @@ def preview_match_strategy(preview: HistoryLifecyclePreview) -> str:
     return canonical_strategy_for_signatures(open_equivalent_leg_signatures(preview))
 
 
+def _preview_leg_summary(preview: HistoryLifecyclePreview) -> str:
+    if preview.leg_summaries:
+        return " / ".join(preview.leg_summaries)
+    return preview.legs or "UNKNOWN"
+
+
+def _preview_context(preview: HistoryLifecyclePreview, strategy: str) -> str:
+    return (
+        f"order {preview.order_id or 'UNKNOWN'}, time {preview.executed_at or 'UNKNOWN'}, "
+        f"{preview.underlying_symbol or 'UNKNOWN'} {preview.expiration or 'UNKNOWN'}, "
+        f"{strategy}, strikes {preview.legs or _preview_leg_summary(preview)}"
+    )
+
+
+def _prefixed_leg_summaries(label: str, preview: HistoryLifecyclePreview) -> tuple[str, ...]:
+    return tuple(f"{label}: {summary}" for summary in preview.leg_summaries)
+
+
+def _unsupported_signature_reason(
+    preview: HistoryLifecyclePreview,
+    signatures: tuple[MatchLegSignature, ...],
+) -> str:
+    detail = _preview_leg_summary(preview)
+    if len(signatures) == 1:
+        leg = signatures[0]
+        return f"single-leg group has unsupported side or option type: {leg.side} {leg.option_type}; legs {detail}"
+    if len(signatures) == 2:
+        left, right = sorted(signatures, key=lambda item: item.strike)
+        if left.option_type != right.option_type:
+            return f"two-leg group mixes option types and cannot be treated as a vertical: {detail}"
+        if left.strike == right.strike:
+            return f"two-leg group has duplicate strikes and cannot be treated as a vertical: {detail}"
+        if {left.side, right.side} != {"BUY", "SELL"}:
+            return f"two-leg group does not have one BUY and one SELL side: {detail}"
+        if left.quantity != right.quantity:
+            return f"leg quantity mismatch prevents clean vertical matching: {detail}"
+        return f"unsupported two-leg structure after side normalization: {detail}"
+    if len(signatures) == 3:
+        return f"unsupported three-leg structure; clean matching supports singles, verticals, iron condors, and iron flies only: {detail}"
+    if len(signatures) == 4:
+        return f"unsupported four-leg structure; not a recognized iron condor or iron fly: {detail}"
+    return f"unsupported {len(signatures)}-leg structure for clean lifecycle matching: {detail}"
+
+
+def matchability_issue(preview: HistoryLifecyclePreview) -> str | None:
+    if preview.opened_or_closed not in {"OPEN", "CLOSE"}:
+        return f"{preview.opened_or_closed} groups are not clean OPEN/CLOSE lifecycle candidates"
+    missing_group_fields = []
+    if not preview.source_account:
+        missing_group_fields.append("source_account")
+    if not preview.executed_at:
+        missing_group_fields.append("executed_at")
+    if not preview.underlying_symbol:
+        missing_group_fields.append("underlying")
+    if not preview.expiration:
+        missing_group_fields.append("expiration")
+    if missing_group_fields:
+        return f"missing required group fields for matching: {', '.join(missing_group_fields)}"
+    missing_leg_fields = []
+    for index, leg in enumerate(preview.leg_details, start=1):
+        fields = []
+        if not leg.option_type:
+            fields.append("option_type")
+        if leg.strike is None:
+            fields.append("strike")
+        if not leg.side:
+            fields.append("side")
+        if leg.quantity is None:
+            fields.append("quantity")
+        if fields:
+            missing_leg_fields.append(f"leg {index} missing {', '.join(fields)}")
+    if missing_leg_fields:
+        return "; ".join(missing_leg_fields)
+    signatures = open_equivalent_leg_signatures(preview)
+    strategy = canonical_strategy_for_signatures(signatures)
+    if signatures and strategy != "unknown complex":
+        return None
+    if not signatures:
+        return f"missing usable leg signatures: {_preview_leg_summary(preview)}"
+    return _unsupported_signature_reason(preview, signatures)
+
+
 def _match_key(preview: HistoryLifecyclePreview) -> tuple[str, str, str, str, tuple[MatchLegSignature, ...]] | None:
     signatures = open_equivalent_leg_signatures(preview)
     strategy = canonical_strategy_for_signatures(signatures)
     if not signatures or strategy == "unknown complex":
         return None
-    if not preview.source_account or not preview.underlying_symbol or not preview.expiration:
+    if not preview.source_account or not preview.executed_at or not preview.underlying_symbol or not preview.expiration:
         return None
     return (
         preview.source_account,
@@ -213,9 +295,22 @@ def _cashflow_sum(left: float | None, right: float | None) -> float | None:
 
 
 def _confidence_for_match(open_preview: HistoryLifecyclePreview, close_preview: HistoryLifecyclePreview) -> str:
-    if open_preview.order_id and close_preview.order_id and open_preview.net_cashflow is not None and close_preview.net_cashflow is not None:
+    if (
+        open_preview.order_id
+        and close_preview.order_id
+        and open_preview.net_cashflow is not None
+        and close_preview.net_cashflow is not None
+    ):
         return "HIGH"
     return "MEDIUM"
+
+
+def _confidence_for_unmatched(preview: HistoryLifecyclePreview) -> str:
+    if preview.confidence in {"HIGH", "MEDIUM"}:
+        return preview.confidence
+    if _match_key(preview) is not None:
+        return "MEDIUM"
+    return "LOW"
 
 
 def matched_row(
@@ -239,6 +334,10 @@ def matched_row(
         audit_net_cashflow=_cashflow_sum(open_preview.net_cashflow, close_preview.net_cashflow),
         confidence=_confidence_for_match(open_preview, close_preview),
         reason="one clean OPEN group matched one clean CLOSE group",
+        leg_summaries=(
+            *_prefixed_leg_summaries("OPEN", open_preview),
+            *_prefixed_leg_summaries("CLOSE", close_preview),
+        ),
         preview_ids=(open_preview.preview_id, close_preview.preview_id),
     )
 
@@ -264,7 +363,18 @@ def ambiguous_row(
         close_cashflow=None,
         audit_net_cashflow=None,
         confidence="LOW",
-        reason=f"multiple compatible close candidates: {candidate_orders}",
+        reason=(
+            f"multiple compatible CLOSE candidates for open {_preview_context(open_preview, strategy)}: "
+            f"{candidate_orders}"
+        ),
+        leg_summaries=(
+            *_prefixed_leg_summaries("OPEN", open_preview),
+            *(
+                summary
+                for candidate in candidates
+                for summary in _prefixed_leg_summaries(f"CLOSE CANDIDATE {candidate.order_id or candidate.preview_id}", candidate)
+            ),
+        ),
         preview_ids=(open_preview.preview_id, *(candidate.preview_id for candidate in candidates)),
     )
 
@@ -284,8 +394,12 @@ def unmatched_open_row(open_preview: HistoryLifecyclePreview, strategy: str) -> 
         open_cashflow=open_preview.net_cashflow,
         close_cashflow=None,
         audit_net_cashflow=None,
-        confidence="MEDIUM" if open_preview.confidence == "MEDIUM" else "LOW" if open_preview.confidence == "LOW" else "HIGH",
-        reason="no compatible later CLOSE group found",
+        confidence=_confidence_for_unmatched(open_preview),
+        reason=(
+            f"no compatible later CLOSE group found for open {_preview_context(open_preview, strategy)}; "
+            "expected same account, underlying, expiration, strategy, quantities, and inverted sides after the open time"
+        ),
+        leg_summaries=open_preview.leg_summaries,
         preview_ids=(open_preview.preview_id,),
     )
 
@@ -305,8 +419,12 @@ def unmatched_close_row(close_preview: HistoryLifecyclePreview, strategy: str) -
         open_cashflow=None,
         close_cashflow=close_preview.net_cashflow,
         audit_net_cashflow=None,
-        confidence="MEDIUM" if close_preview.confidence == "MEDIUM" else "LOW" if close_preview.confidence == "LOW" else "HIGH",
-        reason="no compatible earlier OPEN group found",
+        confidence=_confidence_for_unmatched(close_preview),
+        reason=(
+            f"no compatible earlier OPEN group found for close {_preview_context(close_preview, strategy)}; "
+            "expected same account, underlying, expiration, strategy, quantities, and inverted sides before the close time"
+        ),
+        leg_summaries=close_preview.leg_summaries,
         preview_ids=(close_preview.preview_id,),
     )
 
@@ -349,7 +467,7 @@ def ignored_low_confidence_row(preview: HistoryLifecyclePreview) -> HistoryLifec
         close_cashflow=preview.net_cashflow if preview.opened_or_closed == "CLOSE" else None,
         audit_net_cashflow=None,
         confidence="LOW",
-        reason=preview.reason,
+        reason=f"not matchable: {matchability_issue(preview) or preview.reason}",
         leg_summaries=preview.leg_summaries,
         preview_ids=(preview.preview_id,),
     )

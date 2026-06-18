@@ -162,14 +162,27 @@ def test_unmatched_open_remains_open_unmatched():
     audit = build_audit(put_credit_open())
 
     assert status_counts(audit) == Counter({OPEN_UNMATCHED: 1})
-    assert audit.rows[0].open_order_id == "open-put"
+    row = audit.rows[0]
+    assert row.open_order_id == "open-put"
+    assert "open order open-put" in row.reason
+    assert "2025-03-03T15:31:00+00:00" in row.reason
+    assert "SPY 2025-03-21" in row.reason
+    assert "put credit spread" in row.reason
+    assert "SELL 500P" in row.reason
 
 
 def test_unmatched_close_remains_close_unmatched():
     audit = build_audit(put_credit_close())
 
     assert status_counts(audit) == Counter({CLOSE_UNMATCHED: 1})
-    assert audit.rows[0].close_order_id == "close-put"
+    row = audit.rows[0]
+    assert row.close_order_id == "close-put"
+    assert row.confidence != "LOW"
+    assert "close order close-put" in row.reason
+    assert "2025-03-04T15:31:00+00:00" in row.reason
+    assert "SPY 2025-03-21" in row.reason
+    assert "put credit spread" in row.reason
+    assert "BUY 500P" in row.reason
 
 
 def test_mixed_open_close_order_becomes_possible_adjustment():
@@ -188,6 +201,22 @@ def test_mixed_open_close_order_becomes_possible_adjustment():
     assert "-".join(row.leg_summaries)
     assert "SELL OPEN 69 put" in row.leg_summaries
     assert "BUY CLOSE 62.5 put" in row.leg_summaries
+
+
+def test_quantity_mismatched_vertical_explains_why_it_is_ignored():
+    audit = build_audit(
+        [
+            fill(1, order_id="405211561", underlying="XSP", expiration="2025-09-09", strike=635, side="BUY", open_close="CLOSE", quantity=2, net_value=-110.25),
+            fill(2, order_id="405211561", underlying="XSP", expiration="2025-09-09", strike=632, side="SELL", open_close="CLOSE", quantity=1, net_value=36.88),
+        ]
+    )
+
+    assert status_counts(audit) == Counter({IGNORED_LOW_CONFIDENCE: 1})
+    row = audit.rows[0]
+    assert row.close_order_id == "405211561"
+    assert row.confidence == "LOW"
+    assert "leg quantity mismatch prevents clean vertical matching" in row.reason
+    assert "clean two-leg vertical spread" not in row.reason
 
 
 def test_ambiguous_multiple_possible_closes_becomes_ambiguous():
@@ -233,6 +262,8 @@ def test_history_lifecycle_matches_preview_parser_accepts_command_and_filters():
             "OPEN_MATCHED",
             "--confidence",
             "LOW",
+            "--order-id",
+            "418050153",
             "--limit",
             "50",
             "--debug",
@@ -244,8 +275,53 @@ def test_history_lifecycle_matches_preview_parser_accepts_command_and_filters():
     assert args.strategy == "put credit spread"
     assert args.status == "OPEN_MATCHED"
     assert args.confidence == "LOW"
+    assert args.order_id == "418050153"
     assert args.limit == 50
     assert args.debug
+
+
+def test_history_lifecycle_matches_preview_order_id_filter_outputs_related_rows():
+    audit = build_audit(
+        [
+            *put_credit_open(order_id="open-put"),
+            *put_credit_close(order_id="close-put"),
+            fill(20, order_id="other-order", underlying="QQQ", option_type="call", strike=505, side="SELL"),
+            fill(21, order_id="other-order", underlying="QQQ", option_type="call", strike=510, side="BUY"),
+        ]
+    )
+    args = build_parser().parse_args(["history-lifecycle-matches-preview", "--order-id", "close-put", "--debug"])
+
+    rows = checklist_module.filter_history_lifecycle_match_rows(audit.rows, args)
+
+    assert len(rows) == 1
+    assert rows[0].status == MATCHED
+    assert rows[0].open_order_id == "open-put"
+    assert rows[0].close_order_id == "close-put"
+
+
+def test_history_lifecycle_matches_preview_order_id_command_prints_detail(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(
+        db_path,
+        [
+            fill(1, order_id="418050153", underlying="CSCO", strike=69, side="SELL", open_close="OPEN", net_value=119),
+            fill(2, order_id="418050153", underlying="CSCO", strike=67.5, side="BUY", open_close="OPEN", net_value=-41),
+            fill(3, order_id="418050153", underlying="CSCO", strike=62.5, side="BUY", open_close="CLOSE", net_value=-21),
+            fill(4, order_id="418050153", underlying="CSCO", strike=60, side="SELL", open_close="CLOSE", net_value=9),
+            *put_credit_open(order_id="other-order", raw_start=10),
+        ],
+    )
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    args = build_parser().parse_args(["history-lifecycle-matches-preview", "--order-id", "418050153", "--debug"])
+    checklist_module.history_lifecycle_matches_preview(args)
+    output = capsys.readouterr().out
+
+    assert "Displayed: 1" in output
+    assert "Open order: 418050153" in output
+    assert "Close order: 418050153" in output
+    assert "- SELL OPEN 69 put" in output
+    assert "No journal rows were changed." in output
 
 
 def test_history_lifecycle_matches_preview_filters_rows():

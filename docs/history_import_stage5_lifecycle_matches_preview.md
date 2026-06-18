@@ -24,8 +24,9 @@ The command reads Stage 4 lifecycle preview groups built from normalized histori
 - Shows unmatched opening and closing groups.
 - Separates mixed `OPEN`/`CLOSE` orders as `POSSIBLE_ADJUSTMENT`.
 - Shows `audit_net_cashflow` as an audit-only sum of matched opening and closing cashflows.
-- Supports filters for `underlying`, `strategy`, `status`, `confidence`, and displayed row count.
-- Shows lifecycle matching counts and low-confidence reasons with `--debug`.
+- Supports filters for `underlying`, `strategy`, `status`, `confidence`, `order_id`, and displayed row count.
+- Shows lifecycle matching counts, status counts, and low-confidence reasons with `--debug`.
+- Shows leg-level detail for rows involving one broker order id with `--order-id`.
 
 ## What This Deliberately Does Not Do
 
@@ -67,14 +68,14 @@ Mixed orders remain separate. If one broker order contains both opening and clos
 - `CLOSE_UNMATCHED`: a clean close group has no compatible earlier open group.
 - `POSSIBLE_ADJUSTMENT`: one order contains both opening and closing legs.
 - `AMBIGUOUS`: more than one compatible candidate prevents a clean one-to-one match.
-- `IGNORED_LOW_CONFIDENCE`: the group is not safe to match, usually because it is unknown complex or missing required fields.
+- `IGNORED_LOW_CONFIDENCE`: the group is not safe to match, usually because it is an unsupported shape, has mismatched leg quantities, or is missing required fields.
 
 `--status OPEN_MATCHED` is accepted as an alias for `MATCHED`.
 
 ## Confidence Meanings
 
 - `HIGH`: one clean open group matched one clean close group with order ids and cashflow values present.
-- `MEDIUM`: likely lifecycle row with supported structure but incomplete metadata or cashflow.
+- `MEDIUM`: supported audit row with incomplete metadata/cashflow, or a clean close-only shape that Stage 4 could not classify as an opening strategy.
 - `LOW`: ambiguous, mixed, unknown complex, partial, or otherwise unsafe to match.
 
 ## Command Examples
@@ -103,6 +104,13 @@ Filter to matched rows using the requested alias:
 .venv/bin/python tasty_checklist.py history-lifecycle-matches-preview --status OPEN_MATCHED --debug
 ```
 
+Inspect one broker order id:
+
+```bash
+.venv/bin/python tasty_checklist.py history-lifecycle-matches-preview --order-id 405211561 --debug
+.venv/bin/python tasty_checklist.py history-lifecycle-matches-preview --order-id 418050153 --debug
+```
+
 Inspect low-confidence rows:
 
 ```bash
@@ -125,6 +133,14 @@ Audit rows built: 72
 Displayed: 50
 No journal rows were changed.
 
+Rows by status:
+MATCHED: 42
+OPEN_UNMATCHED: 62
+CLOSE_UNMATCHED: 15
+POSSIBLE_ADJUSTMENT: 1
+AMBIGUOUS: 0
+IGNORED_LOW_CONFIDENCE: 13
+
 match_id account underlying expiration strategy          status  open_time           close_time          open_order_id close_order_id open_cashflow close_cashflow audit_net_cashflow confidence reason
 1        ACCT    SPY        2025-03-21 put credit spread MATCHED 2025-03-03T15:31 2025-03-04T15:31 1001          1002           $88           -$32           $56                HIGH       one clean OPEN group matched one clean CLOSE group
 ```
@@ -135,9 +151,13 @@ Possible adjustment detail includes the mixed order legs:
 
 ```text
 Match ID: 12
-Order: 418050153
+Open order: 418050153
+Close order: 418050153
+Open time: 2025-11-03T16:12:49.091000Z
+Close time: 2025-11-03T16:12:49.091000Z
 Underlying: CSCO
 Expiration: 2025-11-21
+Strategy: unknown complex
 Status: POSSIBLE_ADJUSTMENT
 Confidence: LOW
 Reason: mixed OPEN/CLOSE legs; mixed opening and closing legs in one order
@@ -148,8 +168,22 @@ Legs:
 - BUY CLOSE 62.5 put
 - SELL CLOSE 60 put
 
-Audit net cashflow: $66
+Open cashflow: UNKNOWN
+Close cashflow: UNKNOWN
+Audit net cashflow: +$16
 No journal rows were changed.
+```
+
+An order can still be ignored when Stage 4's shape label looks clean but Stage 5 finds a matching blocker. For example, order `405211561` contains a two-leg close group where quantities do not match:
+
+```text
+Status: IGNORED_LOW_CONFIDENCE
+Confidence: LOW
+Reason: not matchable: leg quantity mismatch prevents clean vertical matching: BUY CLOSE 635 put x2 / SELL CLOSE 632 put
+
+Legs:
+- BUY CLOSE 635 put x2
+- SELL CLOSE 632 put
 ```
 
 ## Recommended Stage 6 Scope

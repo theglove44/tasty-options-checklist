@@ -32,6 +32,11 @@ from rich.table import Table
 from rich.text import Text
 from journal import db as journal_db
 from journal.history_lifecycle_matches_preview import (
+    AMBIGUOUS,
+    CLOSE_UNMATCHED,
+    IGNORED_LOW_CONFIDENCE,
+    MATCHED,
+    OPEN_UNMATCHED,
     POSSIBLE_ADJUSTMENT,
     build_history_lifecycle_match_audit,
     normalize_match_status_filter,
@@ -7458,6 +7463,13 @@ def filter_history_lifecycle_match_rows(rows: list[Any], args: argparse.Namespac
         displayed = [row for row in displayed if row.status == wanted_status]
     if getattr(args, "confidence", None):
         displayed = [row for row in displayed if row.confidence == args.confidence]
+    if getattr(args, "order_id", None):
+        wanted_order = str(args.order_id).strip()
+        displayed = [
+            row
+            for row in displayed
+            if str(row.open_order_id or "") == wanted_order or str(row.close_order_id or "") == wanted_order
+        ]
     if getattr(args, "limit", None) is not None:
         displayed = displayed[: args.limit]
     return displayed
@@ -7466,16 +7478,22 @@ def filter_history_lifecycle_match_rows(rows: list[Any], args: argparse.Namespac
 def history_lifecycle_match_detail(row: Any) -> str:
     lines = [
         f"Match ID: {row.match_id}",
-        f"Order: {row.open_order_id or row.close_order_id or 'UNKNOWN'}",
+        f"Open order: {row.open_order_id or 'UNKNOWN'}",
+        f"Close order: {row.close_order_id or 'UNKNOWN'}",
+        f"Open time: {row.open_time or 'UNKNOWN'}",
+        f"Close time: {row.close_time or 'UNKNOWN'}",
         f"Underlying: {row.underlying or 'UNKNOWN'}",
         f"Expiration: {row.expiration or 'UNKNOWN'}",
+        f"Strategy: {row.strategy}",
         f"Status: {row.status}",
         f"Confidence: {row.confidence}",
         f"Reason: {row.reason}",
         "",
         "Legs:",
-        *[f"- {summary}" for summary in row.leg_summaries],
+        *([f"- {summary}" for summary in row.leg_summaries] if row.leg_summaries else ["- UNKNOWN"]),
         "",
+        f"Open cashflow: {format_history_cashflow(row.open_cashflow) or 'UNKNOWN'}",
+        f"Close cashflow: {format_history_cashflow(row.close_cashflow) or 'UNKNOWN'}",
         f"Audit net cashflow: {format_history_cashflow(row.audit_net_cashflow) or 'UNKNOWN'}",
         "No journal rows were changed.",
     ]
@@ -7493,6 +7511,15 @@ def history_lifecycle_matches_debug_lines(summary: Any, displayed_count: int) ->
         f"Possible adjustments: {summary.possible_adjustments}",
         f"Ambiguous groups: {summary.ambiguous_groups}",
         f"Ignored low confidence: {summary.ignored_low_confidence}",
+        "",
+        "Rows by status:",
+        f"{MATCHED}: {summary.matched_lifecycles}",
+        f"{OPEN_UNMATCHED}: {summary.unmatched_opens}",
+        f"{CLOSE_UNMATCHED}: {summary.unmatched_closes}",
+        f"{POSSIBLE_ADJUSTMENT}: {summary.possible_adjustments}",
+        f"{AMBIGUOUS}: {summary.ambiguous_groups}",
+        f"{IGNORED_LOW_CONFIDENCE}: {summary.ignored_low_confidence}",
+        "",
         f"Displayed audit rows: {displayed_count}",
     ]
     if summary.low_confidence_reasons:
@@ -7563,13 +7590,13 @@ def history_lifecycle_matches_preview(args: argparse.Namespace) -> None:
             row.reason,
         )
     console.print(table)
-    adjustment_details = [
+    detailed_rows = [
         history_lifecycle_match_detail(row)
         for row in displayed
-        if row.status == POSSIBLE_ADJUSTMENT and row.leg_summaries
+        if getattr(args, "order_id", None) or (row.status == POSSIBLE_ADJUSTMENT and row.leg_summaries)
     ]
-    if adjustment_details:
-        console.print("\n\n".join(adjustment_details))
+    if detailed_rows:
+        console.print("\n\n".join(detailed_rows))
     if args.debug:
         console.print(
             Panel(
@@ -7996,6 +8023,7 @@ More detail:
     history_matches_p.add_argument("--strategy", help='Show only audit rows with this strategy label, e.g. "put credit spread".')
     history_matches_p.add_argument("--status", help="Show only one audit status. OPEN_MATCHED is accepted as an alias for MATCHED.")
     history_matches_p.add_argument("--confidence", choices=["HIGH", "MEDIUM", "LOW"], help="Show only audit rows with this confidence level.")
+    history_matches_p.add_argument("--order-id", help="Show audit rows involving one broker order id and include detailed leg-level output.")
     history_matches_p.add_argument("--limit", type=int, help="Limit the number of audit rows displayed after filters.")
     history_matches_p.add_argument("--debug", action="store_true", help="Show lifecycle matching counts and low-confidence reasons.")
 
