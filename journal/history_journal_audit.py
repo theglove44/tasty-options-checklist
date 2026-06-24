@@ -67,6 +67,7 @@ class HistoryJournalAuditRow:
     journal_realised_pnl: float | None
     confidence: str
     reason: str
+    journal_status: str | None = None
     history_match_id: int | None = None
     journal_trade_id: str | None = None
 
@@ -340,6 +341,7 @@ def _row_from_history(
         history_close_order=row.close_order_id,
         history_audit_cashflow=row.audit_net_cashflow,
         journal_realised_pnl=trade.realised_pnl if trade else None,
+        journal_status=trade.status if trade else None,
         confidence=confidence,
         reason=reason,
         history_match_id=row.match_id,
@@ -364,6 +366,7 @@ def _row_from_journal(trade: JournalTrade) -> HistoryJournalAuditRow:
         history_close_order=None,
         history_audit_cashflow=None,
         journal_realised_pnl=trade.realised_pnl,
+        journal_status=trade.status,
         confidence="MEDIUM",
         reason="journal trade has no conservative historical lifecycle match",
         history_match_id=None,

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -1888,7 +1888,7 @@ def test_watchlist_scan_reuses_one_streamer(monkeypatch, capsys):
 def test_watchlist_scan_continues_when_one_symbol_has_no_greeks(monkeypatch):
     from tastytrade import instruments
 
-    exp = date.today().replace(year=2026, month=6, day=19)
+    exp = date.today() + timedelta(days=45)
     options = [
         SimpleNamespace(
             streamer_symbol=".SPY260619P00095000",

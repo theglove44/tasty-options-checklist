@@ -36,6 +36,11 @@ from journal.history_journal_audit import (
     build_history_journal_audit,
     normalize_history_journal_audit_status,
 )
+from journal.history_journal_repair_preview import (
+    SUGGESTION_ACTION_ORDER,
+    build_history_journal_suggestion_preview,
+    normalize_suggestion_action,
+)
 from journal.history_lifecycle_matches_preview import (
     AMBIGUOUS,
     CLOSE_UNMATCHED,
@@ -7740,6 +7745,124 @@ def history_journal_audit(args: argparse.Namespace) -> None:
         )
 
 
+def filter_history_journal_suggestions(rows: list[Any], args: argparse.Namespace) -> list[Any]:
+    displayed = rows
+    if getattr(args, "action", None):
+        wanted_action = normalize_suggestion_action(args.action)
+        displayed = [row for row in displayed if row.action == wanted_action]
+    if getattr(args, "underlying", None):
+        wanted_underlying = str(args.underlying).strip().upper()
+        displayed = [row for row in displayed if str(row.underlying or "").upper() == wanted_underlying]
+    if getattr(args, "confidence", None):
+        displayed = [row for row in displayed if row.confidence == args.confidence]
+    if getattr(args, "limit", None) is not None:
+        displayed = displayed[: args.limit]
+    return displayed
+
+
+def history_journal_repair_preview_debug_lines(summary: Any, displayed_count: int) -> list[str]:
+    return [
+        f"Repair suggestions read: {summary.suggestions_read}",
+        f"CREATE_CANDIDATE: {summary.create_candidate}",
+        f"REVIEW_EXISTING: {summary.review_existing}",
+        f"REVIEW_ADJUSTMENT: {summary.review_adjustment}",
+        f"IGNORE_LOW_CONFIDENCE: {summary.ignore_low_confidence}",
+        f"NO_ACTION: {summary.no_action}",
+        f"High confidence: {summary.high_confidence}",
+        f"Medium confidence: {summary.medium_confidence}",
+        f"Low confidence: {summary.low_confidence}",
+        f"Displayed suggestions: {displayed_count}",
+        "No journal rows were changed.",
+        "No trade events were changed.",
+        "No repair actions were applied.",
+    ]
+
+
+def history_journal_repair_preview(args: argparse.Namespace) -> None:
+    fills = journal_db.list_normalized_history_fills(
+        {
+            "status": NORMALIZED,
+            "limit": None,
+        },
+        DB_PATH,
+    )
+    previews = build_history_lifecycle_previews(fills)
+    match_audit = build_history_lifecycle_match_audit(previews)
+    journal_trades = journal_db.list_trades({"limit": 1_000_000}, DB_PATH)
+    journal_audit = build_history_journal_audit(match_audit.rows, journal_trades)
+    suggestion_preview = build_history_journal_suggestion_preview(journal_audit.rows)
+    displayed = filter_history_journal_suggestions(suggestion_preview.rows, args)
+
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"Stage 6 audit findings read: {len(journal_audit.rows)}",
+                    f"Suggestions built: {suggestion_preview.summary.suggestions_read}",
+                    f"Displayed: {len(displayed)}",
+                    "No journal rows were changed.",
+                    "No trade events were changed.",
+                    "No repair actions were applied.",
+                ]
+            ),
+            title="History Journal Suggestion Preview",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    table = Table(title="Historical Journal Suggestions", box=box.SIMPLE_HEAVY)
+    table.add_column("suggestion_id")
+    table.add_column("action")
+    table.add_column("confidence")
+    table.add_column("account")
+    table.add_column("underlying")
+    table.add_column("expiration")
+    table.add_column("strategy")
+    table.add_column("history_open_time")
+    table.add_column("history_close_time")
+    table.add_column("history_open_order")
+    table.add_column("history_close_order")
+    table.add_column("history_audit_cashflow", justify="right")
+    table.add_column("journal_trade_id")
+    table.add_column("journal_status")
+    table.add_column("reason")
+    table.add_column("suggested_next_step")
+    for row in displayed:
+        table.add_row(
+            row.suggestion_id,
+            row.action,
+            row.confidence,
+            row.account or "",
+            row.underlying or "",
+            row.expiration or "",
+            row.strategy or "",
+            row.history_open_time or "",
+            row.history_close_time or "",
+            row.history_open_order or "",
+            row.history_close_order or "",
+            format_history_cashflow(row.history_audit_cashflow),
+            row.journal_trade_id or "",
+            row.journal_status or "",
+            row.reason,
+            row.suggested_next_step,
+        )
+    console.print(table)
+    if args.debug:
+        console.print(
+            Panel(
+                "\n".join(
+                    history_journal_repair_preview_debug_lines(
+                        suggestion_preview.summary,
+                        len(displayed),
+                    )
+                ),
+                title="History Journal Suggestion Debug",
+                border_style="blue",
+                box=box.ROUNDED,
+            )
+        )
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None or value.strip() == "":
@@ -8169,6 +8292,24 @@ More detail:
     history_journal_audit_p.add_argument("--limit", type=int, help="Limit the number of audit findings displayed after filters.")
     history_journal_audit_p.add_argument("--debug", action="store_true", help="Show journal audit counts and no-write confirmation.")
 
+    history_journal_repair_p = sub.add_parser(
+        "history-journal-repair-preview",
+        help="Preview read-only journal suggestions from Stage 6 audit findings.",
+    )
+    history_journal_repair_p.add_argument(
+        "--action",
+        choices=list(SUGGESTION_ACTION_ORDER),
+        help="Show only one suggestion action.",
+    )
+    history_journal_repair_p.add_argument("--underlying", help="Show only suggestions for this underlying symbol.")
+    history_journal_repair_p.add_argument(
+        "--confidence",
+        choices=["HIGH", "MEDIUM", "LOW"],
+        help="Show only suggestions with this confidence level.",
+    )
+    history_journal_repair_p.add_argument("--limit", type=int, help="Limit the number of suggestions displayed after filters.")
+    history_journal_repair_p.add_argument("--debug", action="store_true", help="Show suggestion counts and no-mutation confirmation.")
+
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
@@ -8267,6 +8408,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         history_lifecycle_matches_preview(args)
     elif args.command == "history-journal-audit":
         history_journal_audit(args)
+    elif args.command == "history-journal-repair-preview":
+        history_journal_repair_preview(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":

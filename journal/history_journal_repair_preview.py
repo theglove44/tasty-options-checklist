@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from typing import Iterable
+
+from .history_journal_audit import (
+    CASHFLOW_MISMATCH,
+    JOURNAL_ONLY,
+    LOW_CONFIDENCE_IGNORED,
+    MATCHED_TO_JOURNAL,
+    MISSING_FROM_JOURNAL,
+    POSSIBLE_ADJUSTMENT_REVIEW,
+    STATUS_MISMATCH,
+    STRATEGY_MISMATCH,
+    HistoryJournalAuditRow,
+)
+
+
+CREATE_CANDIDATE = "CREATE_CANDIDATE"
+REVIEW_EXISTING = "REVIEW_EXISTING"
+REVIEW_ADJUSTMENT = "REVIEW_ADJUSTMENT"
+IGNORE_LOW_CONFIDENCE = "IGNORE_LOW_CONFIDENCE"
+NO_ACTION = "NO_ACTION"
+
+
+SUGGESTION_ACTION_ORDER = (
+    CREATE_CANDIDATE,
+    REVIEW_EXISTING,
+    REVIEW_ADJUSTMENT,
+    IGNORE_LOW_CONFIDENCE,
+    NO_ACTION,
+)
+
+
+@dataclass(frozen=True)
+class HistoryJournalSuggestion:
+    suggestion_id: str
+    action: str
+    confidence: str
+    account: str | None
+    underlying: str | None
+    expiration: str | None
+    strategy: str | None
+    history_open_time: str | None
+    history_close_time: str | None
+    history_open_order: str | None
+    history_close_order: str | None
+    history_audit_cashflow: float | None
+    journal_trade_id: str | None
+    journal_status: str | None
+    reason: str
+    suggested_next_step: str
+    audit_id: int
+
+
+@dataclass(frozen=True)
+class HistoryJournalSuggestionSummary:
+    suggestions_read: int
+    create_candidate: int
+    review_existing: int
+    review_adjustment: int
+    ignore_low_confidence: int
+    no_action: int
+    high_confidence: int
+    medium_confidence: int
+    low_confidence: int
+
+
+@dataclass(frozen=True)
+class HistoryJournalSuggestionPreview:
+    rows: list[HistoryJournalSuggestion]
+    summary: HistoryJournalSuggestionSummary
+
+
+def _norm(value: str | None) -> str:
+    return str(value or "").strip().upper()
+
+
+def _unknown_strategy(value: str | None) -> bool:
+    normalized = " ".join(str(value or "").strip().lower().replace("_", " ").replace("-", " ").split())
+    return not normalized or normalized == "unknown complex"
+
+
+def _complete_create_candidate(row: HistoryJournalAuditRow) -> bool:
+    return bool(
+        row.account
+        and row.underlying
+        and row.expiration
+        and not _unknown_strategy(row.history_strategy)
+        and row.history_open_time
+        and row.history_close_time
+        and row.history_open_order
+        and row.history_close_order
+        and row.history_audit_cashflow is not None
+    )
+
+
+def _suggested_journal_status(row: HistoryJournalAuditRow) -> str | None:
+    if row.journal_status:
+        return row.journal_status
+    if row.audit_status == MISSING_FROM_JOURNAL:
+        return "CLOSED" if row.history_close_time else "OPEN"
+    return None
+
+
+def _suggestion_decision(row: HistoryJournalAuditRow) -> tuple[str, str, str, str]:
+    if row.audit_status == POSSIBLE_ADJUSTMENT_REVIEW:
+        return (
+            REVIEW_ADJUSTMENT,
+            "LOW",
+            row.reason,
+            "Review the historical orders and legs manually; do not create trade events or adjustment P/L automatically.",
+        )
+    if row.audit_status == LOW_CONFIDENCE_IGNORED or _unknown_strategy(row.history_strategy or row.journal_strategy):
+        return (
+            IGNORE_LOW_CONFIDENCE,
+            "LOW",
+            row.reason,
+            "No action is recommended unless stronger lifecycle evidence becomes available.",
+        )
+    if row.audit_status == MISSING_FROM_JOURNAL:
+        if _complete_create_candidate(row):
+            return (
+                CREATE_CANDIDATE,
+                "HIGH",
+                "complete high-confidence historical lifecycle is missing from the journal",
+                "Review this candidate and retain its suggestion_id for a future guarded manual apply command.",
+            )
+        return (
+            IGNORE_LOW_CONFIDENCE,
+            "LOW",
+            f"{row.reason}; evidence is incomplete for a safe journal candidate",
+            "No action is recommended until opening, closing, order, strategy, and cashflow evidence is complete.",
+        )
+    if row.audit_status in {CASHFLOW_MISMATCH, STATUS_MISMATCH, STRATEGY_MISMATCH, JOURNAL_ONLY}:
+        return (
+            REVIEW_EXISTING,
+            "MEDIUM" if row.confidence != "LOW" else "LOW",
+            row.reason,
+            "Review the existing journal row against this Stage 6 finding; do not edit it automatically.",
+        )
+    if row.audit_status == MATCHED_TO_JOURNAL:
+        return (
+            NO_ACTION,
+            row.confidence if row.confidence in {"HIGH", "MEDIUM", "LOW"} else "MEDIUM",
+            row.reason,
+            "No action is recommended because history and the journal agree.",
+        )
+    return (
+        IGNORE_LOW_CONFIDENCE,
+        "LOW",
+        f"unsupported Stage 6 audit status: {row.audit_status}",
+        "No action is recommended.",
+    )
+
+
+def _suggestion_from_audit(row: HistoryJournalAuditRow, index: int) -> HistoryJournalSuggestion:
+    action, confidence, reason, next_step = _suggestion_decision(row)
+    return HistoryJournalSuggestion(
+        suggestion_id=f"SUG-{index:06d}",
+        action=action,
+        confidence=confidence,
+        account=row.account,
+        underlying=row.underlying,
+        expiration=row.expiration,
+        strategy=row.history_strategy or row.journal_strategy,
+        history_open_time=row.history_open_time,
+        history_close_time=row.history_close_time,
+        history_open_order=row.history_open_order,
+        history_close_order=row.history_close_order,
+        history_audit_cashflow=row.history_audit_cashflow,
+        journal_trade_id=row.journal_trade_id,
+        journal_status=_suggested_journal_status(row),
+        reason=reason,
+        suggested_next_step=next_step,
+        audit_id=row.audit_id,
+    )
+
+
+def _summary(rows: list[HistoryJournalSuggestion]) -> HistoryJournalSuggestionSummary:
+    actions = Counter(row.action for row in rows)
+    confidence = Counter(row.confidence for row in rows)
+    return HistoryJournalSuggestionSummary(
+        suggestions_read=len(rows),
+        create_candidate=actions[CREATE_CANDIDATE],
+        review_existing=actions[REVIEW_EXISTING],
+        review_adjustment=actions[REVIEW_ADJUSTMENT],
+        ignore_low_confidence=actions[IGNORE_LOW_CONFIDENCE],
+        no_action=actions[NO_ACTION],
+        high_confidence=confidence["HIGH"],
+        medium_confidence=confidence["MEDIUM"],
+        low_confidence=confidence["LOW"],
+    )
+
+
+def build_history_journal_suggestion_preview(
+    audit_rows: Iterable[HistoryJournalAuditRow],
+) -> HistoryJournalSuggestionPreview:
+    rows = [_suggestion_from_audit(row, index) for index, row in enumerate(audit_rows, start=1)]
+    return HistoryJournalSuggestionPreview(rows=rows, summary=_summary(rows))
+
+
+def normalize_suggestion_action(action: str | None) -> str | None:
+    normalized = _norm(action)
+    return normalized or None
