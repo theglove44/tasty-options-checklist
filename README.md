@@ -107,5 +107,16 @@ Run both the deterministic tests and a live smoke scan before pushing changes:
 .venv/bin/python tasty_checklist.py monitor
 ```
 
+For the repeatable status, validation, staging, review, commit, and push workflow:
+
+```bash
+scripts/validate_stage_commit_push.sh -m "Describe the validated change"
+```
+
+The script runs the repository test suite before staging, prints the unstaged and
+staged file summaries, avoids empty commits, and pushes the current branch to
+`origin`. Use `--check-only` to stop after status, diff, and tests, or
+`--no-push` to commit without pushing.
+
 Scanner output is a checklist, not an order ticket. Validate liquidity, news,
 earnings, assignment risk, and order price manually before trading.
