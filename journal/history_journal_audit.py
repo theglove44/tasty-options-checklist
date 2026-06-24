@@ -70,6 +70,9 @@ class HistoryJournalAuditRow:
     journal_status: str | None = None
     history_match_id: int | None = None
     journal_trade_id: str | None = None
+    history_opening_cashflow: float | None = None
+    history_closing_cashflow: float | None = None
+    history_legs_json: str = "[]"
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,24 @@ def journal_leg_keys(trade: JournalTrade) -> tuple[HistoryJournalLegKey, ...]:
         except (TypeError, ValueError):
             continue
     return tuple(sorted(keys, key=lambda item: (item.option_type, item.strike, item.side, item.quantity)))
+
+
+def history_legs_json(row: HistoryLifecycleMatchPreview) -> str:
+    legs = [
+        {
+            "symbol": "",
+            "streamer_symbol": None,
+            "underlying": row.underlying,
+            "expiration": row.expiration,
+            "option_type": leg.option_type,
+            "strike": leg.strike,
+            "quantity": leg.quantity if leg.side == "BUY" else -leg.quantity,
+            "average_open_price": None,
+            "multiplier": 100,
+        }
+        for leg in history_leg_keys(row)
+    ]
+    return json.dumps(legs, separators=(",", ":"), sort_keys=True)
 
 
 def _order_id_in_trade(row: HistoryLifecycleMatchPreview, trade: JournalTrade) -> bool:
@@ -346,6 +367,9 @@ def _row_from_history(
         reason=reason,
         history_match_id=row.match_id,
         journal_trade_id=trade.trade_id if trade else None,
+        history_opening_cashflow=row.open_cashflow,
+        history_closing_cashflow=row.close_cashflow,
+        history_legs_json=history_legs_json(row),
     )
 
 

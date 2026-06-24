@@ -43,6 +43,7 @@ Do not describe planned or desired behavior as current behavior.
   - `.venv/bin/python tasty_checklist.py history-lifecycle-matches-preview`
   - `.venv/bin/python tasty_checklist.py history-journal-audit`
   - `.venv/bin/python tasty_checklist.py history-journal-repair-preview`
+  - `.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id ID`
   - `.venv/bin/python tasty_checklist.py spx-0dte-add`
   - `.venv/bin/python tasty_checklist.py spx-0dte-dashboard`
 - `journal` filters confirmed by help/code:
@@ -89,6 +90,7 @@ Do not describe planned or desired behavior as current behavior.
 - `history-lifecycle-matches-preview` matches Stage 4 preview groups in audit mode only, showing matched, unmatched, ambiguous, possible-adjustment, and ignored low-confidence rows without calculating official realised P/L or writing journal rows. It supports filters for underlying, strategy, status, confidence, order id, and limit.
 - `history-journal-audit` compares Stage 5 historical lifecycle match preview rows against existing journal trades in read-only mode, reporting matched, missing, journal-only, mismatch, possible-adjustment review, and low-confidence findings without writing `trades` or `trade_events`.
 - `history-journal-repair-preview` converts Stage 6 audit findings into read-only `CREATE_CANDIDATE`, `REVIEW_EXISTING`, `REVIEW_ADJUSTMENT`, `IGNORE_LOW_CONFIDENCE`, and `NO_ACTION` suggestions without applying repairs or writing `trades` or `trade_events`.
+- `history-journal-apply` dry-runs one selected suggestion by default and only inserts one journal row when `--confirm` is supplied and the suggestion is a complete high-confidence `CREATE_CANDIDATE`. It refuses unsafe or duplicate suggestions, leaves official realised P/L unknown, and does not write `trade_events`.
 
 ## Do Not
 

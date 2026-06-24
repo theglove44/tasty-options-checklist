@@ -31,7 +31,7 @@ The command rebuilds the existing staged history pipeline through the Stage 6 au
 - Does not calculate or overwrite official realised P/L.
 - Does not treat `history_audit_cashflow` as official realised P/L.
 - Does not change scanner, monitor, `sync-journal`, journal, or stats behavior.
-- Does not implement a Stage 8 apply command.
+- Does not itself apply suggestions; Stage 8 provides the separate guarded `history-journal-apply` command.
 
 Every run prints:
 
@@ -51,7 +51,7 @@ No repair actions were applied.
 
 ## Confidence Meanings
 
-- `HIGH`: the suggestion has complete account, underlying, expiration, recognized strategy, opening and closing timestamps, opening and closing broker order IDs, and `history_audit_cashflow`, or Stage 6 already confirmed a high-confidence clean match.
+- `HIGH`: the suggestion has complete account, underlying, expiration, recognized strategy, opening and closing timestamps, opening and closing broker order IDs, preserved legs, and internally consistent opening, closing, and audit cashflows, or Stage 6 already confirmed a high-confidence clean match.
 - `MEDIUM`: a real journal discrepancy exists, but it requires human review rather than a candidate import.
 - `LOW`: the finding is an adjustment, unknown-complex structure, ambiguous row, or otherwise lacks evidence required for a safe candidate.
 
@@ -130,18 +130,6 @@ The counts above are illustrative. Current counts depend on the local normalized
 - Possible adjustments and rolls remain low-confidence manual review items.
 - The command rebuilds staged previews from current normalized fills; it does not persist suggestions.
 
-## Recommended Stage 8 Scope
+## Stage 8
 
-Stage 8 may add an explicit guarded manual apply command for selected high-confidence `CREATE_CANDIDATE` suggestions only.
-
-It should:
-
-1. Require one exact `suggestion_id`.
-2. Require an explicit confirmation flag.
-3. Rebuild and revalidate the selected suggestion immediately before applying it.
-4. Reject non-`CREATE_CANDIDATE` and non-`HIGH` suggestions.
-5. Show the exact proposed journal row before mutation.
-6. Never calculate or overwrite official realised P/L from `history_audit_cashflow`.
-7. Add transaction, duplicate-detection, rejection, and no-partial-write tests.
-
-Stage 8 is not implemented by Stage 7.
+The separate `history-journal-apply` command can dry-run or explicitly apply one selected high-confidence `CREATE_CANDIDATE`. See `docs/history_import_stage8_manual_apply.md`.

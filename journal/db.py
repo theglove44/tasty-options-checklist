@@ -568,6 +568,28 @@ def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
         return conn.total_changes > before
 
 
+def insert_trade_if_absent(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
+    init_db(path)
+    data = asdict(trade)
+    data["winner"] = None if trade.winner is None else int(trade.winner)
+    with connect(path) as conn:
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+        insert_columns = list(TRADE_COLUMNS)
+        legacy_values: dict[str, Any] = {}
+        if "strategy" in existing and "strategy" not in insert_columns:
+            insert_columns.append("strategy")
+            legacy_values["strategy"] = trade.strategy_type
+        values = [data[column] if column in data else legacy_values[column] for column in insert_columns]
+        cur = conn.execute(
+            f"""
+            INSERT OR IGNORE INTO trades ({", ".join(insert_columns)})
+            VALUES ({", ".join("?" for _ in insert_columns)})
+            """,
+            values,
+        )
+        return cur.rowcount == 1
+
+
 def list_trades(filters: dict[str, Any] | None = None, path: Path = DEFAULT_DB_PATH) -> list[JournalTrade]:
     init_db(path)
     filters = filters or {}

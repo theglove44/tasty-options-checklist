@@ -36,6 +36,13 @@ from journal.history_journal_audit import (
     build_history_journal_audit,
     normalize_history_journal_audit_status,
 )
+from journal.history_journal_apply import (
+    build_history_journal_apply_plan,
+    duplicate_history_import,
+    find_suggestion,
+    history_import_source_key,
+    normalize_suggestion_id,
+)
 from journal.history_journal_repair_preview import (
     SUGGESTION_ACTION_ORDER,
     build_history_journal_suggestion_preview,
@@ -7778,7 +7785,7 @@ def history_journal_repair_preview_debug_lines(summary: Any, displayed_count: in
     ]
 
 
-def history_journal_repair_preview(args: argparse.Namespace) -> None:
+def current_history_journal_suggestion_preview() -> tuple[Any, list[JournalTrade]]:
     fills = journal_db.list_normalized_history_fills(
         {
             "status": NORMALIZED,
@@ -7791,13 +7798,18 @@ def history_journal_repair_preview(args: argparse.Namespace) -> None:
     journal_trades = journal_db.list_trades({"limit": 1_000_000}, DB_PATH)
     journal_audit = build_history_journal_audit(match_audit.rows, journal_trades)
     suggestion_preview = build_history_journal_suggestion_preview(journal_audit.rows)
+    return suggestion_preview, journal_trades
+
+
+def history_journal_repair_preview(args: argparse.Namespace) -> None:
+    suggestion_preview, _journal_trades = current_history_journal_suggestion_preview()
     displayed = filter_history_journal_suggestions(suggestion_preview.rows, args)
 
     console.print(
         Panel(
             "\n".join(
                 [
-                    f"Stage 6 audit findings read: {len(journal_audit.rows)}",
+                    f"Stage 6 audit findings read: {suggestion_preview.summary.suggestions_read}",
                     f"Suggestions built: {suggestion_preview.summary.suggestions_read}",
                     f"Displayed: {len(displayed)}",
                     "No journal rows were changed.",
@@ -7861,6 +7873,135 @@ def history_journal_repair_preview(args: argparse.Namespace) -> None:
                 box=box.ROUNDED,
             )
         )
+
+
+def history_journal_apply_lines(suggestion: Any, trade: JournalTrade | None = None) -> list[str]:
+    lines = [
+        f"Suggestion: {suggestion.suggestion_id}",
+        f"Action: {suggestion.action}",
+        f"Confidence: {suggestion.confidence}",
+        f"Underlying: {suggestion.underlying or 'UNKNOWN'}",
+        f"Expiration: {suggestion.expiration or 'UNKNOWN'}",
+        f"Strategy: {suggestion.strategy or 'UNKNOWN'}",
+        f"Open time: {suggestion.history_open_time or 'UNKNOWN'}",
+        f"Close time: {suggestion.history_close_time or 'UNKNOWN'}",
+        f"Open order: {suggestion.history_open_order or 'UNKNOWN'}",
+        f"Close order: {suggestion.history_close_order or 'UNKNOWN'}",
+        f"History opening cashflow: {format_history_cashflow(suggestion.history_opening_cashflow) or 'UNKNOWN'}",
+        f"History closing cashflow: {format_history_cashflow(suggestion.history_closing_cashflow) or 'UNKNOWN'}",
+        f"History audit cashflow: {format_history_cashflow(suggestion.history_audit_cashflow) or 'UNKNOWN'}",
+    ]
+    if trade:
+        lines.extend(
+            [
+                f"Journal trade ID: {trade.trade_id}",
+                f"Journal status: {trade.status}",
+                f"Journal strikes: {trade.strikes}",
+                "Official realised P/L: UNKNOWN",
+            ]
+        )
+    return lines
+
+
+def history_journal_apply_refused(reason: str, suggestion: Any | None = None) -> None:
+    lines = [f"Refused: {reason}"]
+    if suggestion is not None:
+        lines.extend(["", *history_journal_apply_lines(suggestion)])
+    lines.extend(
+        [
+            "",
+            "No journal rows were changed.",
+            "No trade events were changed.",
+        ]
+    )
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="History Journal Apply — REFUSED",
+            border_style="red",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def history_journal_apply(args: argparse.Namespace) -> None:
+    suggestion_preview, journal_trades = current_history_journal_suggestion_preview()
+    suggestion_id = normalize_suggestion_id(args.suggestion_id)
+    suggestion = find_suggestion(suggestion_preview.rows, suggestion_id)
+    if suggestion is None:
+        history_journal_apply_refused(f"suggestion {suggestion_id or args.suggestion_id} does not exist")
+        return
+
+    duplicate = duplicate_history_import(suggestion, journal_trades)
+    if duplicate is not None:
+        history_journal_apply_refused(
+            "matching historical import candidate already exists in journal.",
+            suggestion,
+        )
+        return
+
+    plan = build_history_journal_apply_plan(suggestion)
+    if plan.refusal_reason or plan.trade is None:
+        history_journal_apply_refused(plan.refusal_reason or "suggestion could not be converted safely", suggestion)
+        return
+
+    if not args.confirm:
+        lines = [
+            "DRY RUN ONLY",
+            "",
+            *history_journal_apply_lines(suggestion, plan.trade),
+            "Would create journal trade: YES",
+            "",
+            "No journal rows were changed.",
+            "No trade events were changed.",
+        ]
+        if args.debug:
+            lines.extend(
+                [
+                    "",
+                    f"History source key: {history_import_source_key(suggestion)}",
+                    f"Legs JSON: {plan.trade.legs_json}",
+                ]
+            )
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title="History Journal Apply — DRY RUN",
+                border_style="yellow",
+                box=box.ROUNDED,
+            )
+        )
+        return
+
+    if not journal_db.insert_trade_if_absent(plan.trade, DB_PATH):
+        history_journal_apply_refused(
+            "matching historical import candidate already exists in journal.",
+            suggestion,
+        )
+        return
+
+    lines = [
+        *history_journal_apply_lines(suggestion, plan.trade),
+        "",
+        f"Created journal trade: {plan.trade.trade_id}",
+        "Journal rows changed: 1",
+        "Trade events changed: 0",
+    ]
+    if args.debug:
+        lines.extend(
+            [
+                f"History source key: {history_import_source_key(suggestion)}",
+                f"Legs JSON: {plan.trade.legs_json}",
+            ]
+        )
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="History Journal Apply — CONFIRMED",
+            border_style="green",
+            box=box.ROUNDED,
+        )
+    )
 
 
 def env_int(name: str, default: int) -> int:
@@ -8310,6 +8451,22 @@ More detail:
     history_journal_repair_p.add_argument("--limit", type=int, help="Limit the number of suggestions displayed after filters.")
     history_journal_repair_p.add_argument("--debug", action="store_true", help="Show suggestion counts and no-mutation confirmation.")
 
+    history_journal_apply_p = sub.add_parser(
+        "history-journal-apply",
+        help="Dry-run or explicitly apply one guarded high-confidence historical journal candidate.",
+    )
+    history_journal_apply_p.add_argument(
+        "--suggestion-id",
+        required=True,
+        help="One Stage 7 suggestion ID, such as 12 or SUG-000012.",
+    )
+    history_journal_apply_p.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Create the selected journal row after all safety checks. Without this flag the command is dry-run only.",
+    )
+    history_journal_apply_p.add_argument("--debug", action="store_true", help="Show the stable source key and preserved leg payload.")
+
     exit_p = sub.add_parser("journal-set-exit", help="Mark a trade exit manually.")
     exit_p.add_argument("trade_id")
     exit_p.add_argument("--exit-price", type=float)
@@ -8410,6 +8567,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         history_journal_audit(args)
     elif args.command == "history-journal-repair-preview":
         history_journal_repair_preview(args)
+    elif args.command == "history-journal-apply":
+        history_journal_apply(args)
     elif args.command == "journal-set-exit":
         set_journal_exit(args)
     elif args.command == "journal-add-adjustment":

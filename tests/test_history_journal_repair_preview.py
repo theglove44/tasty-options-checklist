@@ -1,4 +1,5 @@
 from collections import Counter
+import json
 
 from journal import db as journal_db
 from journal.history_journal_audit import (
@@ -34,10 +35,41 @@ def audit_row(
     history_open_order="open-put",
     history_close_order="close-put",
     history_audit_cashflow=56.0,
+    history_opening_cashflow=88.0,
+    history_closing_cashflow=-32.0,
+    history_legs_json=None,
     journal_trade_id=None,
     journal_status=None,
     reason="test Stage 6 finding",
 ):
+    legs_json = history_legs_json or json.dumps(
+        [
+            {
+                "symbol": "",
+                "streamer_symbol": None,
+                "underlying": "SPY",
+                "expiration": "2025-03-21",
+                "option_type": "put",
+                "strike": 495.0,
+                "quantity": 1.0,
+                "average_open_price": None,
+                "multiplier": 100,
+            },
+            {
+                "symbol": "",
+                "streamer_symbol": None,
+                "underlying": "SPY",
+                "expiration": "2025-03-21",
+                "option_type": "put",
+                "strike": 500.0,
+                "quantity": -1.0,
+                "average_open_price": None,
+                "multiplier": 100,
+            },
+        ],
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     return HistoryJournalAuditRow(
         audit_id=audit_id,
         account="acct-1",
@@ -59,6 +91,9 @@ def audit_row(
         reason=reason,
         history_match_id=1,
         journal_trade_id=journal_trade_id,
+        history_opening_cashflow=history_opening_cashflow,
+        history_closing_cashflow=history_closing_cashflow,
+        history_legs_json=legs_json,
     )
 
 

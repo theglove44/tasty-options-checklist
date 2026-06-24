@@ -55,6 +55,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` prints index 0DTE history backfill imported/skipped counts when the recent account-history backfill is enabled.
 - `sync-journal` prints the persistent 0DTE dashboard update status when a dashboard output path is configured.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
+- `history-journal-apply` labels dry-run, confirmed, and refused outcomes explicitly. Dry runs confirm that no journal rows or trade events changed; confirmed applies report one journal row changed and zero trade events changed.
 - `spx-0dte-dashboard` writes a browser-viewable month calendar where each day shows compact per-trade P/L values with index labels, the day net realised P/L, and a final weekly total box for each week row.
 - The default index dashboard includes `SPX`/`SPXW` and `RUT`/`RUTW` journal rows.
 - Generated dashboard HTML refreshes every 30 seconds so the persistent file can stay open in a browser while later syncs rewrite it.

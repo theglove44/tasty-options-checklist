@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable
@@ -52,6 +53,9 @@ class HistoryJournalSuggestion:
     reason: str
     suggested_next_step: str
     audit_id: int
+    history_opening_cashflow: float | None = None
+    history_closing_cashflow: float | None = None
+    history_legs_json: str = "[]"
 
 
 @dataclass(frozen=True)
@@ -83,6 +87,20 @@ def _unknown_strategy(value: str | None) -> bool:
 
 
 def _complete_create_candidate(row: HistoryJournalAuditRow) -> bool:
+    try:
+        legs = json.loads(row.history_legs_json or "[]")
+    except json.JSONDecodeError:
+        legs = []
+    cashflows_consistent = (
+        row.history_opening_cashflow is not None
+        and row.history_closing_cashflow is not None
+        and row.history_audit_cashflow is not None
+        and abs(
+            round(float(row.history_opening_cashflow) + float(row.history_closing_cashflow), 2)
+            - round(float(row.history_audit_cashflow), 2)
+        )
+        <= 0.01
+    )
     return bool(
         row.account
         and row.underlying
@@ -92,7 +110,9 @@ def _complete_create_candidate(row: HistoryJournalAuditRow) -> bool:
         and row.history_close_time
         and row.history_open_order
         and row.history_close_order
-        and row.history_audit_cashflow is not None
+        and isinstance(legs, list)
+        and legs
+        and cashflows_consistent
     )
 
 
@@ -175,6 +195,9 @@ def _suggestion_from_audit(row: HistoryJournalAuditRow, index: int) -> HistoryJo
         reason=reason,
         suggested_next_step=next_step,
         audit_id=row.audit_id,
+        history_opening_cashflow=row.history_opening_cashflow,
+        history_closing_cashflow=row.history_closing_cashflow,
+        history_legs_json=row.history_legs_json,
     )
 
 
