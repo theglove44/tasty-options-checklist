@@ -17,7 +17,9 @@ The command rebuilds the existing staged history pipeline through the Stage 6 au
 - Separates possible adjustment or roll findings from ordinary mismatches.
 - Explicitly recommends no action for uncertain or already-clean findings.
 - Labels historical cashflow as `history_audit_cashflow`.
-- Supports filters for action, underlying, confidence, and displayed row count.
+- Uses a compact default table for safe multi-suggestion review.
+- Supports filters for suggestion ID, action, underlying, confidence, and displayed row count.
+- Shows full evidence and current Stage 8 apply eligibility when one suggestion ID is selected.
 - Prints suggestion counts and no-mutation confirmation with `--debug`.
 
 ## What This Deliberately Does Not Do
@@ -68,9 +70,15 @@ Run the full preview:
 Filter by action:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-repair-preview --action CREATE_CANDIDATE --debug
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --action CREATE_CANDIDATE
 .venv/bin/python tasty_checklist.py history-journal-repair-preview --action REVIEW_EXISTING --debug
 .venv/bin/python tasty_checklist.py history-journal-repair-preview --action REVIEW_ADJUSTMENT --debug
+```
+
+Inspect one suggestion in full:
+
+```bash
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --suggestion-id SUG-000002 --debug
 ```
 
 Filter by underlying or confidence:
@@ -97,9 +105,13 @@ No journal rows were changed.
 No trade events were changed.
 No repair actions were applied.
 
-suggestion_id action           confidence account underlying expiration strategy          history_open_time   history_close_time  history_open_order history_close_order history_audit_cashflow journal_trade_id journal_status reason                                                        suggested_next_step
-SUG-000001   CREATE_CANDIDATE HIGH       ACCT    SPY        2025-03-21 put credit spread 2025-03-03T15:31  2025-03-04T15:31   1001               1002                $56                                        CLOSED         complete high-confidence historical lifecycle is missing... Review this candidate and retain its suggestion_id...
+suggestion_id action           confidence underlying expiration strategy          history_audit_cashflow journal_status short_next_step
+SUG-000001   CREATE_CANDIDATE HIGH       SPY        2025-03-21 put credit spread  +$56                   CLOSED         Dry-run apply by suggestion ID
 ```
+
+The compact table deliberately omits long reasons, full next-step text, timestamps, and order IDs. Use `--suggestion-id` for those fields.
+
+The detailed view includes account, timestamps, broker order IDs, opening/closing/audit cashflows, journal match fields, full reason, full suggested next step, legs, and current Stage 8 apply eligibility.
 
 Debug output includes full suggestion counts before display filters:
 

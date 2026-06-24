@@ -122,6 +122,18 @@ No trade events were changed.
 
 ## Examples
 
+Review candidates in a compact table:
+
+```bash
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --action CREATE_CANDIDATE
+```
+
+Inspect one candidate's full evidence and apply eligibility:
+
+```bash
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --suggestion-id SUG-000012 --debug
+```
+
 Dry-run suggestion 12:
 
 ```bash

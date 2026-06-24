@@ -1,6 +1,8 @@
 from collections import Counter
 import json
 
+from rich.console import Console
+
 from journal import db as journal_db
 from journal.history_journal_audit import (
     CASHFLOW_MISMATCH,
@@ -293,6 +295,8 @@ def test_history_journal_repair_preview_parser_accepts_filters():
     args = build_parser().parse_args(
         [
             "history-journal-repair-preview",
+            "--suggestion-id",
+            "SUG-000002",
             "--action",
             "CREATE_CANDIDATE",
             "--underlying",
@@ -305,6 +309,7 @@ def test_history_journal_repair_preview_parser_accepts_filters():
         ]
     )
 
+    assert args.suggestion_id == "SUG-000002"
     assert args.action == "CREATE_CANDIDATE"
     assert args.underlying == "SPX"
     assert args.confidence == "HIGH"
@@ -337,6 +342,99 @@ def test_history_journal_repair_preview_filters_suggestions():
 
     assert len(displayed) == 1
     assert displayed[0].action == CREATE_CANDIDATE
+
+
+def test_history_journal_repair_preview_suggestion_id_filters_to_one_row():
+    preview = build_history_journal_suggestion_preview(
+        [
+            audit_row(MISSING_FROM_JOURNAL),
+            audit_row(MATCHED_TO_JOURNAL, audit_id=2, journal_trade_id="journal-put"),
+        ]
+    )
+    args = build_parser().parse_args(
+        ["history-journal-repair-preview", "--suggestion-id", "2"]
+    )
+
+    displayed = checklist_module.filter_history_journal_suggestions(preview.rows, args)
+
+    assert [row.suggestion_id for row in displayed] == ["SUG-000002"]
+
+
+def test_history_journal_repair_preview_default_is_compact(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    monkeypatch.setattr(checklist_module, "console", Console(width=200))
+    args = build_parser().parse_args(
+        ["history-journal-repair-preview", "--action", "CREATE_CANDIDATE"]
+    )
+
+    checklist_module.history_journal_repair_preview(args)
+
+    output = capsys.readouterr().out
+    assert "short_next_step" in output
+    assert "complete high-confidence historical lifecycle is missing from the journal" not in output
+    assert "Review this candidate and retain its suggestion_id" not in output
+    assert "No journal rows were changed." in output
+    assert "No trade events were changed." in output
+    assert "No repair actions were applied." in output
+
+
+def test_history_journal_repair_preview_single_suggestion_shows_full_detail(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    args = build_parser().parse_args(
+        [
+            "history-journal-repair-preview",
+            "--suggestion-id",
+            "SUG-000001",
+            "--debug",
+        ]
+    )
+
+    checklist_module.history_journal_repair_preview(args)
+
+    output = capsys.readouterr().out
+    assert "History Journal Suggestion Detail" in output
+    assert "Suggestion ID: SUG-000001" in output
+    assert "Reason: complete high-confidence historical lifecycle is missing from" in output
+    assert "Suggested next step: Review this candidate and retain its suggestion_id" in output
+    assert "History opening cashflow:" in output
+    assert "History closing cashflow:" in output
+    assert "Legs:" in output
+    assert "Apply eligible: YES" in output
+
+
+def test_create_candidate_preview_remains_read_only(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    args = build_parser().parse_args(
+        ["history-journal-repair-preview", "--action", "CREATE_CANDIDATE", "--debug"]
+    )
+
+    checklist_module.history_journal_repair_preview(args)
+
+    assert journal_db.list_trades({"limit": 100}, db_path) == []
+    assert journal_db.list_trade_events(path=db_path) == []
+    output = capsys.readouterr().out
+    assert "CREATE_CANDIDATE: 1" in output
+    assert "No journal rows were changed." in output
+    assert "No trade events were changed." in output
+    assert "No repair actions were applied." in output
 
 
 def test_history_journal_repair_preview_does_not_write_trades(tmp_path, monkeypatch):

@@ -175,6 +175,10 @@ def test_dry_run_apply_creates_no_journal_row(tmp_path, monkeypatch, capsys):
     assert journal_db.list_trades({"limit": 100}, db_path) == []
     output = capsys.readouterr().out
     assert "DRY RUN ONLY" in output
+    assert "Duplicate check: PASS — no existing matching historical import found" in output
+    assert "Official realised P/L: UNKNOWN" in output
+    assert "history audit cashflow is not treated as" in output
+    assert "official realised P/L in Stage 8." in output
     assert "No journal rows were changed." in output
     assert "No trade events were changed." in output
 
@@ -261,7 +265,9 @@ def test_duplicate_apply_is_refused(tmp_path, monkeypatch, capsys):
     run_apply(db_path, monkeypatch, "--confirm")
 
     assert len(journal_db.list_trades({"limit": 100}, db_path)) == 1
-    assert "Refused: matching historical import candidate already exists in journal." in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Refused: matching historical import candidate already exists in journal." in output
+    assert "Duplicate check: BLOCKED — matching historical import already exists" in output
 
 
 def confirmed_trade(tmp_path, monkeypatch):

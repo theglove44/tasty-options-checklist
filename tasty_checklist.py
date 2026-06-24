@@ -7754,6 +7754,13 @@ def history_journal_audit(args: argparse.Namespace) -> None:
 
 def filter_history_journal_suggestions(rows: list[Any], args: argparse.Namespace) -> list[Any]:
     displayed = rows
+    if getattr(args, "suggestion_id", None):
+        wanted_suggestion = normalize_suggestion_id(args.suggestion_id)
+        displayed = [
+            row
+            for row in displayed
+            if normalize_suggestion_id(row.suggestion_id) == wanted_suggestion
+        ]
     if getattr(args, "action", None):
         wanted_action = normalize_suggestion_action(args.action)
         displayed = [row for row in displayed if row.action == wanted_action]
@@ -7765,6 +7772,77 @@ def filter_history_journal_suggestions(rows: list[Any], args: argparse.Namespace
     if getattr(args, "limit", None) is not None:
         displayed = displayed[: args.limit]
     return displayed
+
+
+def history_journal_suggestion_short_next_step(row: Any) -> str:
+    return {
+        "CREATE_CANDIDATE": "Dry-run apply by suggestion ID",
+        "REVIEW_EXISTING": "Review existing journal row",
+        "REVIEW_ADJUSTMENT": "Review adjustment manually",
+        "IGNORE_LOW_CONFIDENCE": "No action recommended",
+        "NO_ACTION": "No action",
+    }.get(row.action, "Review manually")
+
+
+def history_journal_suggestion_leg_lines(row: Any) -> list[str]:
+    try:
+        raw_legs = json.loads(row.history_legs_json or "[]")
+    except json.JSONDecodeError:
+        raw_legs = []
+    lines: list[str] = []
+    for raw in raw_legs if isinstance(raw_legs, list) else []:
+        try:
+            quantity = float(raw.get("quantity"))
+            side = "BUY" if quantity > 0 else "SELL"
+            strike = float(raw.get("strike"))
+            option_type = str(raw.get("option_type") or "").lower()
+            lines.append(f"- {side} {strike:g} {option_type} x{abs(quantity):g}")
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return lines or ["- UNKNOWN"]
+
+
+def history_journal_suggestion_apply_eligibility(
+    row: Any,
+    journal_trades: list[JournalTrade],
+) -> str:
+    if duplicate_history_import(row, journal_trades) is not None:
+        return "NO — matching historical import already exists in journal"
+    plan = build_history_journal_apply_plan(row)
+    if plan.trade is not None and plan.refusal_reason is None:
+        return "YES — passes current Stage 8 apply guards"
+    return f"NO — {plan.refusal_reason or 'candidate could not be converted safely'}"
+
+
+def history_journal_suggestion_detail_lines(
+    row: Any,
+    journal_trades: list[JournalTrade],
+) -> list[str]:
+    return [
+        f"Suggestion ID: {row.suggestion_id}",
+        f"Action: {row.action}",
+        f"Confidence: {row.confidence}",
+        f"Account: {row.account or 'UNKNOWN'}",
+        f"Underlying: {row.underlying or 'UNKNOWN'}",
+        f"Expiration: {row.expiration or 'UNKNOWN'}",
+        f"Strategy: {row.strategy or 'UNKNOWN'}",
+        f"History open time: {row.history_open_time or 'UNKNOWN'}",
+        f"History close time: {row.history_close_time or 'UNKNOWN'}",
+        f"History open order: {row.history_open_order or 'UNKNOWN'}",
+        f"History close order: {row.history_close_order or 'UNKNOWN'}",
+        f"History opening cashflow: {format_history_cashflow(row.history_opening_cashflow) or 'UNKNOWN'}",
+        f"History closing cashflow: {format_history_cashflow(row.history_closing_cashflow) or 'UNKNOWN'}",
+        f"History audit cashflow: {format_history_cashflow(row.history_audit_cashflow) or 'UNKNOWN'}",
+        f"Journal trade ID: {row.journal_trade_id or 'NONE'}",
+        f"Journal status: {row.journal_status or 'UNKNOWN'}",
+        f"Reason: {row.reason}",
+        f"Suggested next step: {row.suggested_next_step}",
+        "",
+        "Legs:",
+        *history_journal_suggestion_leg_lines(row),
+        "",
+        f"Apply eligible: {history_journal_suggestion_apply_eligibility(row, journal_trades)}",
+    ]
 
 
 def history_journal_repair_preview_debug_lines(summary: Any, displayed_count: int) -> list[str]:
@@ -7802,8 +7880,14 @@ def current_history_journal_suggestion_preview() -> tuple[Any, list[JournalTrade
 
 
 def history_journal_repair_preview(args: argparse.Namespace) -> None:
-    suggestion_preview, _journal_trades = current_history_journal_suggestion_preview()
+    suggestion_preview, journal_trades = current_history_journal_suggestion_preview()
     displayed = filter_history_journal_suggestions(suggestion_preview.rows, args)
+    displayed_actions = Counter(row.action for row in displayed)
+    displayed_action_lines = [
+        f"{action}: {displayed_actions[action]}"
+        for action in SUGGESTION_ACTION_ORDER
+        if displayed_actions[action]
+    ]
 
     console.print(
         Panel(
@@ -7812,6 +7896,7 @@ def history_journal_repair_preview(args: argparse.Namespace) -> None:
                     f"Stage 6 audit findings read: {suggestion_preview.summary.suggestions_read}",
                     f"Suggestions built: {suggestion_preview.summary.suggestions_read}",
                     f"Displayed: {len(displayed)}",
+                    *(displayed_action_lines or ["Displayed actions: none"]),
                     "No journal rows were changed.",
                     "No trade events were changed.",
                     "No repair actions were applied.",
@@ -7822,43 +7907,39 @@ def history_journal_repair_preview(args: argparse.Namespace) -> None:
             box=box.ROUNDED,
         )
     )
-    table = Table(title="Historical Journal Suggestions", box=box.SIMPLE_HEAVY)
-    table.add_column("suggestion_id")
-    table.add_column("action")
-    table.add_column("confidence")
-    table.add_column("account")
-    table.add_column("underlying")
-    table.add_column("expiration")
-    table.add_column("strategy")
-    table.add_column("history_open_time")
-    table.add_column("history_close_time")
-    table.add_column("history_open_order")
-    table.add_column("history_close_order")
-    table.add_column("history_audit_cashflow", justify="right")
-    table.add_column("journal_trade_id")
-    table.add_column("journal_status")
-    table.add_column("reason")
-    table.add_column("suggested_next_step")
-    for row in displayed:
-        table.add_row(
-            row.suggestion_id,
-            row.action,
-            row.confidence,
-            row.account or "",
-            row.underlying or "",
-            row.expiration or "",
-            row.strategy or "",
-            row.history_open_time or "",
-            row.history_close_time or "",
-            row.history_open_order or "",
-            row.history_close_order or "",
-            format_history_cashflow(row.history_audit_cashflow),
-            row.journal_trade_id or "",
-            row.journal_status or "",
-            row.reason,
-            row.suggested_next_step,
+    if getattr(args, "suggestion_id", None) and len(displayed) == 1:
+        console.print(
+            Panel(
+                "\n".join(history_journal_suggestion_detail_lines(displayed[0], journal_trades)),
+                title="History Journal Suggestion Detail",
+                border_style="cyan",
+                box=box.ROUNDED,
+            )
         )
-    console.print(table)
+    else:
+        table = Table(title="Historical Journal Suggestions", box=box.SIMPLE_HEAVY)
+        table.add_column("suggestion_id")
+        table.add_column("action")
+        table.add_column("confidence")
+        table.add_column("underlying")
+        table.add_column("expiration")
+        table.add_column("strategy")
+        table.add_column("history_audit_cashflow", justify="right")
+        table.add_column("journal_status")
+        table.add_column("short_next_step")
+        for row in displayed:
+            table.add_row(
+                row.suggestion_id,
+                row.action,
+                row.confidence,
+                row.underlying or "",
+                row.expiration or "",
+                row.strategy or "",
+                format_history_cashflow(row.history_audit_cashflow),
+                row.journal_status or "",
+                history_journal_suggestion_short_next_step(row),
+            )
+        console.print(table)
     if args.debug:
         console.print(
             Panel(
@@ -7897,14 +7978,20 @@ def history_journal_apply_lines(suggestion: Any, trade: JournalTrade | None = No
                 f"Journal trade ID: {trade.trade_id}",
                 f"Journal status: {trade.status}",
                 f"Journal strikes: {trade.strikes}",
-                "Official realised P/L: UNKNOWN",
+                "Official realised P/L: UNKNOWN — history audit cashflow is not treated as official realised P/L in Stage 8.",
             ]
         )
     return lines
 
 
-def history_journal_apply_refused(reason: str, suggestion: Any | None = None) -> None:
+def history_journal_apply_refused(
+    reason: str,
+    suggestion: Any | None = None,
+    duplicate_check: str | None = None,
+) -> None:
     lines = [f"Refused: {reason}"]
+    if duplicate_check:
+        lines.append(f"Duplicate check: {duplicate_check}")
     if suggestion is not None:
         lines.extend(["", *history_journal_apply_lines(suggestion)])
     lines.extend(
@@ -7937,6 +8024,7 @@ def history_journal_apply(args: argparse.Namespace) -> None:
         history_journal_apply_refused(
             "matching historical import candidate already exists in journal.",
             suggestion,
+            "BLOCKED — matching historical import already exists",
         )
         return
 
@@ -7950,6 +8038,7 @@ def history_journal_apply(args: argparse.Namespace) -> None:
             "DRY RUN ONLY",
             "",
             *history_journal_apply_lines(suggestion, plan.trade),
+            "Duplicate check: PASS — no existing matching historical import found",
             "Would create journal trade: YES",
             "",
             "No journal rows were changed.",
@@ -7977,6 +8066,7 @@ def history_journal_apply(args: argparse.Namespace) -> None:
         history_journal_apply_refused(
             "matching historical import candidate already exists in journal.",
             suggestion,
+            "BLOCKED — matching historical import already exists",
         )
         return
 
@@ -8441,6 +8531,10 @@ More detail:
         "--action",
         choices=list(SUGGESTION_ACTION_ORDER),
         help="Show only one suggestion action.",
+    )
+    history_journal_repair_p.add_argument(
+        "--suggestion-id",
+        help="Show one suggestion in full detail, e.g. 2 or SUG-000002.",
     )
     history_journal_repair_p.add_argument("--underlying", help="Show only suggestions for this underlying symbol.")
     history_journal_repair_p.add_argument(
