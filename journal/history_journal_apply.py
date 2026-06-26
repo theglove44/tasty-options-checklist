@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from .history_journal_repair_preview import CREATE_CANDIDATE, HistoryJournalSuggestion
+from .history_journal_repair_preview import (
+    CREATE_CANDIDATE,
+    HistoryJournalSuggestion,
+    history_suggestion_source_key,
+)
 from .models import JournalTrade
 
 
@@ -26,10 +29,9 @@ def normalize_suggestion_id(value: str | int | None) -> str | None:
     text = str(value or "").strip().upper()
     if not text:
         return None
-    if text.isdigit():
-        return f"SUG-{int(text):06d}"
-    if text.startswith("SUG-") and text[4:].isdigit():
-        return f"SUG-{int(text[4:]):06d}"
+    suffix = text[4:] if text.startswith("SUG-") else text
+    if len(suffix) == 12 and all(char in "0123456789ABCDEF" for char in suffix):
+        return f"SUG-{suffix}"
     return text
 
 
@@ -140,20 +142,7 @@ def _strikes_text(legs: list[dict[str, object]]) -> str:
 
 
 def history_import_source_key(suggestion: HistoryJournalSuggestion) -> str:
-    legs = _canonical_legs(suggestion.history_legs_json)
-    payload = {
-        "account": suggestion.account,
-        "underlying": str(suggestion.underlying or "").upper(),
-        "expiration": suggestion.expiration,
-        "strategy": _normalized_strategy(suggestion.strategy),
-        "open_time": suggestion.history_open_time,
-        "close_time": suggestion.history_close_time,
-        "open_order": suggestion.history_open_order,
-        "close_order": suggestion.history_close_order,
-        "legs": legs,
-    }
-    canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return history_suggestion_source_key(suggestion)
 
 
 def history_import_trade_id(suggestion: HistoryJournalSuggestion) -> str:

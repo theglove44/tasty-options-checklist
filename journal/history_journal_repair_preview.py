@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -84,6 +85,155 @@ def _norm(value: str | None) -> str:
 def _unknown_strategy(value: str | None) -> bool:
     normalized = " ".join(str(value or "").strip().lower().replace("_", " ").replace("-", " ").split())
     return not normalized or normalized == "unknown complex"
+
+
+def _normalized_strategy_key(value: str | None) -> str:
+    normalized = "-".join(str(value or "").strip().lower().replace("_", " ").replace("-", " ").split())
+    aliases = {
+        "single-long-call": "long-call",
+        "single-short-call": "short-call",
+        "single-long-put": "long-put",
+        "single-short-put": "short-put",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _canonical_identity_legs(legs_json: str | None) -> list[dict[str, object]]:
+    try:
+        raw_legs = json.loads(legs_json or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(raw_legs, list):
+        return []
+    legs: list[dict[str, object]] = []
+    for raw in raw_legs:
+        if not isinstance(raw, dict):
+            return []
+        try:
+            option_type = str(raw.get("option_type") or "").lower()
+            strike = float(raw.get("strike"))
+            quantity = float(raw.get("quantity"))
+            expiration = str(raw.get("expiration") or "")
+        except (TypeError, ValueError):
+            return []
+        if option_type not in {"call", "put"} or not expiration or quantity == 0:
+            return []
+        legs.append(
+            {
+                "symbol": str(raw.get("symbol") or ""),
+                "streamer_symbol": raw.get("streamer_symbol"),
+                "underlying": str(raw.get("underlying") or "").upper(),
+                "expiration": expiration,
+                "option_type": option_type,
+                "strike": strike,
+                "quantity": quantity,
+                "average_open_price": None,
+                "multiplier": int(raw.get("multiplier") or 100),
+            }
+        )
+    return sorted(
+        legs,
+        key=lambda leg: (
+            str(leg["option_type"]),
+            float(leg["strike"]),
+            float(leg["quantity"]),
+        ),
+    )
+
+
+def _identity_source_key(payload: dict[str, object]) -> str:
+    canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _history_identity_payload(
+    *,
+    account: str | None,
+    underlying: str | None,
+    expiration: str | None,
+    strategy: str | None,
+    history_open_time: str | None,
+    history_close_time: str | None,
+    history_open_order: str | None,
+    history_close_order: str | None,
+    history_legs_json: str | None,
+) -> dict[str, object]:
+    return {
+        "account": account,
+        "underlying": str(underlying or "").upper(),
+        "expiration": expiration,
+        "strategy": _normalized_strategy_key(strategy),
+        "open_time": history_open_time,
+        "close_time": history_close_time,
+        "open_order": history_open_order,
+        "close_order": history_close_order,
+        "legs": _canonical_identity_legs(history_legs_json),
+    }
+
+
+def _journal_identity_payload(row: HistoryJournalAuditRow) -> dict[str, object]:
+    return {
+        "source": "journal",
+        "account": row.account,
+        "underlying": str(row.underlying or "").upper(),
+        "expiration": row.expiration,
+        "strategy": _normalized_strategy_key(row.journal_strategy or row.history_strategy),
+        "journal_trade_id": row.journal_trade_id,
+        "journal_open_time": row.journal_open_time,
+        "journal_close_time": row.journal_close_time,
+        "journal_status": row.journal_status,
+        "journal_realised_pnl": row.journal_realised_pnl,
+        "audit_status": row.audit_status,
+        "reason": row.reason,
+    }
+
+
+def _has_history_identity(row: HistoryJournalAuditRow) -> bool:
+    return bool(
+        row.history_open_time
+        or row.history_close_time
+        or row.history_open_order
+        or row.history_close_order
+        or _canonical_identity_legs(row.history_legs_json)
+    )
+
+
+def history_audit_source_key(row: HistoryJournalAuditRow) -> str:
+    if _has_history_identity(row):
+        return _identity_source_key(
+            _history_identity_payload(
+                account=row.account,
+                underlying=row.underlying,
+                expiration=row.expiration,
+                strategy=row.history_strategy or row.journal_strategy,
+                history_open_time=row.history_open_time,
+                history_close_time=row.history_close_time,
+                history_open_order=row.history_open_order,
+                history_close_order=row.history_close_order,
+                history_legs_json=row.history_legs_json,
+            )
+        )
+    return _identity_source_key(_journal_identity_payload(row))
+
+
+def history_suggestion_source_key(suggestion: "HistoryJournalSuggestion") -> str:
+    return _identity_source_key(
+        _history_identity_payload(
+            account=suggestion.account,
+            underlying=suggestion.underlying,
+            expiration=suggestion.expiration,
+            strategy=suggestion.strategy,
+            history_open_time=suggestion.history_open_time,
+            history_close_time=suggestion.history_close_time,
+            history_open_order=suggestion.history_open_order,
+            history_close_order=suggestion.history_close_order,
+            history_legs_json=suggestion.history_legs_json,
+        )
+    )
+
+
+def stable_history_suggestion_id(row: HistoryJournalAuditRow) -> str:
+    return f"SUG-{history_audit_source_key(row)[:12].upper()}"
 
 
 def _complete_create_candidate(row: HistoryJournalAuditRow) -> bool:
@@ -175,10 +325,10 @@ def _suggestion_decision(row: HistoryJournalAuditRow) -> tuple[str, str, str, st
     )
 
 
-def _suggestion_from_audit(row: HistoryJournalAuditRow, index: int) -> HistoryJournalSuggestion:
+def _suggestion_from_audit(row: HistoryJournalAuditRow) -> HistoryJournalSuggestion:
     action, confidence, reason, next_step = _suggestion_decision(row)
     return HistoryJournalSuggestion(
-        suggestion_id=f"SUG-{index:06d}",
+        suggestion_id=stable_history_suggestion_id(row),
         action=action,
         confidence=confidence,
         account=row.account,
@@ -220,7 +370,7 @@ def _summary(rows: list[HistoryJournalSuggestion]) -> HistoryJournalSuggestionSu
 def build_history_journal_suggestion_preview(
     audit_rows: Iterable[HistoryJournalAuditRow],
 ) -> HistoryJournalSuggestionPreview:
-    rows = [_suggestion_from_audit(row, index) for index, row in enumerate(audit_rows, start=1)]
+    rows = [_suggestion_from_audit(row) for row in audit_rows]
     return HistoryJournalSuggestionPreview(rows=rows, summary=_summary(rows))
 
 

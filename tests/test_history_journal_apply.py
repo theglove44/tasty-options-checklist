@@ -1,4 +1,5 @@
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -133,7 +134,7 @@ def suggestion(*, action=CREATE_CANDIDATE, confidence="HIGH"):
         sort_keys=True,
     )
     return HistoryJournalSuggestion(
-        suggestion_id="SUG-000001",
+        suggestion_id="SUG-ABCDEF123456",
         action=action,
         confidence=confidence,
         account="acct-1",
@@ -160,9 +161,16 @@ def preview_for(row):
     return SimpleNamespace(rows=[row])
 
 
-def run_apply(db_path, monkeypatch, *args):
+def first_suggestion_id(db_path, monkeypatch):
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
-    parsed = build_parser().parse_args(["history-journal-apply", "--suggestion-id", "1", *args])
+    preview, _ = checklist_module.current_history_journal_suggestion_preview()
+    return preview.rows[0].suggestion_id
+
+
+def run_apply(db_path, monkeypatch, *args, suggestion_id=None):
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    selected_id = suggestion_id or first_suggestion_id(db_path, monkeypatch)
+    parsed = build_parser().parse_args(["history-journal-apply", "--suggestion-id", selected_id, *args])
     checklist_module.history_journal_apply(parsed)
 
 
@@ -208,7 +216,7 @@ def test_nonexistent_suggestion_id_is_rejected(tmp_path, monkeypatch, capsys):
     write_fills(db_path)
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
     args = build_parser().parse_args(
-        ["history-journal-apply", "--suggestion-id", "999999", "--confirm"]
+        ["history-journal-apply", "--suggestion-id", "SUG-FFFFFFFFFFFF", "--confirm"]
     )
 
     checklist_module.history_journal_apply(args)
@@ -270,6 +278,20 @@ def test_duplicate_apply_is_refused(tmp_path, monkeypatch, capsys):
     assert "Duplicate check: BLOCKED — matching historical import already exists" in output
 
 
+def test_apply_can_find_stable_suggestion_id(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "history.sqlite3"
+    write_fills(db_path)
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    preview, _ = checklist_module.current_history_journal_suggestion_preview()
+    suggestion_id = preview.rows[0].suggestion_id
+
+    run_apply(db_path, monkeypatch, suggestion_id=suggestion_id)
+
+    assert re.fullmatch(r"SUG-[0-9A-F]{12}", suggestion_id)
+    assert journal_db.list_trades({"limit": 100}, db_path) == []
+    assert f"Suggestion: {suggestion_id}" in capsys.readouterr().out
+
+
 def confirmed_trade(tmp_path, monkeypatch):
     db_path = tmp_path / "history.sqlite3"
     write_fills(db_path)
@@ -281,7 +303,7 @@ def test_created_trade_includes_history_import_note(tmp_path, monkeypatch):
     trade = confirmed_trade(tmp_path, monkeypatch)
 
     assert "Imported from tastytrade historical account history via guarded Stage 8 apply." in trade.notes
-    assert "history-journal-apply suggestion SUG-000001" in trade.notes
+    assert re.search(r"history-journal-apply suggestion SUG-[0-9A-F]{12}", trade.notes)
 
 
 def test_created_trade_preserves_legs(tmp_path, monkeypatch):
@@ -316,12 +338,12 @@ def test_history_journal_apply_parser_accepts_flags():
         [
             "history-journal-apply",
             "--suggestion-id",
-            "SUG-000012",
+            "SUG-ABCDEF123456",
             "--confirm",
             "--debug",
         ]
     )
 
-    assert args.suggestion_id == "SUG-000012"
+    assert args.suggestion_id == "SUG-ABCDEF123456"
     assert args.confirm
     assert args.debug

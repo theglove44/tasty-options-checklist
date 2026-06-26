@@ -1,5 +1,6 @@
 from collections import Counter
 import json
+import re
 
 from rich.console import Console
 
@@ -219,11 +220,16 @@ def action_counts(preview):
     return Counter(row.action for row in preview.rows)
 
 
+def suggestion_by_open_order(preview, open_order):
+    return next(row for row in preview.rows if row.history_open_order == open_order)
+
+
 def test_missing_high_confidence_history_becomes_create_candidate():
     preview = build_history_journal_suggestion_preview([audit_row(MISSING_FROM_JOURNAL)])
 
     assert action_counts(preview) == Counter({CREATE_CANDIDATE: 1})
     suggestion = preview.rows[0]
+    assert re.fullmatch(r"SUG-[0-9A-F]{12}", suggestion.suggestion_id)
     assert suggestion.confidence == "HIGH"
     assert suggestion.journal_status == "CLOSED"
     assert suggestion.history_audit_cashflow == 56.0
@@ -284,6 +290,73 @@ def test_low_confidence_history_becomes_ignore_low_confidence():
     assert "No action is recommended" in preview.rows[0].suggested_next_step
 
 
+def test_suggestion_id_is_stable_across_repeated_builds_and_order_changes():
+    candidate_a = audit_row(
+        MISSING_FROM_JOURNAL,
+        audit_id=1,
+        history_open_order="open-a",
+        history_close_order="close-a",
+    )
+    candidate_b = audit_row(
+        MISSING_FROM_JOURNAL,
+        audit_id=2,
+        history_open_order="open-b",
+        history_close_order="close-b",
+    )
+
+    first = build_history_journal_suggestion_preview([candidate_a, candidate_b])
+    second = build_history_journal_suggestion_preview([candidate_a, candidate_b])
+    reversed_preview = build_history_journal_suggestion_preview([candidate_b, candidate_a])
+
+    assert suggestion_by_open_order(first, "open-a").suggestion_id == suggestion_by_open_order(
+        second,
+        "open-a",
+    ).suggestion_id
+    assert suggestion_by_open_order(first, "open-a").suggestion_id == suggestion_by_open_order(
+        reversed_preview,
+        "open-a",
+    ).suggestion_id
+    assert suggestion_by_open_order(first, "open-b").suggestion_id == suggestion_by_open_order(
+        reversed_preview,
+        "open-b",
+    ).suggestion_id
+
+
+def test_suggestion_id_is_stable_after_unrelated_candidate_is_marked_imported():
+    candidate_a = audit_row(
+        MISSING_FROM_JOURNAL,
+        audit_id=1,
+        history_open_order="open-a",
+        history_close_order="close-a",
+    )
+    candidate_b_missing = audit_row(
+        MISSING_FROM_JOURNAL,
+        audit_id=2,
+        history_open_order="open-b",
+        history_close_order="close-b",
+    )
+    candidate_b_imported = audit_row(
+        MATCHED_TO_JOURNAL,
+        audit_id=2,
+        history_open_order="open-b",
+        history_close_order="close-b",
+        journal_trade_id="journal-b",
+        journal_status="CLOSED",
+    )
+
+    before = build_history_journal_suggestion_preview([candidate_a, candidate_b_missing])
+    after = build_history_journal_suggestion_preview([candidate_a, candidate_b_imported])
+
+    assert suggestion_by_open_order(before, "open-a").suggestion_id == suggestion_by_open_order(
+        after,
+        "open-a",
+    ).suggestion_id
+    assert suggestion_by_open_order(before, "open-b").suggestion_id == suggestion_by_open_order(
+        after,
+        "open-b",
+    ).suggestion_id
+
+
 def test_history_journal_repair_preview_parser_accepts_command():
     args = build_parser().parse_args(["history-journal-repair-preview", "--debug"])
 
@@ -296,7 +369,7 @@ def test_history_journal_repair_preview_parser_accepts_filters():
         [
             "history-journal-repair-preview",
             "--suggestion-id",
-            "SUG-000002",
+            "SUG-ABCDEF123456",
             "--action",
             "CREATE_CANDIDATE",
             "--underlying",
@@ -309,7 +382,7 @@ def test_history_journal_repair_preview_parser_accepts_filters():
         ]
     )
 
-    assert args.suggestion_id == "SUG-000002"
+    assert args.suggestion_id == "SUG-ABCDEF123456"
     assert args.action == "CREATE_CANDIDATE"
     assert args.underlying == "SPX"
     assert args.confidence == "HIGH"
@@ -321,7 +394,13 @@ def test_history_journal_repair_preview_filters_suggestions():
     preview = build_history_journal_suggestion_preview(
         [
             audit_row(MISSING_FROM_JOURNAL),
-            audit_row(MATCHED_TO_JOURNAL, audit_id=2, journal_trade_id="journal-put"),
+            audit_row(
+                MATCHED_TO_JOURNAL,
+                audit_id=2,
+                history_open_order="open-b",
+                history_close_order="close-b",
+                journal_trade_id="journal-put",
+            ),
         ]
     )
     args = build_parser().parse_args(
@@ -344,20 +423,52 @@ def test_history_journal_repair_preview_filters_suggestions():
     assert displayed[0].action == CREATE_CANDIDATE
 
 
-def test_history_journal_repair_preview_suggestion_id_filters_to_one_row():
+def test_history_journal_repair_preview_filters_do_not_change_suggestion_ids():
     preview = build_history_journal_suggestion_preview(
         [
-            audit_row(MISSING_FROM_JOURNAL),
+            audit_row(MISSING_FROM_JOURNAL, history_open_order="open-a", history_close_order="close-a"),
             audit_row(MATCHED_TO_JOURNAL, audit_id=2, journal_trade_id="journal-put"),
         ]
     )
+    create_candidate_id = preview.rows[0].suggestion_id
     args = build_parser().parse_args(
-        ["history-journal-repair-preview", "--suggestion-id", "2"]
+        [
+            "history-journal-repair-preview",
+            "--action",
+            "CREATE_CANDIDATE",
+            "--underlying",
+            "SPY",
+            "--confidence",
+            "HIGH",
+        ]
     )
 
     displayed = checklist_module.filter_history_journal_suggestions(preview.rows, args)
 
-    assert [row.suggestion_id for row in displayed] == ["SUG-000002"]
+    assert [row.suggestion_id for row in displayed] == [create_candidate_id]
+
+
+def test_history_journal_repair_preview_suggestion_id_filters_to_one_row():
+    preview = build_history_journal_suggestion_preview(
+        [
+            audit_row(MISSING_FROM_JOURNAL),
+            audit_row(
+                MATCHED_TO_JOURNAL,
+                audit_id=2,
+                history_open_order="open-b",
+                history_close_order="close-b",
+                journal_trade_id="journal-put",
+            ),
+        ]
+    )
+    wanted_id = preview.rows[1].suggestion_id
+    args = build_parser().parse_args(
+        ["history-journal-repair-preview", "--suggestion-id", wanted_id.replace("SUG-", "")]
+    )
+
+    displayed = checklist_module.filter_history_journal_suggestions(preview.rows, args)
+
+    assert [row.suggestion_id for row in displayed] == [wanted_id]
 
 
 def test_history_journal_repair_preview_default_is_compact(
@@ -392,11 +503,13 @@ def test_history_journal_repair_preview_single_suggestion_shows_full_detail(
     db_path = tmp_path / "history.sqlite3"
     write_fills(db_path)
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    preview, _ = checklist_module.current_history_journal_suggestion_preview()
+    suggestion_id = preview.rows[0].suggestion_id
     args = build_parser().parse_args(
         [
             "history-journal-repair-preview",
             "--suggestion-id",
-            "SUG-000001",
+            suggestion_id,
             "--debug",
         ]
     )
@@ -405,7 +518,7 @@ def test_history_journal_repair_preview_single_suggestion_shows_full_detail(
 
     output = capsys.readouterr().out
     assert "History Journal Suggestion Detail" in output
-    assert "Suggestion ID: SUG-000001" in output
+    assert f"Suggestion ID: {suggestion_id}" in output
     assert "Reason: complete high-confidence historical lifecycle is missing from" in output
     assert "Suggested next step: Review this candidate and retain its suggestion_id" in output
     assert "History opening cashflow:" in output

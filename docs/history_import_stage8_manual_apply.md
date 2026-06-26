@@ -3,7 +3,7 @@
 Stage 8 adds an explicit single-suggestion journal apply command:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id 12
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6
 ```
 
 The command rebuilds the current Stage 4–7 pipeline, finds one requested suggestion, revalidates it, and previews the exact journal candidate. It writes only when `--confirm` is supplied.
@@ -12,7 +12,7 @@ The command rebuilds the current Stage 4–7 pipeline, finds one requested sugge
 
 Historical reconstruction is audit evidence, not broker order entry and not official realised P/L. The command therefore requires:
 
-- one exact suggestion ID
+- one exact stable suggestion ID
 - action `CREATE_CANDIDATE`
 - confidence `HIGH`
 - no existing journal match
@@ -28,7 +28,7 @@ There is no bulk mode and no `--force` option.
 Dry run is the default:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-000012
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6
 ```
 
 It shows the selected suggestion and proposed journal fields, including the generated trade ID, strikes, cashflows, and the fact that official realised P/L remains unknown.
@@ -46,7 +46,7 @@ No trade events were changed.
 To create the journal candidate:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-000012 --confirm
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6 --confirm
 ```
 
 A successful apply:
@@ -100,7 +100,7 @@ Refusal does not change journal rows or trade events.
 
 ## Duplicate Prevention
 
-Each candidate receives a stable source hash built from:
+Each candidate receives a stable suggestion ID and source hash built from:
 
 - source account
 - underlying
@@ -110,7 +110,9 @@ Each candidate receives a stable source hash built from:
 - open and close broker order IDs
 - canonical opening legs
 
-The hash is stored in the trade ID and tags. Before insertion, the command also compares the same source fields and legs against existing journal rows. The insert itself is insert-only and protected by the unique trade ID.
+The displayed `suggestion_id` has the format `SUG-<12-character hash>`, for example `SUG-A1B2C3D4E5F6`. It is not positional and does not depend on display order, filters, row limits, or the current `CREATE_CANDIDATE` count.
+
+The full source hash is stored in the trade ID and tags. Before insertion, the command also compares the same source fields and legs against existing journal rows. The insert itself is insert-only and protected by the unique trade ID.
 
 A duplicate apply prints:
 
@@ -131,30 +133,30 @@ Review candidates in a compact table:
 Inspect one candidate's full evidence and apply eligibility:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-repair-preview --suggestion-id SUG-000012 --debug
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --suggestion-id SUG-A1B2C3D4E5F6 --debug
 ```
 
-Dry-run suggestion 12:
+Dry-run one stable suggestion:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id 12
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6
 ```
 
 Show source hash and preserved leg payload:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id 12 --debug
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6 --debug
 ```
 
 Confirm one candidate:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id 12 --confirm
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6 --confirm
 ```
 
 ## Known Limitations
 
-- Suggestion IDs are rebuilt from current Stage 6 audit ordering and may change when source data changes.
+- Suggestion IDs are stable source-hash IDs, but can change if the underlying staged source fields change.
 - Stage 8 applies complete closed lifecycle candidates only.
 - Individual leg execution prices are not reconstructed; leg shape and aggregate cashflows are preserved.
 - Max risk and max profit remain unknown because Stage 8 does not invent them.

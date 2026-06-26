@@ -8534,7 +8534,7 @@ More detail:
     )
     history_journal_repair_p.add_argument(
         "--suggestion-id",
-        help="Show one suggestion in full detail, e.g. 2 or SUG-000002.",
+        help="Show one suggestion in full detail, e.g. SUG-A1B2C3D4E5F6.",
     )
     history_journal_repair_p.add_argument("--underlying", help="Show only suggestions for this underlying symbol.")
     history_journal_repair_p.add_argument(
@@ -8552,7 +8552,7 @@ More detail:
     history_journal_apply_p.add_argument(
         "--suggestion-id",
         required=True,
-        help="One Stage 7 suggestion ID, such as 12 or SUG-000012.",
+        help="One stable Stage 7 suggestion ID, such as SUG-A1B2C3D4E5F6.",
     )
     history_journal_apply_p.add_argument(
         "--confirm",

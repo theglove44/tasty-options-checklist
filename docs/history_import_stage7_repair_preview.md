@@ -11,7 +11,8 @@ The command rebuilds the existing staged history pipeline through the Stage 6 au
 ## What This Command Does
 
 - Uses normalized fills, lifecycle previews, lifecycle match previews, and Stage 6 journal audit findings.
-- Produces one stable, display-only `suggestion_id` per current audit row.
+- Produces one stable, display-only `suggestion_id` per source candidate.
+- Builds `suggestion_id` values from a deterministic 12-character source hash, not from display order.
 - Previews high-confidence journal candidates for complete historical lifecycles missing from the journal.
 - Identifies existing journal rows that require manual review.
 - Separates possible adjustment or roll findings from ordinary mismatches.
@@ -78,7 +79,7 @@ Filter by action:
 Inspect one suggestion in full:
 
 ```bash
-.venv/bin/python tasty_checklist.py history-journal-repair-preview --suggestion-id SUG-000002 --debug
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --suggestion-id SUG-A1B2C3D4E5F6 --debug
 ```
 
 Filter by underlying or confidence:
@@ -106,7 +107,7 @@ No trade events were changed.
 No repair actions were applied.
 
 suggestion_id action           confidence underlying expiration strategy          history_audit_cashflow journal_status short_next_step
-SUG-000001   CREATE_CANDIDATE HIGH       SPY        2025-03-21 put credit spread  +$56                   CLOSED         Dry-run apply by suggestion ID
+SUG-A1B2C3D4E5F6 CREATE_CANDIDATE HIGH       SPY        2025-03-21 put credit spread  +$56                   CLOSED         Dry-run apply by suggestion ID
 ```
 
 The compact table deliberately omits long reasons, full next-step text, timestamps, and order IDs. Use `--suggestion-id` for those fields.
@@ -135,7 +136,8 @@ The counts above are illustrative. Current counts depend on the local normalized
 
 ## Known Limitations
 
-- Suggestion IDs are deterministic for the current ordered Stage 6 audit but can change when source history or journal rows change.
+- Suggestion IDs are deterministic source-hash IDs. They do not depend on display order, filters, row limits, or the current `CREATE_CANDIDATE` count.
+- A suggestion ID can change if the underlying staged history source fields change, such as account, underlying, expiration, strategy, order IDs, timestamps, or preserved legs.
 - `CREATE_CANDIDATE` is limited to complete closed lifecycles. Incomplete or open-only historical rows are not promoted to candidates.
 - Candidate rows contain audit evidence only; they do not invent strikes, risk, official realised P/L, or missing journal fields.
 - A Stage 6 mismatch remains a review suggestion even when its cause appears obvious.
