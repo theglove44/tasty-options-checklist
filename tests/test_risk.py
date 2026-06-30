@@ -1530,9 +1530,10 @@ def test_monthly_scan_returns_no_monthly_exp_when_no_monthly_expiry_in_range(mon
     from tastytrade import instruments
 
     async def fake_get_option_chain(session, symbol):
+        today = date.today()
         return {
-            date(2026, 5, 29): [option_with_expiration_type("Weekly")],
-            date(2026, 8, 21): [option_with_expiration_type("Regular")],
+            today + timedelta(days=45): [option_with_expiration_type("Weekly")],
+            today + timedelta(days=90): [option_with_expiration_type("Regular")],
         }
 
     monkeypatch.setattr(instruments, "get_option_chain", fake_get_option_chain)
@@ -2145,7 +2146,17 @@ def sample_journal_trade(trade_id="T1", symbol="SPY", strategy="put-credit-sprea
     )
 
 
-def sample_spx_0dte_trade(trade_id, opened_at, pnl, dte=0, expiration=None, symbol="SPX", account=None):
+def sample_spx_0dte_trade(
+    trade_id,
+    opened_at,
+    pnl,
+    dte=0,
+    expiration=None,
+    symbol="SPX",
+    account=None,
+    strategy="put-credit-spread",
+    leg_count=2,
+):
     trade_date = opened_at[:10]
     return replace(
         sample_journal_trade(trade_id=trade_id, symbol=symbol, pnl=pnl),
@@ -2158,6 +2169,8 @@ def sample_spx_0dte_trade(trade_id, opened_at, pnl, dte=0, expiration=None, symb
         pnl_pct_of_max=None if pnl is None else pnl / 400.0,
         exit_debit=None if pnl is None else 0.5,
         status="CLOSED" if pnl is not None else "OPEN",
+        strategy_type=strategy,
+        legs_json=json.dumps([{"leg": number} for number in range(leg_count)]),
     )
 
 
@@ -2171,6 +2184,9 @@ def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
         sample_spx_0dte_trade("UNKNOWN", "2026-06-01", None),
         sample_spx_0dte_trade("SPY", "2026-06-01", 999.0, symbol="SPY"),
         sample_spx_0dte_trade("NOT0", "2026-06-02", 999.0, dte=1, expiration="2026-06-03"),
+        sample_spx_0dte_trade("IRON-FLY", "2026-06-01", 888.0, strategy="iron-condor", leg_count=4),
+        sample_spx_0dte_trade("MISLABELLED-COMPLEX", "2026-06-01", 777.0, strategy="put-credit-spread", leg_count=4),
+        sample_spx_0dte_trade("MISSING-LEGS", "2026-06-01", 666.0, strategy="call-credit-spread", leg_count=0),
     ]
 
     dashboard = build_zero_dte_calendar(trades, date(2026, 6, 1), "SPX")
@@ -2200,6 +2216,10 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     journal_db.upsert_trade(sample_spx_0dte_trade("RUT-TRADE-ID", "2026-06-08", 70.0, symbol="RUT", account="acct"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("OTHER-ACCOUNT-ID", "2026-06-09", -25.0, account="other"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("UNKNOWN-PNL-ID", "2026-06-10", None, account="acct"), db_path)
+    journal_db.upsert_trade(
+        sample_spx_0dte_trade("IRON-FLY-ID", "2026-06-10", 800.0, account="acct", strategy="iron-condor", leg_count=4),
+        db_path,
+    )
 
     written = write_zero_dte_dashboard(
         SimpleNamespace(month="2026-06", symbol="INDEX", account="acct", output=str(output))
@@ -2216,6 +2236,7 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert "VISIBLE-TRADE-ID" not in html
     assert "RUT-TRADE-ID" not in html
     assert "UNKNOWN-PNL-ID" not in html
+    assert "+$800" not in html
     assert "put-credit-spread" not in html
     assert "500/495P" not in html
     assert "-$25" not in html
@@ -2228,6 +2249,10 @@ def test_sync_journal_updates_persistent_index_zero_dte_dashboard(monkeypatch, t
     journal_db.upsert_trade(sample_spx_0dte_trade("SPX-TRADE-ID", trade_date, -115.0, symbol="SPX"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("RUT-TRADE-ID", trade_date, 70.0, symbol="RUT"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("SPY-TRADE-ID", trade_date, 999.0, symbol="SPY"), db_path)
+    journal_db.upsert_trade(
+        sample_spx_0dte_trade("IRON-FLY-ID", trade_date, 888.0, strategy="iron-condor", leg_count=4),
+        db_path,
+    )
     install_sync_journal_fakes(monkeypatch, [], db_path, [])
 
     asyncio.run(
@@ -2249,6 +2274,7 @@ def test_sync_journal_updates_persistent_index_zero_dte_dashboard(monkeypatch, t
     assert "+$70 - RUT" in html
     assert "-$115 - SPX" in html
     assert "+$999" not in html
+    assert "+$888" not in html
     assert "SPY-TRADE-ID" not in html
     assert "0DTE dashboard updated" in capsys.readouterr().out
 
@@ -2300,6 +2326,7 @@ def test_spx_zero_dte_add_creates_dashboard_visible_journal_row(tmp_path, monkey
     assert rows[0].dte_at_entry == 0
     assert rows[0].realised_pnl == 125.0
     assert rows[0].realised_pnl_source == "MANUAL"
+    assert len(json.loads(rows[0].legs_json)) == 2
     dashboard = build_zero_dte_calendar(rows, date(2026, 6, 1), "SPX")
     assert dashboard.days[date(2026, 6, 11)].realised_pnl == 125.0
 

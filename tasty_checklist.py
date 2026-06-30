@@ -78,6 +78,7 @@ DB_PATH = Path("trades.sqlite3")
 DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
 DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
+INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
@@ -6373,6 +6374,21 @@ def manual_spx_0dte_opening_side(entry_credit: float | None, entry_debit: float 
     return "UNKNOWN"
 
 
+def manual_spx_0dte_legs_json(strategy: str, strikes: str, quantity: int) -> str:
+    if strategy not in INDEX_0DTE_DASHBOARD_STRATEGIES:
+        return "[]"
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*([PC])\s*", strikes.upper())
+    if match is None:
+        return "[]"
+    short_strike, long_strike, option_code = match.groups()
+    option_type = "put" if option_code == "P" else "call"
+    legs = [
+        {"strike": float(short_strike), "option_type": option_type, "quantity": -abs(quantity)},
+        {"strike": float(long_strike), "option_type": option_type, "quantity": abs(quantity)},
+    ]
+    return json.dumps(legs, sort_keys=True, separators=(",", ":"))
+
+
 def build_manual_spx_0dte_trade(args: argparse.Namespace) -> JournalTrade:
     if args.entry_credit is not None and args.entry_debit is not None:
         raise ValueError("use either --entry-credit or --entry-debit, not both")
@@ -6410,6 +6426,7 @@ def build_manual_spx_0dte_trade(args: argparse.Namespace) -> JournalTrade:
         entry_debit=args.entry_debit,
         exit_credit=args.exit_credit,
         realised_pnl_source="MANUAL" if realised is not None else "UNKNOWN",
+        legs_json=manual_spx_0dte_legs_json(args.strategy, args.strikes, quantity),
         opening_side=manual_spx_0dte_opening_side(args.entry_credit, args.entry_debit),
     )
 
@@ -6537,13 +6554,23 @@ def zero_dte_symbol_aliases(symbol: str) -> set[str]:
     return {target}
 
 
+def is_index_zero_dte_dashboard_trade(trade: JournalTrade) -> bool:
+    if trade.strategy_type not in INDEX_0DTE_DASHBOARD_STRATEGIES:
+        return False
+    try:
+        legs = json.loads(trade.legs_json or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return isinstance(legs, list) and len(legs) == 2 and all(isinstance(leg, dict) for leg in legs)
+
+
 def spx_zero_dte_trades_for_month(trades: list[JournalTrade], month_start: date, symbol: str = "SPX") -> dict[date, list[JournalTrade]]:
     targets = zero_dte_symbol_aliases(symbol)
     end = month_end(month_start)
     grouped: dict[date, list[JournalTrade]] = {}
     for trade in trades:
         opened_on = calendar_trade_open_date(trade)
-        if trade.symbol.upper() not in targets or opened_on is None:
+        if trade.symbol.upper() not in targets or opened_on is None or not is_index_zero_dte_dashboard_trade(trade):
             continue
         if not month_start <= opened_on <= end:
             continue
@@ -6825,7 +6852,7 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
     <div class="topbar">
       <div>
         <h1>{html.escape(dashboard.symbol)} 0DTE Dashboard</h1>
-        <div class="subtitle">{html.escape(month_label)} · realised P/L by trade-open date · generated {html.escape(generated_at)}</div>
+        <div class="subtitle">{html.escape(month_label)} · two-leg vertical credit spreads · realised P/L by trade-open date · generated {html.escape(generated_at)}</div>
       </div>
     </div>
     <section class="summary">
