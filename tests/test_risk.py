@@ -2377,6 +2377,8 @@ def test_zero_dte_dashboard_adds_matched_transaction_details_tab(tmp_path, monke
     assert 'data-dashboard-tab="transactions"' in html
     assert "Sell to open" in html
     assert "Buy to close" in html
+    assert "Entered 14:00:00 +01:00" in html
+    assert "Exited 15:00:00 +01:00" in html
     assert "OPEN-1" in html
     assert "CLOSE-1" in html
     assert "MATCH" in html

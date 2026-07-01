@@ -6710,6 +6710,12 @@ def dashboard_detail_price(value: float | None, quantity: int, signed: bool = Fa
     return f"{amount} (${per_contract:,.2f})"
 
 
+def dashboard_detail_timestamp(value: datetime) -> str:
+    offset = value.strftime("%z")
+    offset_label = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
+    return f"{value:%H:%M:%S} {offset_label}".strip()
+
+
 def render_dashboard_trade_detail(detail: DashboardTradeDetail) -> str:
     opened_at = datetime.fromisoformat(detail.opened_at)
     closed_at = datetime.fromisoformat(detail.closed_at) if detail.closed_at else None
@@ -6726,22 +6732,24 @@ def render_dashboard_trade_detail(detail: DashboardTradeDetail) -> str:
     dashboard_pnl = format_money(detail.dashboard_pnl)
     net_pnl = format_money(detail.net_pnl)
     status_label = {"MATCH": "MATCH", "DIFF": "CHECK", "UNRESOLVED": "UNRESOLVED"}.get(detail.match_status, detail.match_status)
-    exit_time = closed_at.strftime("%H:%M") if closed_at else "Unknown time"
+    entry_time = dashboard_detail_timestamp(opened_at)
+    exit_time = dashboard_detail_timestamp(closed_at) if closed_at else "Unknown time"
     exit_order = detail.exit_order_id or "Not found"
     return (
         f'<tr class="dashboard-detail" data-detail-symbol="{html.escape(detail.symbol)}">'
         "<td>"
-        f"<strong>{opened_at:%d %b %Y}</strong><small>{html.escape(detail.symbol)} · {html.escape(strategy_label)}</small>"
+        f"<strong>{opened_at:%d %b %Y}</strong><span class=\"detail-entry-time\">Entered {html.escape(entry_time)}</span>"
+        f"<small>{html.escape(detail.symbol)} · {html.escape(strategy_label)}</small>"
         f"<small>{html.escape(detail.strikes)}</small>"
         "</td>"
         "<td>"
         f"{render_dashboard_detail_legs(detail.entry_legs)}"
-        f"<span class=\"detail-order\">{opened_at:%H:%M} · order {html.escape(detail.entry_order_id)}</span>"
+        f"<span class=\"detail-order\">Entry order {html.escape(detail.entry_order_id)}</span>"
         "</td>"
         f"<td class=\"money-cell profit\"><strong>{html.escape(dashboard_detail_price(detail.entry_credit, quantity, signed=True))}</strong></td>"
         "<td>"
         f"{render_dashboard_detail_legs(detail.exit_legs)}"
-        f"<span class=\"detail-order\">{exit_time} · {html.escape(detail.exit_source.replace('_', ' ').title())} · {html.escape(exit_order)}</span>"
+        f"<span class=\"detail-order\">Exited {html.escape(exit_time)} · {html.escape(detail.exit_source.replace('_', ' ').title())} · {html.escape(exit_order)}</span>"
         "</td>"
         f"<td class=\"money-cell\"><strong>{html.escape(exit_value)}</strong></td>"
         "<td class=\"money-cell\">"
@@ -6761,7 +6769,7 @@ def render_zero_dte_dashboard_html(
     trade_details: list[DashboardTradeDetail] | None = None,
     transaction_start: date | None = None,
 ) -> str:
-    trade_details = trade_details or []
+    trade_details = sorted(trade_details or [], key=lambda detail: datetime.fromisoformat(detail.opened_at))
     month_label = dashboard.month_start.strftime("%B %Y")
     week_headers = "".join(f"<div>{label}</div>" for label in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Net"])
     week_rows: list[str] = []
@@ -7048,6 +7056,13 @@ def render_zero_dte_dashboard_html(
     }}
     .details-table td > strong, .details-table td > small {{ display: block; }}
     .details-table td > small {{ margin-top: 3px; color: var(--muted); }}
+    .detail-entry-time {{
+      display: block;
+      margin: 4px 0 6px;
+      color: var(--accent);
+      font-weight: 800;
+      white-space: nowrap;
+    }}
     .detail-leg {{
       display: block;
       white-space: nowrap;
@@ -7130,7 +7145,7 @@ def render_zero_dte_dashboard_html(
       <div class="details-table-wrap">
         <table class="details-table">
           <thead>
-            <tr><th>Trade</th><th>Entry legs</th><th>Entry credit</th><th>Exit legs</th><th>Exit cost</th><th>Transaction P/L</th><th>Dashboard P/L</th><th>Tally</th></tr>
+            <tr><th>Trade / entry time</th><th>Entry legs</th><th>Entry credit</th><th>Exit legs</th><th>Exit cost</th><th>Transaction P/L</th><th>Dashboard P/L</th><th>Tally</th></tr>
           </thead>
           <tbody>{detail_rows}</tbody>
         </table>
