@@ -24,6 +24,7 @@ Do not describe planned or desired behavior as current behavior.
 - Sessions are created with `tastytrade.Session`.
 - Option chains come from `tastytrade.instruments.get_option_chain`.
 - Account balances and positions come from tastytrade account SDK calls.
+- `sync-journal` fetches account transaction history through `Account.get_history()` to refresh matched index 0DTE dashboard trade details before regenerating the HTML.
 - Watchlists use `tasty.watchlists` helpers around tastytrade private/public watchlists.
 
 ## Confirmed Market Data Behavior
@@ -46,6 +47,7 @@ Do not describe planned or desired behavior as current behavior.
 - Do not claim REST quote/greek fallback is implemented; `verify in code`.
 - Do not claim persistent cached market data substitution is implemented; the cache is command-run memory only.
 - Do not hide missing greeks or quotes in scanner output.
+- Do not replace a larger dashboard transaction cache with a smaller API reconciliation for the same start date; report the refresh failure and preserve the existing cache.
 
 ## Validation Commands
 

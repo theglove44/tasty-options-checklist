@@ -62,6 +62,7 @@ Do not describe planned or desired behavior as current behavior.
 - The default index dashboard includes only clean two-leg `put-credit-spread` and `call-credit-spread` journal rows for `SPX`/`SPXW` and `RUT`/`RUTW`; complex structures such as iron flies are excluded.
 - The index dashboard has `All qualifying`, `SPX`, and `RUT` browser filters. Selecting one recalculates the visible daily, weekly, and monthly P/L and trade counts, and the selection persists across the dashboard's automatic refresh.
 - The dashboard's `Trade details` tab shows matched entry and exit legs, broker order numbers, strategy-level entry credit and exit cost, gross transaction P/L, commissions/fees, net transaction P/L, dashboard-basis P/L, dashboard P/L, and a MATCH/CHECK status.
+- `sync-journal` reports the number of dashboard transaction details refreshed from the API, or an explicit API-refresh failure while preserving the existing cache.
 - Trade-detail rows show exact entry and exit timestamps with UTC offset and are ordered by entry timestamp, earliest first within each trading day.
 - Normal closing orders tally to the dashboard on gross fill cashflows. Cash-settled exits tally on gross opening credit plus broker settlement totals because the journal includes cash-settlement fees in the closing cashflow.
 - Generated dashboard HTML refreshes every 30 seconds so the persistent file can stay open in a browser while later syncs rewrite it.

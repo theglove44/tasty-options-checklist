@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from journal.models import JournalTrade
 
 
 DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 INDEX_SYMBOLS = {"SPX", "SPXW", "RUT", "RUTW"}
+DASHBOARD_TIMEZONE = ZoneInfo("Europe/London")
 REQUIRED_CSV_COLUMNS = {
     "Date",
     "Sub Type",
@@ -119,6 +122,26 @@ def format_strike(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
+def raw_value(payload: dict[str, object], *keys: str) -> object:
+    for key in keys:
+        if payload.get(key) is not None:
+            return payload[key]
+    return None
+
+
+def parse_option_symbol(symbol: str) -> tuple[str, date, str, float] | None:
+    match = re.match(r"^\s*([A-Z./]+)\s+(\d{6})([CP])(\d{8})\s*$", symbol)
+    if not match:
+        return None
+    expiration = date(
+        2000 + int(match.group(2)[:2]),
+        int(match.group(2)[2:4]),
+        int(match.group(2)[4:6]),
+    )
+    option_type = "call" if match.group(3) == "C" else "put"
+    return match.group(1).strip().upper(), expiration, option_type, int(match.group(4)) / 1000
+
+
 def transaction_leg_from_csv_row(row: dict[str, str]) -> DashboardTransactionLeg | None:
     executed_at = csv_datetime(str(row.get("Date") or ""))
     expiration = csv_date(str(row.get("Expiration Date") or ""))
@@ -152,6 +175,70 @@ def transaction_leg_from_csv_row(row: dict[str, str]) -> DashboardTransactionLeg
         commissions=round(csv_number(row.get("Commissions")), 2),
         fees=round(csv_number(row.get("Fees")), 2),
         total=round(csv_number(row.get("Total")), 2),
+    )
+
+
+def transaction_leg_from_api_record(record: dict[str, object]) -> DashboardTransactionLeg | None:
+    payload = record.get("raw", record)
+    if not isinstance(payload, dict):
+        return None
+    symbol = str(raw_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "")
+    parsed_symbol = parse_option_symbol(symbol)
+    executed_value = raw_value(payload, "executed-at", "executed_at", "transaction-date", "transaction_date")
+    executed_at = csv_datetime(str(executed_value or "").replace("Z", "+00:00"))
+    if parsed_symbol is None or executed_at is None:
+        return None
+    parsed_underlying, expiration, option_type, strike = parsed_symbol
+    underlying = str(raw_value(payload, "underlying-symbol", "underlying_symbol") or parsed_underlying).upper()
+    subtype_value = raw_value(payload, "transaction-sub-type", "transaction_sub_type")
+    subtype = str(subtype_value or "").strip().upper().replace(" ", "_").replace("-", "_")
+    action_value = raw_value(payload, "action") or subtype_value
+    action = str(action_value or "").strip().upper().replace(" ", "_").replace("-", "_")
+    if subtype == "EXPIRATION":
+        action = "EXPIRATION"
+    quantity = int(abs(csv_number(raw_value(payload, "quantity"))))
+    cashflow = csv_number(raw_value(payload, "value"))
+    if underlying not in INDEX_SYMBOLS or option_type not in {"call", "put"} or quantity <= 0:
+        return None
+    if action.startswith("CASH_SETTLED_"):
+        price = round(abs(cashflow) / (quantity * 100), 4)
+    elif action == "EXPIRATION":
+        price = 0.0
+    else:
+        price = abs(csv_number(raw_value(payload, "price")))
+    commission = csv_number(raw_value(payload, "commission"))
+    fees = sum(
+        csv_number(raw_value(payload, *keys))
+        for keys in (
+            ("regulatory-fees", "regulatory_fees"),
+            ("clearing-fees", "clearing_fees"),
+            ("proprietary-index-option-fees", "proprietary_index_option_fees"),
+            ("other-charge", "other_charge"),
+        )
+    )
+    order_id = raw_value(
+        payload,
+        "order-id",
+        "order_id",
+        "ext-global-order-number",
+        "ext_global_order_number",
+    )
+    net_value = raw_value(payload, "net-value", "net_value")
+    return DashboardTransactionLeg(
+        executed_at=executed_at.astimezone(DASHBOARD_TIMEZONE).isoformat(timespec="seconds"),
+        order_id=str(order_id or "").strip(),
+        action=action,
+        symbol=symbol,
+        underlying=normalized_index_symbol(underlying),
+        expiration=expiration.isoformat(),
+        option_type=option_type,
+        strike=strike,
+        quantity=quantity,
+        price=round(price, 4),
+        cashflow=round(cashflow, 2),
+        commissions=round(commission, 2),
+        fees=round(fees, 2),
+        total=round(csv_number(net_value if net_value is not None else cashflow), 2),
     )
 
 
@@ -214,13 +301,14 @@ def matching_settlement_legs(
 ) -> list[DashboardTransactionLeg] | None:
     matched: list[DashboardTransactionLeg] = []
     for opening_leg in opening_legs:
-        expected = "CASH_SETTLED_ASSIGNMENT" if opening_leg.action == "SELL_TO_OPEN" else "CASH_SETTLED_EXERCISE"
+        expected = {"EXPIRATION"}
+        expected.add("CASH_SETTLED_ASSIGNMENT" if opening_leg.action == "SELL_TO_OPEN" else "CASH_SETTLED_EXERCISE")
         settlement = next(
             (
                 leg
                 for leg in settlements
                 if leg_identity(leg) == leg_identity(opening_leg)
-                and leg.action == expected
+                and leg.action in expected
                 and (leg.executed_at, leg.symbol, leg.action) not in used_settlements
             ),
             None,
@@ -250,24 +338,17 @@ def journal_trade_key(trade: JournalTrade) -> tuple[str, str, str, str] | None:
     return opened_on, normalized_index_symbol(trade.symbol), trade.strategy_type, trade.strikes
 
 
-def dashboard_trade_details_from_csv(
-    path: Path,
+def dashboard_trade_details_from_legs(
+    legs: list[DashboardTransactionLeg],
     journal_trades: list[JournalTrade],
     start_date: date,
 ) -> list[DashboardTradeDetail]:
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        missing = REQUIRED_CSV_COLUMNS - set(reader.fieldnames or [])
-        if missing:
-            raise ValueError(f"transactions CSV missing columns: {', '.join(sorted(missing))}")
-        rows = list(reader)
-    legs = [leg for row in rows if (leg := transaction_leg_from_csv_row(row)) is not None]
     legs = [leg for leg in legs if datetime.fromisoformat(leg.executed_at).date() >= start_date]
 
     order_groups: dict[str, list[DashboardTransactionLeg]] = {}
     settlements: list[DashboardTransactionLeg] = []
     for leg in legs:
-        if leg.action.startswith("CASH_SETTLED_"):
+        if leg.action.startswith("CASH_SETTLED_") or leg.action == "EXPIRATION":
             settlements.append(leg)
         elif leg.order_id:
             order_groups.setdefault(leg.order_id, []).append(leg)
@@ -317,10 +398,17 @@ def dashboard_trade_details_from_csv(
             used_close_order_ids.add(exit_legs[0].order_id)
         if exit_legs is None:
             exit_legs = matching_settlement_legs(opening_legs, settlements, used_settlements)
-            exit_source = "CASH_SETTLEMENT" if exit_legs else "UNRESOLVED"
-            exit_order_id = "CASH SETTLEMENT" if exit_legs else None
             if exit_legs:
+                exit_source = (
+                    "CASH_SETTLEMENT"
+                    if any(leg.action.startswith("CASH_SETTLED_") for leg in exit_legs)
+                    else "EXPIRATION"
+                )
+                exit_order_id = exit_source.replace("_", " ")
                 used_settlements.update((leg.executed_at, leg.symbol, leg.action) for leg in exit_legs)
+            else:
+                exit_source = "UNRESOLVED"
+                exit_order_id = None
 
         entry_credit = round(sum(leg.cashflow for leg in opening_legs), 2)
         closing_cashflow = round(sum(leg.cashflow for leg in exit_legs), 2) if exit_legs else None
@@ -349,7 +437,7 @@ def dashboard_trade_details_from_csv(
         details.append(
             DashboardTradeDetail(
                 opened_at=opened_at,
-                closed_at=max((leg.executed_at for leg in exit_legs), default=None),
+                closed_at=max((leg.executed_at for leg in (exit_legs or [])), default=None),
                 symbol=opening_legs[0].underlying,
                 strategy_type=strategy_type,
                 strikes=strikes,
@@ -371,6 +459,29 @@ def dashboard_trade_details_from_csv(
             )
         )
     return sorted(details, key=lambda detail: (detail.opened_at, detail.symbol, detail.strikes))
+
+
+def dashboard_trade_details_from_csv(
+    path: Path,
+    journal_trades: list[JournalTrade],
+    start_date: date,
+) -> list[DashboardTradeDetail]:
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        missing = REQUIRED_CSV_COLUMNS - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"transactions CSV missing columns: {', '.join(sorted(missing))}")
+        legs = [leg for row in reader if (leg := transaction_leg_from_csv_row(row)) is not None]
+    return dashboard_trade_details_from_legs(legs, journal_trades, start_date)
+
+
+def dashboard_trade_details_from_api_records(
+    records: list[dict[str, object]],
+    journal_trades: list[JournalTrade],
+    start_date: date,
+) -> list[DashboardTradeDetail]:
+    legs = [leg for record in records if (leg := transaction_leg_from_api_record(record)) is not None]
+    return dashboard_trade_details_from_legs(legs, journal_trades, start_date)
 
 
 def write_dashboard_trade_detail_cache(path: Path, details: list[DashboardTradeDetail], start_date: date) -> None:

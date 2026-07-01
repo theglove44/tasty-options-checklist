@@ -73,6 +73,7 @@ from tasty.history_normalization import (
 from tasty.dashboard_transactions import (
     DashboardTradeDetail,
     DashboardTransactionLeg,
+    dashboard_trade_details_from_api_records,
     dashboard_trade_details_from_csv,
     format_strike,
     load_dashboard_trade_detail_cache,
@@ -6142,6 +6143,25 @@ async def reconcile_missing_journal_trades(
     return reconciled, unknown
 
 
+async def refresh_dashboard_transaction_cache_from_api(
+    session: Any,
+    account: Any,
+    cache_path: Path,
+    start_date: date,
+    end_date: date,
+    journal_trades: list[JournalTrade],
+) -> int:
+    records = await fetch_account_history(session, account, start_date, end_date, None)
+    details = dashboard_trade_details_from_api_records(records, journal_trades, start_date)
+    cached_start, cached_details = load_dashboard_trade_detail_cache(cache_path)
+    if cached_start == start_date and len(details) < len(cached_details):
+        raise ValueError(
+            f"API refresh matched {len(details)} details, fewer than the existing {len(cached_details)}"
+        )
+    write_dashboard_trade_detail_cache(cache_path, details, start_date)
+    return len(details)
+
+
 async def sync_journal(args: argparse.Namespace) -> None:
     debug_fills = bool(getattr(args, "debug", False) or getattr(args, "debug_fills", False))
     debug_adjustments = bool(getattr(args, "debug_adjustments", False))
@@ -6218,12 +6238,35 @@ async def sync_journal(args: argparse.Namespace) -> None:
             session, account, source_account, index_history_days, debug_fills
         )
     dashboard_status: str | None = None
+    dashboard_transaction_status: str | None = None
+    cache_value = getattr(args, "dashboard_transactions_cache", None)
+    transaction_cache = Path(cache_value) if cache_value else None
     if bool(getattr(args, "no_dashboard", False)):
         dashboard_status = "0DTE dashboard update disabled"
     elif getattr(args, "dashboard_output", None):
+        if transaction_cache and not bool(getattr(args, "no_dashboard_transactions_api", False)):
+            requested_start = getattr(args, "dashboard_transactions_start", None)
+            cached_start, _ = load_dashboard_trade_detail_cache(transaction_cache)
+            transaction_start = requested_start or cached_start or today.replace(month=1, day=1)
+            dashboard_trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+            if source_account:
+                dashboard_trades = [
+                    trade for trade in dashboard_trades if trade.source_account in {None, source_account}
+                ]
+            try:
+                detail_count = await refresh_dashboard_transaction_cache_from_api(
+                    session,
+                    account,
+                    transaction_cache,
+                    transaction_start,
+                    today,
+                    dashboard_trades,
+                )
+                dashboard_transaction_status = f"Dashboard transaction details refreshed {detail_count} from API"
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
+                dashboard_transaction_status = f"Dashboard transaction API refresh failed {error}; existing cache preserved"
         try:
-            cache_value = getattr(args, "dashboard_transactions_cache", None)
-            transaction_cache = Path(cache_value) if cache_value else None
             dashboard_path = write_index_zero_dte_dashboard(Path(args.dashboard_output), transaction_cache).resolve()
             dashboard_status = f"0DTE dashboard updated {dashboard_path}"
         except Exception as exc:
@@ -6241,6 +6284,7 @@ async def sync_journal(args: argparse.Namespace) -> None:
         f"closed unknown still unknown {repair_unknown}",
         f"Index 0DTE history backfilled {index_history_imported}",
         f"Index 0DTE history skipped {index_history_skipped}",
+        *([dashboard_transaction_status] if dashboard_transaction_status else []),
         *([dashboard_status] if dashboard_status else []),
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
@@ -6671,6 +6715,7 @@ def dashboard_detail_action_label(action: str) -> str:
         "SELL_TO_CLOSE": "Sell to close",
         "CASH_SETTLED_ASSIGNMENT": "Cash assignment",
         "CASH_SETTLED_EXERCISE": "Cash exercise",
+        "EXPIRATION": "Expired",
     }.get(action, action.replace("_", " ").title())
 
 
@@ -6682,6 +6727,7 @@ def dashboard_detail_leg_sort_key(leg: DashboardTransactionLeg) -> tuple[int, fl
         "SELL_TO_CLOSE": 1,
         "CASH_SETTLED_ASSIGNMENT": 0,
         "CASH_SETTLED_EXERCISE": 1,
+        "EXPIRATION": 1,
     }
     return priority.get(leg.action, 9), leg.strike
 
@@ -8922,7 +8968,17 @@ More detail:
     sync_p.add_argument(
         "--dashboard-transactions-cache",
         default=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
-        help="Local cached transaction details included when the persistent dashboard is regenerated.",
+        help="Local transaction-detail cache refreshed from the tastytrade API and included in the dashboard.",
+    )
+    sync_p.add_argument(
+        "--dashboard-transactions-start",
+        type=parse_cli_date,
+        help="Earliest API transaction date for dashboard details. Defaults to the cached start date, then current year start.",
+    )
+    sync_p.add_argument(
+        "--no-dashboard-transactions-api",
+        action="store_true",
+        help="Regenerate the dashboard from the existing transaction cache without refreshing it from the API.",
     )
 
     history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")

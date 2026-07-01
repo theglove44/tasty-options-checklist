@@ -6,10 +6,16 @@ from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
 from journal import db as journal_db
 from journal.models import JournalTrade
 from journal.stats import group_stats, premium_capture, return_on_debit, stat_block
-from tasty.dashboard_transactions import dashboard_trade_details_from_csv, load_dashboard_trade_detail_cache
+from tasty.dashboard_transactions import (
+    dashboard_trade_details_from_api_records,
+    dashboard_trade_details_from_csv,
+    load_dashboard_trade_detail_cache,
+)
 from tasty.watchlists import resolve_symbols
 import tasty_checklist as checklist_module
 
@@ -2266,6 +2272,83 @@ def write_sample_cash_settlement_csv(path):
         writer.writerows([*rows, assignment, exercise])
 
 
+def sample_dashboard_api_record(
+    timestamp,
+    action,
+    strike,
+    price,
+    value,
+    net_value,
+    order_id,
+    *,
+    subtype=None,
+    underlying="SPX",
+    option_code="P",
+    expiration_code="260610",
+):
+    root = f"{underlying}W"
+    return {
+        "raw": {
+            "executed-at": timestamp,
+            "transaction-type": "Trade",
+            "transaction-sub-type": subtype or action,
+            "action": action,
+            "symbol": f"{root}  {expiration_code}{option_code}{int(strike * 1000):08d}",
+            "underlying-symbol": underlying,
+            "quantity": "1",
+            "price": str(price),
+            "value": str(value),
+            "net-value": str(net_value),
+            "commission": "-1" if action.endswith("Open") else "0",
+            "regulatory-fees": "0",
+            "clearing-fees": "-0.5",
+            "proprietary-index-option-fees": "0",
+            "order-id": str(order_id) if order_id is not None else None,
+        }
+    }
+
+
+def sample_dashboard_api_records():
+    return [
+        sample_dashboard_api_record("2026-06-10T13:00:00+00:00", "Sell to Open", 500, 1.5, 150, 148.5, "OPEN-API"),
+        sample_dashboard_api_record("2026-06-10T13:00:00+00:00", "Buy to Open", 495, 0.5, -50, -51.5, "OPEN-API"),
+        sample_dashboard_api_record("2026-06-10T14:00:00+00:00", "Buy to Close", 500, 0.7, -70, -70.5, "CLOSE-API"),
+        sample_dashboard_api_record("2026-06-10T14:00:00+00:00", "Sell to Close", 495, 0.2, 20, 19.5, "CLOSE-API"),
+    ]
+
+
+def sample_dashboard_api_cash_settlement_records():
+    common = {"underlying": "RUT", "option_code": "C", "expiration_code": "260622"}
+    records = [
+        sample_dashboard_api_record("2026-06-22T14:43:59+00:00", "Sell to Open", 3000, 4.55, 455, 453.7, "OPEN-RUT", **common),
+        sample_dashboard_api_record("2026-06-22T14:43:59+00:00", "Buy to Open", 3005, 3.0, -300, -301.3, "OPEN-RUT", **common),
+        sample_dashboard_api_record(
+            "2026-06-22T20:00:00+00:00",
+            "Sell to Close",
+            3005,
+            0,
+            0,
+            0,
+            None,
+            subtype="Expiration",
+            **common,
+        ),
+        sample_dashboard_api_record(
+            "2026-06-22T21:00:00+00:00",
+            "",
+            3000,
+            3000,
+            -440,
+            -445,
+            None,
+            subtype="Cash Settled Assignment",
+            **common,
+        ),
+    ]
+    records[-1]["raw"]["clearing-fees"] = "-5"
+    return records
+
+
 def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
     trades = [
         sample_spx_0dte_trade("T1", "2026-06-01T14:31:00+00:00", 120.0),
@@ -2405,6 +2488,104 @@ def test_dashboard_transaction_details_tally_cash_settlement_on_broker_net_basis
     assert detail.exit_source == "CASH_SETTLEMENT"
 
 
+def test_dashboard_transaction_details_build_from_api_history_records():
+    trade = sample_spx_0dte_trade("API-MATCH", "2026-06-10", 50.0)
+
+    details = dashboard_trade_details_from_api_records(
+        sample_dashboard_api_records(),
+        [trade],
+        date(2026, 6, 9),
+    )
+
+    assert len(details) == 1
+    detail = details[0]
+    assert detail.opened_at == "2026-06-10T14:00:00+01:00"
+    assert detail.closed_at == "2026-06-10T15:00:00+01:00"
+    assert detail.entry_order_id == "OPEN-API"
+    assert detail.exit_order_id == "CLOSE-API"
+    assert detail.entry_credit == 100.0
+    assert detail.exit_cost == 50.0
+    assert detail.gross_pnl == 50.0
+    assert detail.net_pnl == 46.0
+    assert detail.match_status == "MATCH"
+
+
+def test_dashboard_transaction_details_keep_api_opening_without_exit_as_unresolved():
+    trade = sample_spx_0dte_trade("API-OPEN", "2026-06-10", None)
+
+    details = dashboard_trade_details_from_api_records(
+        sample_dashboard_api_records()[:2],
+        [trade],
+        date(2026, 6, 9),
+    )
+
+    assert len(details) == 1
+    assert details[0].closed_at is None
+    assert details[0].exit_legs == ()
+    assert details[0].exit_source == "UNRESOLVED"
+    assert details[0].match_status == "UNRESOLVED"
+
+
+def test_dashboard_transaction_details_match_api_cash_assignment_with_expired_long_leg():
+    trade = replace(
+        sample_spx_0dte_trade(
+            "RUT-CASH",
+            "2026-06-22",
+            -290.0,
+            symbol="RUT",
+            strategy="call-credit-spread",
+        ),
+        strikes="3000/3005C",
+    )
+
+    details = dashboard_trade_details_from_api_records(
+        sample_dashboard_api_cash_settlement_records(),
+        [trade],
+        date(2026, 6, 9),
+    )
+
+    assert len(details) == 1
+    detail = details[0]
+    assert detail.exit_source == "CASH_SETTLEMENT"
+    assert {leg.action for leg in detail.exit_legs} == {"CASH_SETTLED_ASSIGNMENT", "EXPIRATION"}
+    assert next(leg for leg in detail.exit_legs if leg.action == "EXPIRATION").price == 0.0
+    assert detail.entry_credit == 155.0
+    assert detail.exit_cost == 440.0
+    assert detail.gross_pnl == -285.0
+    assert detail.dashboard_basis_pnl == -290.0
+    assert detail.dashboard_pnl == -290.0
+    assert detail.match_status == "MATCH"
+
+
+def test_dashboard_api_refresh_preserves_larger_existing_cache(monkeypatch, tmp_path):
+    cache = tmp_path / "details.json"
+    start = date(2026, 6, 9)
+    trade = sample_spx_0dte_trade("API-MATCH", "2026-06-10", 50.0)
+    existing = dashboard_trade_details_from_api_records(sample_dashboard_api_records(), [trade], start)
+    checklist_module.write_dashboard_trade_detail_cache(cache, existing, start)
+
+    async def empty_history(session, account, start_date, end_date, limit):
+        return []
+
+    monkeypatch.setattr(checklist_module, "fetch_account_history", empty_history)
+    with pytest.raises(ValueError, match="fewer than the existing"):
+        asyncio.run(
+            checklist_module.refresh_dashboard_transaction_cache_from_api(
+                object(),
+                object(),
+                cache,
+                start,
+                date(2026, 7, 1),
+                [trade],
+            )
+        )
+
+    cached_start, cached = load_dashboard_trade_detail_cache(cache)
+    assert cached_start == start
+    assert len(cached) == 1
+    assert cached[0].match_status == "MATCH"
+
+
 def test_sync_journal_updates_persistent_index_zero_dte_dashboard(monkeypatch, tmp_path, capsys):
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "index-0dte-dashboard.html"
@@ -2442,6 +2623,45 @@ def test_sync_journal_updates_persistent_index_zero_dte_dashboard(monkeypatch, t
     assert "0DTE dashboard updated" in capsys.readouterr().out
 
 
+def test_sync_journal_refreshes_dashboard_transaction_cache_from_api(monkeypatch, tmp_path, capsys):
+    db_path = tmp_path / "journal.sqlite3"
+    output = tmp_path / "index-0dte-dashboard.html"
+    cache = tmp_path / "index-0dte-transactions.json"
+    calls = []
+    install_sync_journal_fakes(monkeypatch, [], db_path, [])
+
+    async def fake_refresh(session, account, cache_path, start_date, end_date, journal_trades):
+        calls.append((cache_path, start_date, end_date, journal_trades))
+        return 18
+
+    monkeypatch.setattr(checklist_module, "refresh_dashboard_transaction_cache_from_api", fake_refresh)
+    asyncio.run(
+        sync_journal(
+            SimpleNamespace(
+                account=None,
+                quote_timeout=0,
+                debug=False,
+                debug_fills=False,
+                debug_adjustments=False,
+                index_0dte_backfill_days=0,
+                dashboard_output=str(output),
+                dashboard_transactions_cache=str(cache),
+                dashboard_transactions_start=date(2026, 6, 9),
+                no_dashboard_transactions_api=False,
+                no_dashboard=False,
+            )
+        )
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0] == cache
+    assert calls[0][1] == date(2026, 6, 9)
+    assert calls[0][2] == date.today()
+    output_text = capsys.readouterr().out
+    assert "Dashboard transaction details refreshed 18 from API" in output_text
+    assert "0DTE dashboard updated" in output_text
+
+
 def test_zero_dte_dashboard_parser_defaults_to_index_view():
     args = build_parser().parse_args(["spx-0dte-dashboard"])
 
@@ -2472,6 +2692,8 @@ def test_sync_journal_parser_updates_dashboard_by_default():
 
     assert args.dashboard_output == "index-0dte-dashboard.html"
     assert args.dashboard_transactions_cache == "index-0dte-transactions.json"
+    assert args.dashboard_transactions_start is None
+    assert args.no_dashboard_transactions_api is False
     assert args.no_dashboard is False
 
 
