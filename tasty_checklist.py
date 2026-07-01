@@ -6620,9 +6620,12 @@ def zero_dte_display_symbol(symbol: str) -> str:
 
 def render_zero_dte_trade(trade: JournalTrade) -> str:
     pnl = format_money(trade.realised_pnl)
-    label = f"{pnl} - {zero_dte_display_symbol(trade.symbol)}"
+    symbol = zero_dte_display_symbol(trade.symbol)
+    label = f"{pnl} - {symbol}"
+    pnl_value = "" if trade.realised_pnl is None else f"{float(trade.realised_pnl):.2f}"
+    known = str(trade.realised_pnl is not None).lower()
     return (
-        "<li>"
+        f"<li class=\"trade-result\" data-symbol=\"{html.escape(symbol)}\" data-pnl=\"{pnl_value}\" data-known=\"{known}\">"
         f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(label)}</em>"
         "</li>"
     )
@@ -6635,13 +6638,14 @@ def render_zero_dte_day(day: ZeroDteCalendarDay) -> str:
     if day.in_month and day.trade_count:
         classes.append("active")
     trade_items = "".join(render_zero_dte_trade(trade) for trade in day.trades)
-    unknown = f"<span class=\"unknown-note\">{day.unknown_pnl_count} unresolved</span>" if day.unknown_pnl_count else ""
+    unknown_hidden = "" if day.unknown_pnl_count else " hidden"
+    unknown = f"<span class=\"unknown-note\" data-day-unresolved{unknown_hidden}>{day.unknown_pnl_count} unresolved</span>"
     pnl_text = html.escape(format_money(day.realised_pnl)) if day.in_month else "&nbsp;"
     return (
-        f"<section class=\"{' '.join(classes)}\">"
-        f"<header><span>{day.day.day}</span><strong class=\"{pnl_class(day.realised_pnl)}\">{pnl_text}</strong></header>"
+        f"<section class=\"{' '.join(classes)}\" data-dashboard-day>"
+        f"<header><span>{day.day.day}</span><strong data-day-net class=\"{pnl_class(day.realised_pnl)}\">{pnl_text}</strong></header>"
         f"<ul>{trade_items}</ul>"
-        f"<footer>{day.trade_count} trade{'s' if day.trade_count != 1 else ''}{unknown}</footer>"
+        f"<footer><span data-day-count>{day.trade_count} trade{'s' if day.trade_count != 1 else ''}</span>{unknown}</footer>"
         "</section>"
     )
 
@@ -6655,13 +6659,14 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
         total = zero_dte_week_total(week)
         trades = sum(day.trade_count for day in week if day.in_month)
         unknown = sum(day.unknown_pnl_count for day in week if day.in_month)
-        unresolved = f"<span>{unknown} unresolved</span>" if unknown else ""
+        unresolved_hidden = "" if unknown else " hidden"
         week_rows.append(
             "<div class=\"week-row\">"
             f"{day_cells}"
             "<aside class=\"week-total\">"
-            f"<span>Week Net</span><strong class=\"{pnl_class(total)}\">{html.escape(format_money(total))}</strong>"
-            f"<small>{trades} trade{'s' if trades != 1 else ''}</small>{unresolved}"
+            f"<span>Week Net</span><strong data-week-net class=\"{pnl_class(total)}\">{html.escape(format_money(total))}</strong>"
+            f"<small data-week-count>{trades} trade{'s' if trades != 1 else ''}</small>"
+            f"<span data-week-unresolved{unresolved_hidden}>{unknown} unresolved</span>"
             "</aside>"
             "</div>"
         )
@@ -6715,6 +6720,34 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       margin-top: 6px;
       color: var(--muted);
       font-size: .95rem;
+    }}
+    .filter-bar {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 8px;
+    }}
+    .filter-bar button {{
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font: inherit;
+      font-size: .85rem;
+      font-weight: 700;
+      cursor: pointer;
+    }}
+    .filter-bar button[aria-pressed="true"] {{
+      background: var(--accent);
+      color: #fff;
+    }}
+    .filter-bar button:focus-visible {{
+      outline: 3px solid color-mix(in srgb, var(--accent) 35%, transparent);
+      outline-offset: 1px;
     }}
     .summary {{
       display: grid;
@@ -6840,9 +6873,11 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       color: var(--warn);
       margin-top: 2px;
     }}
+    [hidden] {{ display: none !important; }}
     @media (max-width: 720px) {{
       main {{ width: calc(100vw - 20px); padding-top: 14px; }}
       .topbar {{ display: block; }}
+      .filter-bar {{ margin-top: 14px; width: fit-content; }}
       .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     }}
   </style>
@@ -6854,12 +6889,17 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
         <h1>{html.escape(dashboard.symbol)} 0DTE Dashboard</h1>
         <div class="subtitle">{html.escape(month_label)} · two-leg vertical credit spreads · realised P/L by trade-open date · generated {html.escape(generated_at)}</div>
       </div>
+      <div class="filter-bar" role="group" aria-label="Filter trades by index">
+        <button type="button" data-dashboard-filter="ALL" aria-pressed="true">All qualifying</button>
+        <button type="button" data-dashboard-filter="SPX" aria-pressed="false">SPX</button>
+        <button type="button" data-dashboard-filter="RUT" aria-pressed="false">RUT</button>
+      </div>
     </div>
     <section class="summary">
-      <div class="metric"><span>Month Net</span><strong class="{pnl_class(dashboard.realised_pnl)}">{html.escape(format_money(dashboard.realised_pnl))}</strong></div>
-      <div class="metric"><span>Total Trades</span><strong>{dashboard.trade_count}</strong></div>
-      <div class="metric"><span>Known P/L Trades</span><strong>{dashboard.known_trade_count}</strong></div>
-      <div class="metric"><span>Unresolved P/L</span><strong class="unknown">{dashboard.unknown_pnl_count}</strong></div>
+      <div class="metric"><span>Month Net</span><strong data-month-net class="{pnl_class(dashboard.realised_pnl)}">{html.escape(format_money(dashboard.realised_pnl))}</strong></div>
+      <div class="metric"><span>Total Trades</span><strong data-month-count>{dashboard.trade_count}</strong></div>
+      <div class="metric"><span>Known P/L Trades</span><strong data-month-known>{dashboard.known_trade_count}</strong></div>
+      <div class="metric"><span>Unresolved P/L</span><strong data-month-unresolved class="unknown">{dashboard.unknown_pnl_count}</strong></div>
     </section>
     <section class="calendar-wrap">
       <div class="calendar">
@@ -6868,6 +6908,82 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       </div>
     </section>
   </main>
+  <script>
+    (() => {{
+      const storageKey = "index-0dte-dashboard-symbol-filter";
+      const allowedFilters = new Set(["ALL", "SPX", "RUT"]);
+      const moneyFormatter = new Intl.NumberFormat("en-US", {{ maximumFractionDigits: 0 }});
+
+      const formatMoney = (value) => (value >= 0 ? "+$" : "-$") + moneyFormatter.format(Math.abs(value));
+      const pnlClass = (value) => value > 0 ? "profit" : value < 0 ? "loss" : "flat";
+      const setPnl = (element, value) => {{
+        element.textContent = formatMoney(value);
+        element.classList.remove("profit", "loss", "flat", "unknown");
+        element.classList.add(pnlClass(value));
+      }};
+      const visibleTrades = (container) => Array.from(container.querySelectorAll(".trade-result:not([hidden])"));
+      const knownTrades = (trades) => trades.filter((trade) => trade.dataset.known === "true");
+      const realisedPnl = (trades) => knownTrades(trades).reduce((total, trade) => total + Number(trade.dataset.pnl), 0);
+      const unresolvedCount = (trades) => trades.length - knownTrades(trades).length;
+      const tradeCountLabel = (count) => count + " trade" + (count === 1 ? "" : "s");
+
+      const updateDay = (day) => {{
+        if (day.classList.contains("outside")) return;
+        const trades = visibleTrades(day);
+        setPnl(day.querySelector("[data-day-net]"), realisedPnl(trades));
+        day.querySelector("[data-day-count]").textContent = tradeCountLabel(trades.length);
+        const unresolved = unresolvedCount(trades);
+        const unresolvedElement = day.querySelector("[data-day-unresolved]");
+        unresolvedElement.textContent = unresolved + " unresolved";
+        unresolvedElement.hidden = unresolved === 0;
+        day.classList.toggle("active", trades.length > 0);
+      }};
+
+      const updateWeek = (week) => {{
+        const trades = visibleTrades(week);
+        setPnl(week.querySelector("[data-week-net]"), realisedPnl(trades));
+        week.querySelector("[data-week-count]").textContent = tradeCountLabel(trades.length);
+        const unresolved = unresolvedCount(trades);
+        const unresolvedElement = week.querySelector("[data-week-unresolved]");
+        unresolvedElement.textContent = unresolved + " unresolved";
+        unresolvedElement.hidden = unresolved === 0;
+      }};
+
+      const updateMonth = () => {{
+        const trades = visibleTrades(document);
+        setPnl(document.querySelector("[data-month-net]"), realisedPnl(trades));
+        document.querySelector("[data-month-count]").textContent = trades.length;
+        document.querySelector("[data-month-known]").textContent = knownTrades(trades).length;
+        document.querySelector("[data-month-unresolved]").textContent = unresolvedCount(trades);
+      }};
+
+      const rememberFilter = (filter) => {{
+        try {{ window.localStorage.setItem(storageKey, filter); }} catch (error) {{ /* local file storage may be unavailable */ }}
+      }};
+      const storedFilter = () => {{
+        try {{ return window.localStorage.getItem(storageKey); }} catch (error) {{ return null; }}
+      }};
+
+      const applySymbolFilter = (filter, remember = true) => {{
+        const selected = allowedFilters.has(filter) ? filter : "ALL";
+        document.querySelectorAll(".trade-result").forEach((trade) => {{
+          trade.hidden = selected !== "ALL" && trade.dataset.symbol !== selected;
+        }});
+        document.querySelectorAll("[data-dashboard-day]").forEach(updateDay);
+        document.querySelectorAll(".week-row").forEach(updateWeek);
+        updateMonth();
+        document.querySelectorAll("[data-dashboard-filter]").forEach((button) => {{
+          button.setAttribute("aria-pressed", String(button.dataset.dashboardFilter === selected));
+        }});
+        if (remember) rememberFilter(selected);
+      }};
+
+      document.querySelectorAll("[data-dashboard-filter]").forEach((button) => {{
+        button.addEventListener("click", () => applySymbolFilter(button.dataset.dashboardFilter));
+      }});
+      applySymbolFilter(storedFilter() || "ALL", false);
+    }})();
+  </script>
 </body>
 </html>
 """

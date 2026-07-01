@@ -59,6 +59,7 @@ Do not describe planned or desired behavior as current behavior.
 - `history-journal-apply` labels dry-run, confirmed, and refused outcomes explicitly. Dry runs confirm that no journal rows or trade events changed; confirmed applies report one journal row changed and zero trade events changed.
 - `spx-0dte-dashboard` writes a browser-viewable month calendar where each day shows compact per-trade P/L values with index labels, the day net realised P/L, and a final weekly total box for each week row.
 - The default index dashboard includes only clean two-leg `put-credit-spread` and `call-credit-spread` journal rows for `SPX`/`SPXW` and `RUT`/`RUTW`; complex structures such as iron flies are excluded.
+- The index dashboard has `All qualifying`, `SPX`, and `RUT` browser filters. Selecting one recalculates the visible daily, weekly, and monthly P/L and trade counts, and the selection persists across the dashboard's automatic refresh.
 - Generated dashboard HTML refreshes every 30 seconds so the persistent file can stay open in a browser while later syncs rewrite it.
 - Dashboard totals do not include trades with unknown realised P/L; those trades stay visible as unresolved entries.
 

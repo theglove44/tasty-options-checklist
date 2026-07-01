@@ -82,6 +82,7 @@ Do not describe planned or desired behavior as current behavior.
 - The dashboard's default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index.
 - The generated dashboard HTML includes a 30-second browser refresh so an open persistent file reloads after later syncs update it.
 - Dashboard inclusion requires an SPX/SPXW or RUT/RUTW zero-DTE journal row classified as a `put-credit-spread` or `call-credit-spread` with exactly two recorded legs. Iron flies, iron condors, other strategies, and rows without a clean two-leg structure are excluded.
+- Dashboard viewers can filter qualifying rows to all indexes, SPX only, or RUT only; daily, weekly, and monthly trade counts and realised-P/L totals are recalculated from the visible rows.
 - Dashboard day cells show compact per-trade P/L values with the normalized index label only, while daily, weekly, and monthly totals sum only known `realised_pnl` values; trades with unknown P/L remain visible as unresolved rows.
 - `history-import` stores raw tastytrade account-history payloads without writing to `trades` or `trade_events`.
 - `history-normalize` reads RAW account-history rows and writes one audit candidate row per raw row to `normalized_history_fills`, marking futures options as `UNSUPPORTED_INSTRUMENT` and money movements as `NON_TRADE`.

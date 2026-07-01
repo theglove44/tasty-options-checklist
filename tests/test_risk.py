@@ -2229,6 +2229,12 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert written == output
     assert "INDEX 0DTE Dashboard" in html
     assert '<meta http-equiv="refresh" content="30">' in html
+    assert 'data-dashboard-filter="ALL"' in html
+    assert 'data-dashboard-filter="SPX"' in html
+    assert 'data-dashboard-filter="RUT"' in html
+    assert 'data-symbol="SPX" data-pnl="75.00" data-known="true"' in html
+    assert 'data-symbol="RUT" data-pnl="70.00" data-known="true"' in html
+    assert "applySymbolFilter" in html
     assert "+$75 - SPX" in html
     assert "+$70 - RUT" in html
     assert "UNKNOWN - SPX" in html
