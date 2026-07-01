@@ -2319,7 +2319,7 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
 
     html = written.read_text(encoding="utf-8")
     assert written == output
-    assert "INDEX 0DTE Dashboard" in html
+    assert "Anti-Vestor Premium Popper Trades" in html
     assert '<meta http-equiv="refresh" content="30">' in html
     assert 'data-dashboard-filter="ALL"' in html
     assert 'data-dashboard-filter="SPX"' in html

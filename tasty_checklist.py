@@ -87,6 +87,7 @@ DB_PATH = Path("trades.sqlite3")
 DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
 DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
 DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH = Path("index-0dte-transactions.json")
+INDEX_0DTE_DASHBOARD_TITLE = "Anti-Vestor Premium Popper Trades"
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 CONTRACT_MULTIPLIER = 100
@@ -6798,7 +6799,7 @@ def render_zero_dte_dashboard_html(
   <meta charset="utf-8">
   <meta http-equiv="refresh" content="{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(dashboard.symbol)} 0DTE Dashboard - {html.escape(month_label)}</title>
+  <title>{html.escape(INDEX_0DTE_DASHBOARD_TITLE)} - {html.escape(month_label)}</title>
   <style>
     :root {{
       --bg: #f6f4ef;
@@ -7107,7 +7108,7 @@ def render_zero_dte_dashboard_html(
   <main>
     <div class="topbar">
       <div>
-        <h1>{html.escape(dashboard.symbol)} 0DTE Dashboard</h1>
+        <h1>{html.escape(INDEX_0DTE_DASHBOARD_TITLE)}</h1>
         <div class="subtitle">{html.escape(month_label)} · two-leg vertical credit spreads · realised P/L by trade-open date · generated {html.escape(generated_at)}</div>
       </div>
       <div class="filter-bar" role="group" aria-label="Filter trades by index">
@@ -7336,7 +7337,7 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
     path = output.resolve()
     if args.open:
         webbrowser.open(path.as_uri())
-    console.print(Panel(f"Dashboard written to {path}", title=f"{str(args.symbol).upper()} 0DTE Dashboard", border_style="cyan", box=box.ROUNDED))
+    console.print(Panel(f"Dashboard written to {path}", title=INDEX_0DTE_DASHBOARD_TITLE, border_style="cyan", box=box.ROUNDED))
 
 
 def journal_filters(args: argparse.Namespace) -> dict[str, Any]:
