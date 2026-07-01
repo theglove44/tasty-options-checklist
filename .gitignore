@@ -9,5 +9,6 @@ __pycache__/
 spx-0dte-dashboard-*.html
 index-0dte-dashboard-*.html
 index-0dte-dashboard.html
+index-0dte-transactions.json
 *.egg-info/
 .DS_Store

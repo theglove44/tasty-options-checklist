@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from journal import db as journal_db
 from journal.models import JournalTrade
 from journal.stats import group_stats, premium_capture, return_on_debit, stat_block
+from tasty.dashboard_transactions import dashboard_trade_details_from_csv, load_dashboard_trade_detail_cache
 from tasty.watchlists import resolve_symbols
 import tasty_checklist as checklist_module
 
@@ -2174,6 +2176,96 @@ def sample_spx_0dte_trade(
     )
 
 
+def write_sample_dashboard_transactions_csv(path):
+    fieldnames = [
+        "Date", "Type", "Sub Type", "Action", "Symbol", "Instrument Type", "Description", "Value",
+        "Quantity", "Average Price", "Commissions", "Fees", "Multiplier", "Root Symbol",
+        "Underlying Symbol", "Expiration Date", "Strike Price", "Call or Put", "Order #", "Total", "Currency",
+    ]
+
+    def row(timestamp, subtype, action, strike, value, order_id, commissions, fees, total):
+        return {
+            "Date": timestamp,
+            "Type": "Trade",
+            "Sub Type": subtype,
+            "Action": action,
+            "Symbol": f"SPXW  260610P{int(strike * 1000):08d}",
+            "Instrument Type": "Equity Option",
+            "Description": "test transaction",
+            "Value": value,
+            "Quantity": 1,
+            "Average Price": value,
+            "Commissions": commissions,
+            "Fees": fees,
+            "Multiplier": 100,
+            "Root Symbol": "SPXW",
+            "Underlying Symbol": "SPX",
+            "Expiration Date": "6/10/26",
+            "Strike Price": strike,
+            "Call or Put": "PUT",
+            "Order #": order_id,
+            "Total": total,
+            "Currency": "USD",
+        }
+
+    rows = [
+        row("2026-06-10T14:00:00+0100", "Sell to Open", "SELL_TO_OPEN", 500, 150, "OPEN-1", -1, -0.5, 148.5),
+        row("2026-06-10T14:00:00+0100", "Buy to Open", "BUY_TO_OPEN", 495, -50, "OPEN-1", -1, -0.5, -51.5),
+        row("2026-06-10T15:00:00+0100", "Buy to Close", "BUY_TO_CLOSE", 500, -70, "CLOSE-1", 0, -0.5, -70.5),
+        row("2026-06-10T15:00:00+0100", "Sell to Close", "SELL_TO_CLOSE", 495, 20, "CLOSE-1", 0, -0.5, 19.5),
+    ]
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_sample_cash_settlement_csv(path):
+    write_sample_dashboard_transactions_csv(path)
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames
+        rows = list(reader)[:2]
+    for row in rows:
+        row["Date"] = "2026-06-17T15:25:04+0100"
+        row["Expiration Date"] = "6/17/26"
+        row["Order #"] = "OPEN-CASH"
+    rows[0].update({"Strike Price": "500", "Value": "1112", "Commissions": "-1", "Fees": "-0.72", "Total": "1110.28"})
+    rows[1].update({"Strike Price": "495", "Value": "-992", "Commissions": "-1", "Fees": "-0.72", "Total": "-993.72"})
+    assignment = dict(rows[0])
+    assignment.update(
+        {
+            "Date": "2026-06-17T22:00:00+0100",
+            "Type": "Receive Deliver",
+            "Sub Type": "Cash Settled Assignment",
+            "Action": "",
+            "Value": "-800",
+            "Commissions": "--",
+            "Fees": "-5",
+            "Order #": "",
+            "Total": "-805",
+        }
+    )
+    exercise = dict(rows[1])
+    exercise.update(
+        {
+            "Date": "2026-06-17T22:00:00+0100",
+            "Type": "Receive Deliver",
+            "Sub Type": "Cash Settled Exercise",
+            "Action": "",
+            "Value": "300",
+            "Commissions": "--",
+            "Fees": "-5",
+            "Order #": "",
+            "Total": "295",
+        }
+    )
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows([*rows, assignment, exercise])
+
+
 def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
     trades = [
         sample_spx_0dte_trade("T1", "2026-06-01T14:31:00+00:00", 120.0),
@@ -2248,6 +2340,69 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert "-$25" not in html
 
 
+def test_zero_dte_dashboard_adds_matched_transaction_details_tab(tmp_path, monkeypatch):
+    db_path = tmp_path / "journal.sqlite3"
+    output = tmp_path / "dashboard.html"
+    transactions_csv = tmp_path / "transactions.csv"
+    cache = tmp_path / "transactions.json"
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("MATCHED", "2026-06-10", 50.0), db_path)
+    write_sample_dashboard_transactions_csv(transactions_csv)
+
+    written = write_zero_dte_dashboard(
+        SimpleNamespace(
+            month="2026-06",
+            symbol="INDEX",
+            account=None,
+            output=str(output),
+            transactions_csv=str(transactions_csv),
+            transactions_start=date(2026, 6, 9),
+            transactions_cache=str(cache),
+        )
+    )
+
+    html = written.read_text(encoding="utf-8")
+    start, cached = load_dashboard_trade_detail_cache(cache)
+    assert start == date(2026, 6, 9)
+    assert len(cached) == 1
+    assert cached[0].entry_credit == 100.0
+    assert cached[0].exit_cost == 50.0
+    assert cached[0].gross_pnl == 50.0
+    assert cached[0].transaction_costs == 4.0
+    assert cached[0].net_pnl == 46.0
+    assert cached[0].dashboard_basis_pnl == 50.0
+    assert cached[0].dashboard_basis == "GROSS_FILLS"
+    assert cached[0].dashboard_pnl == 50.0
+    assert cached[0].match_status == "MATCH"
+    assert 'data-dashboard-tab="transactions"' in html
+    assert "Sell to open" in html
+    assert "Buy to close" in html
+    assert "OPEN-1" in html
+    assert "CLOSE-1" in html
+    assert "MATCH" in html
+
+
+def test_dashboard_transaction_details_tally_cash_settlement_on_broker_net_basis(tmp_path):
+    transactions_csv = tmp_path / "cash-settlement.csv"
+    write_sample_cash_settlement_csv(transactions_csv)
+    trade = sample_spx_0dte_trade("CASH", "2026-06-17", -390.0)
+
+    details = dashboard_trade_details_from_csv(transactions_csv, [trade], date(2026, 6, 9))
+
+    assert len(details) == 1
+    detail = details[0]
+    assert detail.entry_credit == 120.0
+    assert detail.exit_cost == 500.0
+    assert detail.gross_pnl == -380.0
+    assert detail.transaction_costs == 13.44
+    assert detail.net_pnl == -393.44
+    assert detail.dashboard_basis_pnl == -390.0
+    assert detail.dashboard_basis == "ENTRY_GROSS_PLUS_SETTLEMENT_NET"
+    assert detail.dashboard_pnl == -390.0
+    assert detail.match_status == "MATCH"
+    assert detail.exit_source == "CASH_SETTLEMENT"
+
+
 def test_sync_journal_updates_persistent_index_zero_dte_dashboard(monkeypatch, tmp_path, capsys):
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "index-0dte-dashboard.html"
@@ -2289,12 +2444,32 @@ def test_zero_dte_dashboard_parser_defaults_to_index_view():
     args = build_parser().parse_args(["spx-0dte-dashboard"])
 
     assert args.symbol == "INDEX"
+    assert args.transactions_cache == "index-0dte-transactions.json"
+
+
+def test_zero_dte_dashboard_parser_accepts_transaction_export_options():
+    args = build_parser().parse_args(
+        [
+            "spx-0dte-dashboard",
+            "--transactions-csv",
+            "history.csv",
+            "--transactions-start",
+            "2026-06-09",
+            "--transactions-cache",
+            "details.json",
+        ]
+    )
+
+    assert args.transactions_csv == "history.csv"
+    assert args.transactions_start == date(2026, 6, 9)
+    assert args.transactions_cache == "details.json"
 
 
 def test_sync_journal_parser_updates_dashboard_by_default():
     args = build_parser().parse_args(["sync-journal"])
 
     assert args.dashboard_output == "index-0dte-dashboard.html"
+    assert args.dashboard_transactions_cache == "index-0dte-transactions.json"
     assert args.no_dashboard is False
 
 

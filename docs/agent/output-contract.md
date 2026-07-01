@@ -60,6 +60,8 @@ Do not describe planned or desired behavior as current behavior.
 - `spx-0dte-dashboard` writes a browser-viewable month calendar where each day shows compact per-trade P/L values with index labels, the day net realised P/L, and a final weekly total box for each week row.
 - The default index dashboard includes only clean two-leg `put-credit-spread` and `call-credit-spread` journal rows for `SPX`/`SPXW` and `RUT`/`RUTW`; complex structures such as iron flies are excluded.
 - The index dashboard has `All qualifying`, `SPX`, and `RUT` browser filters. Selecting one recalculates the visible daily, weekly, and monthly P/L and trade counts, and the selection persists across the dashboard's automatic refresh.
+- The dashboard's `Trade details` tab shows matched entry and exit legs, broker order numbers, strategy-level entry credit and exit cost, gross transaction P/L, commissions/fees, net transaction P/L, dashboard-basis P/L, dashboard P/L, and a MATCH/CHECK status.
+- Normal closing orders tally to the dashboard on gross fill cashflows. Cash-settled exits tally on gross opening credit plus broker settlement totals because the journal includes cash-settlement fees in the closing cashflow.
 - Generated dashboard HTML refreshes every 30 seconds so the persistent file can stay open in a browser while later syncs rewrite it.
 - Dashboard totals do not include trades with unknown realised P/L; those trades stay visible as unresolved entries.
 

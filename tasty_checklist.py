@@ -70,6 +70,15 @@ from tasty.history_normalization import (
     UNSUPPORTED_INSTRUMENT,
     normalize_raw_account_transaction,
 )
+from tasty.dashboard_transactions import (
+    DashboardTradeDetail,
+    DashboardTransactionLeg,
+    dashboard_trade_details_from_csv,
+    format_strike,
+    load_dashboard_trade_detail_cache,
+    refresh_dashboard_trade_detail_pnl,
+    write_dashboard_trade_detail_cache,
+)
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
 
@@ -77,6 +86,7 @@ from tasty.watchlists import resolve_symbols
 DB_PATH = Path("trades.sqlite3")
 DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
 DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
+DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH = Path("index-0dte-transactions.json")
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 CONTRACT_MULTIPLIER = 100
@@ -6211,7 +6221,9 @@ async def sync_journal(args: argparse.Namespace) -> None:
         dashboard_status = "0DTE dashboard update disabled"
     elif getattr(args, "dashboard_output", None):
         try:
-            dashboard_path = write_index_zero_dte_dashboard(Path(args.dashboard_output)).resolve()
+            cache_value = getattr(args, "dashboard_transactions_cache", None)
+            transaction_cache = Path(cache_value) if cache_value else None
+            dashboard_path = write_index_zero_dte_dashboard(Path(args.dashboard_output), transaction_cache).resolve()
             dashboard_status = f"0DTE dashboard updated {dashboard_path}"
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
@@ -6650,7 +6662,106 @@ def render_zero_dte_day(day: ZeroDteCalendarDay) -> str:
     )
 
 
-def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
+def dashboard_detail_action_label(action: str) -> str:
+    return {
+        "SELL_TO_OPEN": "Sell to open",
+        "BUY_TO_OPEN": "Buy to open",
+        "BUY_TO_CLOSE": "Buy to close",
+        "SELL_TO_CLOSE": "Sell to close",
+        "CASH_SETTLED_ASSIGNMENT": "Cash assignment",
+        "CASH_SETTLED_EXERCISE": "Cash exercise",
+    }.get(action, action.replace("_", " ").title())
+
+
+def dashboard_detail_leg_sort_key(leg: DashboardTransactionLeg) -> tuple[int, float]:
+    priority = {
+        "SELL_TO_OPEN": 0,
+        "BUY_TO_OPEN": 1,
+        "BUY_TO_CLOSE": 0,
+        "SELL_TO_CLOSE": 1,
+        "CASH_SETTLED_ASSIGNMENT": 0,
+        "CASH_SETTLED_EXERCISE": 1,
+    }
+    return priority.get(leg.action, 9), leg.strike
+
+
+def render_dashboard_detail_legs(legs: tuple[DashboardTransactionLeg, ...]) -> str:
+    if not legs:
+        return '<span class="detail-unresolved">Exit not found in export</span>'
+    rendered: list[str] = []
+    for leg in sorted(legs, key=dashboard_detail_leg_sort_key):
+        option_code = "P" if leg.option_type == "put" else "C"
+        strike = format_strike(leg.strike)
+        action = dashboard_detail_action_label(leg.action)
+        rendered.append(
+            '<span class="detail-leg">'
+            f"<strong>{html.escape(action)}</strong> {leg.quantity} × {html.escape(strike)}{option_code} @ ${leg.price:,.2f}"
+            f"<small>{html.escape(format_money(leg.cashflow))} leg cashflow</small>"
+            "</span>"
+        )
+    return "".join(rendered)
+
+
+def dashboard_detail_price(value: float | None, quantity: int, signed: bool = False) -> str:
+    if value is None:
+        return "UNRESOLVED"
+    per_contract = abs(value) / (max(abs(quantity), 1) * CONTRACT_MULTIPLIER)
+    amount = format_money(abs(value)) if signed else f"${abs(value):,.0f}"
+    return f"{amount} (${per_contract:,.2f})"
+
+
+def render_dashboard_trade_detail(detail: DashboardTradeDetail) -> str:
+    opened_at = datetime.fromisoformat(detail.opened_at)
+    closed_at = datetime.fromisoformat(detail.closed_at) if detail.closed_at else None
+    quantity = detail.entry_legs[0].quantity if detail.entry_legs else 1
+    strategy_label = detail.strategy_type.replace("-", " ").title()
+    if detail.exit_cost is not None:
+        exit_value = dashboard_detail_price(detail.exit_cost, quantity)
+    elif detail.exit_credit is not None:
+        exit_value = f"Credit {dashboard_detail_price(detail.exit_credit, quantity, signed=True)}"
+    else:
+        exit_value = "UNRESOLVED"
+    gross_pnl = format_money(detail.gross_pnl)
+    dashboard_basis_pnl = format_money(detail.dashboard_basis_pnl)
+    dashboard_pnl = format_money(detail.dashboard_pnl)
+    net_pnl = format_money(detail.net_pnl)
+    status_label = {"MATCH": "MATCH", "DIFF": "CHECK", "UNRESOLVED": "UNRESOLVED"}.get(detail.match_status, detail.match_status)
+    exit_time = closed_at.strftime("%H:%M") if closed_at else "Unknown time"
+    exit_order = detail.exit_order_id or "Not found"
+    return (
+        f'<tr class="dashboard-detail" data-detail-symbol="{html.escape(detail.symbol)}">'
+        "<td>"
+        f"<strong>{opened_at:%d %b %Y}</strong><small>{html.escape(detail.symbol)} · {html.escape(strategy_label)}</small>"
+        f"<small>{html.escape(detail.strikes)}</small>"
+        "</td>"
+        "<td>"
+        f"{render_dashboard_detail_legs(detail.entry_legs)}"
+        f"<span class=\"detail-order\">{opened_at:%H:%M} · order {html.escape(detail.entry_order_id)}</span>"
+        "</td>"
+        f"<td class=\"money-cell profit\"><strong>{html.escape(dashboard_detail_price(detail.entry_credit, quantity, signed=True))}</strong></td>"
+        "<td>"
+        f"{render_dashboard_detail_legs(detail.exit_legs)}"
+        f"<span class=\"detail-order\">{exit_time} · {html.escape(detail.exit_source.replace('_', ' ').title())} · {html.escape(exit_order)}</span>"
+        "</td>"
+        f"<td class=\"money-cell\"><strong>{html.escape(exit_value)}</strong></td>"
+        "<td class=\"money-cell\">"
+        f"<strong class=\"{pnl_class(detail.gross_pnl)}\">{html.escape(gross_pnl)}</strong>"
+        f"<small>Costs {html.escape(format_money(-detail.transaction_costs))}</small>"
+        f"<small>Net {html.escape(net_pnl)}</small>"
+        f"<small>Dashboard basis {html.escape(dashboard_basis_pnl)}</small>"
+        "</td>"
+        f"<td class=\"money-cell\"><strong class=\"{pnl_class(detail.dashboard_pnl)}\">{html.escape(dashboard_pnl)}</strong></td>"
+        f"<td><span class=\"detail-status {detail.match_status.lower()}\">{html.escape(status_label)}</span></td>"
+        "</tr>"
+    )
+
+
+def render_zero_dte_dashboard_html(
+    dashboard: ZeroDteCalendar,
+    trade_details: list[DashboardTradeDetail] | None = None,
+    transaction_start: date | None = None,
+) -> str:
+    trade_details = trade_details or []
     month_label = dashboard.month_start.strftime("%B %Y")
     week_headers = "".join(f"<div>{label}</div>" for label in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Net"])
     week_rows: list[str] = []
@@ -6671,6 +6782,8 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
             "</div>"
         )
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    detail_rows = "".join(render_dashboard_trade_detail(detail) for detail in trade_details)
+    detail_start_label = transaction_start.strftime("%d %B %Y") if transaction_start else "the cached start date"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -6748,6 +6861,26 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
     .filter-bar button:focus-visible {{
       outline: 3px solid color-mix(in srgb, var(--accent) 35%, transparent);
       outline-offset: 1px;
+    }}
+    .dashboard-tabs {{
+      display: flex;
+      gap: 4px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--line);
+    }}
+    .dashboard-tabs button {{
+      border: 0;
+      border-bottom: 3px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 10px 14px;
+      font: inherit;
+      font-weight: 750;
+      cursor: pointer;
+    }}
+    .dashboard-tabs button[aria-selected="true"] {{
+      border-bottom-color: var(--accent);
+      color: var(--accent);
     }}
     .summary {{
       display: grid;
@@ -6873,6 +7006,79 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       color: var(--warn);
       margin-top: 2px;
     }}
+    .details-heading {{
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 12px;
+    }}
+    .details-heading h2 {{ margin: 0; }}
+    .details-heading p {{
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: .9rem;
+    }}
+    .details-heading strong {{ color: var(--accent); }}
+    .details-table-wrap {{
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 8px;
+    }}
+    .details-table {{
+      width: 100%;
+      min-width: 1260px;
+      border-collapse: collapse;
+      font-size: .86rem;
+    }}
+    .details-table th {{
+      padding: 10px;
+      background: #ebe7dc;
+      color: #344054;
+      font-size: .72rem;
+      text-align: left;
+      text-transform: uppercase;
+      letter-spacing: .03em;
+    }}
+    .details-table td {{
+      padding: 11px 10px;
+      border-top: 1px solid var(--line);
+      vertical-align: top;
+    }}
+    .details-table td > strong, .details-table td > small {{ display: block; }}
+    .details-table td > small {{ margin-top: 3px; color: var(--muted); }}
+    .detail-leg {{
+      display: block;
+      white-space: nowrap;
+      margin-bottom: 7px;
+    }}
+    .detail-leg small, .detail-order {{
+      display: block;
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: .75rem;
+    }}
+    .detail-order {{ margin-top: 9px; }}
+    .money-cell {{ white-space: nowrap; }}
+    .money-cell strong, .money-cell small {{ display: block; }}
+    .money-cell small {{ margin-top: 4px; color: var(--muted); }}
+    .detail-status {{
+      display: inline-block;
+      border-radius: 999px;
+      padding: 4px 8px;
+      font-size: .7rem;
+      font-weight: 800;
+    }}
+    .detail-status.match {{ background: #dcfae6; color: var(--profit); }}
+    .detail-status.diff {{ background: #fee4e2; color: var(--loss); }}
+    .detail-status.unresolved {{ background: #fef0c7; color: var(--warn); }}
+    .detail-unresolved {{ color: var(--warn); }}
+    .details-empty {{
+      padding: 28px;
+      color: var(--muted);
+      text-align: center;
+    }}
     [hidden] {{ display: none !important; }}
     @media (max-width: 720px) {{
       main {{ width: calc(100vw - 20px); padding-top: 14px; }}
@@ -6895,23 +7101,49 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
         <button type="button" data-dashboard-filter="RUT" aria-pressed="false">RUT</button>
       </div>
     </div>
-    <section class="summary">
-      <div class="metric"><span>Month Net</span><strong data-month-net class="{pnl_class(dashboard.realised_pnl)}">{html.escape(format_money(dashboard.realised_pnl))}</strong></div>
-      <div class="metric"><span>Total Trades</span><strong data-month-count>{dashboard.trade_count}</strong></div>
-      <div class="metric"><span>Known P/L Trades</span><strong data-month-known>{dashboard.known_trade_count}</strong></div>
-      <div class="metric"><span>Unresolved P/L</span><strong data-month-unresolved class="unknown">{dashboard.unknown_pnl_count}</strong></div>
+    <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard views">
+      <button type="button" role="tab" data-dashboard-tab="calendar" aria-selected="true">Calendar</button>
+      <button type="button" role="tab" data-dashboard-tab="transactions" aria-selected="false">Trade details <span data-detail-tab-count>{len(trade_details)}</span></button>
+    </nav>
+    <section data-dashboard-panel="calendar" role="tabpanel">
+      <section class="summary">
+        <div class="metric"><span>Month Net</span><strong data-month-net class="{pnl_class(dashboard.realised_pnl)}">{html.escape(format_money(dashboard.realised_pnl))}</strong></div>
+        <div class="metric"><span>Total Trades</span><strong data-month-count>{dashboard.trade_count}</strong></div>
+        <div class="metric"><span>Known P/L Trades</span><strong data-month-known>{dashboard.known_trade_count}</strong></div>
+        <div class="metric"><span>Unresolved P/L</span><strong data-month-unresolved class="unknown">{dashboard.unknown_pnl_count}</strong></div>
+      </section>
+      <section class="calendar-wrap">
+        <div class="calendar">
+          <div class="weekday-row">{week_headers}</div>
+          {''.join(week_rows)}
+        </div>
+      </section>
     </section>
-    <section class="calendar-wrap">
-      <div class="calendar">
-        <div class="weekday-row">{week_headers}</div>
-        {''.join(week_rows)}
+    <section data-dashboard-panel="transactions" role="tabpanel" hidden>
+      <div class="details-heading">
+        <div>
+          <h2>Trade details</h2>
+          <p>Matched transaction legs from {html.escape(detail_start_label)} onward. Normal exits tally on gross fills; cash settlements use broker settlement totals.</p>
+        </div>
+        <strong><span data-detail-visible-count>{len(trade_details)}</span> matched trades</strong>
+      </div>
+      <div class="details-table-wrap">
+        <table class="details-table">
+          <thead>
+            <tr><th>Trade</th><th>Entry legs</th><th>Entry credit</th><th>Exit legs</th><th>Exit cost</th><th>Transaction P/L</th><th>Dashboard P/L</th><th>Tally</th></tr>
+          </thead>
+          <tbody>{detail_rows}</tbody>
+        </table>
+        <div class="details-empty" data-details-empty{' hidden' if trade_details else ''}>No matching transaction details for this filter.</div>
       </div>
     </section>
   </main>
   <script>
     (() => {{
       const storageKey = "index-0dte-dashboard-symbol-filter";
+      const tabStorageKey = "index-0dte-dashboard-active-tab";
       const allowedFilters = new Set(["ALL", "SPX", "RUT"]);
+      const allowedTabs = new Set(["calendar", "transactions"]);
       const moneyFormatter = new Intl.NumberFormat("en-US", {{ maximumFractionDigits: 0 }});
 
       const formatMoney = (value) => (value >= 0 ? "+$" : "-$") + moneyFormatter.format(Math.abs(value));
@@ -6963,30 +7195,90 @@ def render_zero_dte_dashboard_html(dashboard: ZeroDteCalendar) -> str:
       const storedFilter = () => {{
         try {{ return window.localStorage.getItem(storageKey); }} catch (error) {{ return null; }}
       }};
+      const updateDetailCount = () => {{
+        const visible = document.querySelectorAll(".dashboard-detail:not([hidden])").length;
+        document.querySelector("[data-detail-visible-count]").textContent = visible;
+        document.querySelector("[data-detail-tab-count]").textContent = visible;
+        document.querySelector("[data-details-empty]").hidden = visible !== 0;
+      }};
 
       const applySymbolFilter = (filter, remember = true) => {{
         const selected = allowedFilters.has(filter) ? filter : "ALL";
         document.querySelectorAll(".trade-result").forEach((trade) => {{
           trade.hidden = selected !== "ALL" && trade.dataset.symbol !== selected;
         }});
+        document.querySelectorAll(".dashboard-detail").forEach((detail) => {{
+          detail.hidden = selected !== "ALL" && detail.dataset.detailSymbol !== selected;
+        }});
         document.querySelectorAll("[data-dashboard-day]").forEach(updateDay);
         document.querySelectorAll(".week-row").forEach(updateWeek);
         updateMonth();
+        updateDetailCount();
         document.querySelectorAll("[data-dashboard-filter]").forEach((button) => {{
           button.setAttribute("aria-pressed", String(button.dataset.dashboardFilter === selected));
         }});
         if (remember) rememberFilter(selected);
       }};
 
+      const applyDashboardTab = (tab, remember = true) => {{
+        const selected = allowedTabs.has(tab) ? tab : "calendar";
+        document.querySelectorAll("[data-dashboard-tab]").forEach((button) => {{
+          button.setAttribute("aria-selected", String(button.dataset.dashboardTab === selected));
+        }});
+        document.querySelectorAll("[data-dashboard-panel]").forEach((panel) => {{
+          panel.hidden = panel.dataset.dashboardPanel !== selected;
+        }});
+        if (remember) {{
+          try {{ window.localStorage.setItem(tabStorageKey, selected); }} catch (error) {{ /* local file storage may be unavailable */ }}
+        }}
+      }};
+
       document.querySelectorAll("[data-dashboard-filter]").forEach((button) => {{
         button.addEventListener("click", () => applySymbolFilter(button.dataset.dashboardFilter));
       }});
+      document.querySelectorAll("[data-dashboard-tab]").forEach((button) => {{
+        button.addEventListener("click", () => applyDashboardTab(button.dataset.dashboardTab));
+      }});
       applySymbolFilter(storedFilter() || "ALL", false);
+      let storedTab = null;
+      try {{ storedTab = window.localStorage.getItem(tabStorageKey); }} catch (error) {{ /* local file storage may be unavailable */ }}
+      applyDashboardTab(storedTab || "calendar", false);
     }})();
   </script>
 </body>
 </html>
 """
+
+
+def dashboard_trade_detail_source(
+    args: argparse.Namespace,
+    trades: list[JournalTrade],
+    month_start: date,
+) -> tuple[date | None, list[DashboardTradeDetail]]:
+    cache_value = getattr(args, "transactions_cache", None)
+    cache_path = Path(cache_value) if cache_value else None
+    csv_value = getattr(args, "transactions_csv", None)
+    requested_start = getattr(args, "transactions_start", None)
+    if csv_value:
+        csv_path = Path(csv_value)
+        if not csv_path.exists():
+            raise ValueError(f"transactions CSV not found: {csv_path}")
+        start = requested_start or month_start
+        details = dashboard_trade_details_from_csv(csv_path, trades, start)
+        if cache_path:
+            write_dashboard_trade_detail_cache(cache_path, details, start)
+        return start, details
+    if cache_path:
+        cached_start, details = load_dashboard_trade_detail_cache(cache_path)
+        details = refresh_dashboard_trade_detail_pnl(details, trades)
+        if requested_start:
+            details = [
+                detail
+                for detail in details
+                if datetime.fromisoformat(detail.opened_at).date() >= requested_start
+            ]
+        return requested_start or cached_start, details
+    return requested_start, []
 
 
 def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
@@ -6995,18 +7287,28 @@ def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
     if getattr(args, "account", None):
         trades = [trade for trade in trades if trade.source_account == args.account]
     dashboard = build_zero_dte_calendar(trades, month_start, args.symbol)
+    transaction_start, trade_details = dashboard_trade_detail_source(args, trades, month_start)
+    target_symbols = {zero_dte_display_symbol(symbol) for symbol in zero_dte_symbol_aliases(args.symbol)}
+    trade_details = [detail for detail in trade_details if detail.symbol in target_symbols]
     output = Path(args.output) if args.output else Path(f"{dashboard.symbol.lower()}-0dte-dashboard-{month_start:%Y-%m}.html")
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_zero_dte_dashboard_html(dashboard), encoding="utf-8")
+    output.write_text(render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start), encoding="utf-8")
     return output
 
 
-def write_index_zero_dte_dashboard(output: Path) -> Path:
+def write_index_zero_dte_dashboard(
+    output: Path,
+    transactions_cache: Path | None = DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH,
+) -> Path:
     month_start = date.today().replace(day=1)
     trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     dashboard = build_zero_dte_calendar(trades, month_start, "INDEX")
+    transaction_start, trade_details = (
+        load_dashboard_trade_detail_cache(transactions_cache) if transactions_cache else (None, [])
+    )
+    trade_details = refresh_dashboard_trade_detail_pnl(trade_details, trades)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_zero_dte_dashboard_html(dashboard), encoding="utf-8")
+    output.write_text(render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start), encoding="utf-8")
     return output
 
 
@@ -8601,6 +8903,11 @@ More detail:
         action="store_true",
         help="Do not update the persistent INDEX 0DTE dashboard after syncing.",
     )
+    sync_p.add_argument(
+        "--dashboard-transactions-cache",
+        default=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
+        help="Local cached transaction details included when the persistent dashboard is regenerated.",
+    )
 
     history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
     history_import_p.add_argument("--start-date", type=parse_cli_date, required=True)
@@ -8768,6 +9075,17 @@ More detail:
     dashboard_p.add_argument("--symbol", default="INDEX", help="Symbol set to include. Defaults to INDEX (SPX/SPXW/RUT/RUTW); use SPX or RUT for one index.")
     dashboard_p.add_argument("--account", help="Only include journal rows for this source account.")
     dashboard_p.add_argument("--output", help="HTML output path. Defaults to SYMBOL-0dte-dashboard-YYYY-MM.html.")
+    dashboard_p.add_argument("--transactions-csv", help="Tastytrade transaction-history CSV used to build the Trade details tab.")
+    dashboard_p.add_argument(
+        "--transactions-start",
+        type=parse_cli_date,
+        help="Earliest transaction date to include. Defaults to the rendered month start when importing a CSV.",
+    )
+    dashboard_p.add_argument(
+        "--transactions-cache",
+        default=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
+        help="Ignored local JSON cache used to preserve Trade details across sync-journal dashboard refreshes.",
+    )
     dashboard_p.add_argument("--open", action="store_true", help="Open the generated HTML file in the default browser.")
     return parser
 
