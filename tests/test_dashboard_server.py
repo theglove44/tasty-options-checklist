@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+
+from tasty.dashboard_server import DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER, create_dashboard_server
+
+
+def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
+    dashboard = tmp_path / "dashboard.html"
+    screenshot_dir = tmp_path / "screenshots"
+    dashboard.write_text(
+        f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}"></html>',
+        encoding="utf-8",
+    )
+    server = create_dashboard_server(dashboard, screenshot_dir, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    card_id = "0123456789abcdef"
+    png = b"\x89PNG\r\n\x1a\nexample"
+    try:
+        with urllib.request.urlopen(f"{base_url}/") as response:
+            page = response.read().decode("utf-8")
+        assert server.upload_token in page
+        assert DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER not in page
+
+        request = urllib.request.Request(
+            f"{base_url}/api/trades/{card_id}/screenshot",
+            data=png,
+            method="POST",
+            headers={"Content-Type": "image/png", "X-Dashboard-Token": server.upload_token},
+        )
+        with urllib.request.urlopen(request) as response:
+            payload = json.loads(response.read())
+        assert payload["url"].startswith(f"/trade-images/{card_id}.png?v=")
+        assert (screenshot_dir / f"{card_id}.png").read_bytes() == png
+
+        with urllib.request.urlopen(f"{base_url}/trade-images/{card_id}.png") as response:
+            assert response.headers["Content-Type"] == "image/png"
+            assert response.read() == png
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_dashboard_server_rejects_upload_without_token(tmp_path):
+    dashboard = tmp_path / "dashboard.html"
+    dashboard.write_text("<html></html>", encoding="utf-8")
+    server = create_dashboard_server(dashboard, tmp_path / "screenshots", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{server.server_port}/api/trades/0123456789abcdef/screenshot",
+        data=b"\x89PNG\r\n\x1a\nexample",
+        method="POST",
+        headers={"Content-Type": "image/png"},
+    )
+    try:
+        try:
+            urllib.request.urlopen(request)
+            raise AssertionError("upload unexpectedly succeeded")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+        assert not (tmp_path / "screenshots").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

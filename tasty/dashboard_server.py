@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
+MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
+SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
+
+
+def screenshot_extension(payload: bytes) -> str | None:
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if payload.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if payload.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(payload) >= 12 and payload.startswith(b"RIFF") and payload[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+class DashboardServer(ThreadingHTTPServer):
+    dashboard_path: Path
+    screenshot_dir: Path
+    upload_token: str
+
+
+class DashboardRequestHandler(BaseHTTPRequestHandler):
+    server: DashboardServer
+
+    def send_bytes(self, payload: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_json(self, payload: dict[str, object], status: HTTPStatus = HTTPStatus.OK) -> None:
+        self.send_bytes(json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8", status)
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path in {"/", f"/{self.server.dashboard_path.name}"}:
+            try:
+                content = self.server.dashboard_path.read_text(encoding="utf-8")
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            content = content.replace(DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER, self.server.upload_token)
+            self.send_bytes(content.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        match = re.fullmatch(r"/(?:[^/]+/)*([^/]+)", path)
+        if match and IMAGE_NAME_PATTERN.fullmatch(match.group(1)):
+            image_path = self.server.screenshot_dir / match.group(1)
+            if not image_path.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            content_type = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+            }[image_path.suffix.lower()]
+            self.send_bytes(image_path.read_bytes(), content_type)
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/screenshot", urlparse(self.path).path)
+        if not match:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        supplied_token = self.headers.get("X-Dashboard-Token", "")
+        if not secrets.compare_digest(supplied_token, self.server.upload_token):
+            self.send_json({"error": "Invalid dashboard upload token."}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_length = 0
+        if content_length <= 0 or content_length > MAX_SCREENSHOT_BYTES:
+            self.send_json({"error": "Screenshot must be between 1 byte and 15 MB."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        payload = self.rfile.read(content_length)
+        extension = screenshot_extension(payload)
+        if extension is None:
+            self.send_json({"error": "Use a PNG, JPEG, WebP, or GIF image."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return
+        card_id = match.group(1)
+        self.server.screenshot_dir.mkdir(parents=True, exist_ok=True)
+        for old_extension in SCREENSHOT_EXTENSIONS:
+            old_path = self.server.screenshot_dir / f"{card_id}{old_extension}"
+            if old_path.exists():
+                old_path.unlink()
+        destination = self.server.screenshot_dir / f"{card_id}{extension}"
+        destination.write_bytes(payload)
+        self.send_json({"url": f"/trade-images/{destination.name}?v={destination.stat().st_mtime_ns}"})
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def create_dashboard_server(
+    dashboard_path: Path,
+    screenshot_dir: Path,
+    port: int = 8765,
+) -> DashboardServer:
+    server = DashboardServer(("127.0.0.1", port), DashboardRequestHandler)
+    server.dashboard_path = dashboard_path.resolve()
+    server.screenshot_dir = screenshot_dir.resolve()
+    server.upload_token = secrets.token_urlsafe(32)
+    return server
+
+
+def serve_dashboard(dashboard_path: Path, screenshot_dir: Path, port: int = 8765) -> None:
+    server = create_dashboard_server(dashboard_path, screenshot_dir, port)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

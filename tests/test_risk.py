@@ -2465,6 +2465,30 @@ def test_zero_dte_dashboard_adds_matched_transaction_details_tab(tmp_path, monke
     assert "OPEN-1" in html
     assert "CLOSE-1" in html
     assert "MATCH" in html
+    card_id = checklist_module.dashboard_trade_card_id(cached[0])
+    assert f'data-open-trade-card="{card_id}"' in html
+    assert f'data-trade-card-id="{card_id}"' in html
+    assert "Credit collected" in html
+    assert "Cost to close" in html
+    assert "Trade result" in html
+    assert "Attach screenshot" in html
+
+    screenshot_dir = tmp_path / "screenshots"
+    screenshot_dir.mkdir()
+    (screenshot_dir / f"{card_id}.png").write_bytes(b"\x89PNG\r\n\x1a\nexample")
+    args = SimpleNamespace(
+        month="2026-06",
+        symbol="INDEX",
+        account=None,
+        output=str(output),
+        transactions_csv=None,
+        transactions_start=date(2026, 6, 9),
+        transactions_cache=str(cache),
+        screenshot_dir=str(screenshot_dir),
+    )
+    write_zero_dte_dashboard(args)
+    regenerated = output.read_text(encoding="utf-8")
+    assert f"screenshots/{card_id}.png" in regenerated
 
 
 def test_dashboard_transaction_details_tally_cash_settlement_on_broker_net_basis(tmp_path):
@@ -2667,6 +2691,9 @@ def test_zero_dte_dashboard_parser_defaults_to_index_view():
 
     assert args.symbol == "INDEX"
     assert args.transactions_cache == "index-0dte-transactions.json"
+    assert args.screenshot_dir == "index-0dte-trade-images"
+    assert args.serve is False
+    assert args.port == 8765
 
 
 def test_zero_dte_dashboard_parser_accepts_transaction_export_options():
@@ -2693,6 +2720,7 @@ def test_sync_journal_parser_updates_dashboard_by_default():
     assert args.dashboard_output == "index-0dte-dashboard.html"
     assert args.dashboard_transactions_cache == "index-0dte-transactions.json"
     assert args.dashboard_transactions_start is None
+    assert args.dashboard_screenshot_dir == "index-0dte-trade-images"
     assert args.no_dashboard_transactions_api is False
     assert args.no_dashboard is False
 

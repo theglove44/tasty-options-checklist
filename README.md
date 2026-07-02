@@ -36,7 +36,7 @@ Fill in `.env` with your tastytrade OAuth `client_secret` and personal grant
 .venv/bin/python tasty_checklist.py stats
 .venv/bin/python tasty_checklist.py spx-0dte-add --date 2026-06-10 --strategy call-credit-spread --strikes 6000/6010C --pnl 125
 .venv/bin/python tasty_checklist.py sync-journal --dashboard-output index-0dte-dashboard.html
-.venv/bin/python tasty_checklist.py spx-0dte-dashboard --month 2026-06 --open
+.venv/bin/python tasty_checklist.py spx-0dte-dashboard --month 2026-06 --serve --open
 ```
 
 ## Scanner Behavior
@@ -88,6 +88,13 @@ the day net realised P/L plus compact per-trade P/L values with the index label,
 and the final box in each week row shows that week's net realised P/L. Rows with
 unknown realised P/L stay visible but are not added to daily, weekly, or monthly
 totals.
+
+Run the dashboard with `--serve --open` to attach screenshots. Clicking a
+calendar trade or the `View card` button in Trade details opens a trade card
+with the index, date, entry credit, close cost, result, and screenshot. Images
+are saved locally in the ignored `index-0dte-trade-images/` directory and remain
+linked when `sync-journal` regenerates the dashboard. The upload server binds to
+`127.0.0.1` only; press Ctrl+C in the terminal to stop it.
 
 Use `spx-0dte-add` when a trade needs to be entered manually. It writes an
 SPX-only 0DTE journal row with the trade date as expiration, so it appears on

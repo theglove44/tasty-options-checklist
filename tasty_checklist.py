@@ -73,12 +73,19 @@ from tasty.history_normalization import (
 from tasty.dashboard_transactions import (
     DashboardTradeDetail,
     DashboardTransactionLeg,
+    dashboard_trade_card_id,
     dashboard_trade_details_from_api_records,
     dashboard_trade_details_from_csv,
     format_strike,
+    journal_trade_key,
     load_dashboard_trade_detail_cache,
     refresh_dashboard_trade_detail_pnl,
     write_dashboard_trade_detail_cache,
+)
+from tasty.dashboard_server import (
+    DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER,
+    SCREENSHOT_EXTENSIONS,
+    serve_dashboard,
 )
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
@@ -88,6 +95,7 @@ DB_PATH = Path("trades.sqlite3")
 DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
 DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
 DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH = Path("index-0dte-transactions.json")
+DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = Path("index-0dte-trade-images")
 INDEX_0DTE_DASHBOARD_TITLE = "Anti-Vestor Premium Popper Trades"
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
@@ -6267,7 +6275,12 @@ async def sync_journal(args: argparse.Namespace) -> None:
                 error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
                 dashboard_transaction_status = f"Dashboard transaction API refresh failed {error}; existing cache preserved"
         try:
-            dashboard_path = write_index_zero_dte_dashboard(Path(args.dashboard_output), transaction_cache).resolve()
+            screenshot_dir = Path(
+                getattr(args, "dashboard_screenshot_dir", DEFAULT_INDEX_0DTE_SCREENSHOT_DIR)
+            )
+            dashboard_path = write_index_zero_dte_dashboard(
+                Path(args.dashboard_output), transaction_cache, screenshot_dir
+            ).resolve()
             dashboard_status = f"0DTE dashboard updated {dashboard_path}"
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
@@ -6675,26 +6688,33 @@ def zero_dte_display_symbol(symbol: str) -> str:
     return target
 
 
-def render_zero_dte_trade(trade: JournalTrade) -> str:
+def render_zero_dte_trade(trade: JournalTrade, card_id: str | None = None) -> str:
     pnl = format_money(trade.realised_pnl)
     symbol = zero_dte_display_symbol(trade.symbol)
     label = f"{pnl} - {symbol}"
     pnl_value = "" if trade.realised_pnl is None else f"{float(trade.realised_pnl):.2f}"
     known = str(trade.realised_pnl is not None).lower()
+    content = f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(label)}</em>"
+    if card_id:
+        content = (
+            f'<button type="button" class="trade-card-link" data-open-trade-card="{html.escape(card_id)}" '
+            f'aria-label="Open trade card for {html.escape(label)}">{content}</button>'
+        )
     return (
         f"<li class=\"trade-result\" data-symbol=\"{html.escape(symbol)}\" data-pnl=\"{pnl_value}\" data-known=\"{known}\">"
-        f"<em class=\"{pnl_class(trade.realised_pnl)}\">{html.escape(label)}</em>"
+        f"{content}"
         "</li>"
     )
 
 
-def render_zero_dte_day(day: ZeroDteCalendarDay) -> str:
+def render_zero_dte_day(day: ZeroDteCalendarDay, trade_card_links: dict[str, str] | None = None) -> str:
     classes = ["day"]
     if not day.in_month:
         classes.append("outside")
     if day.in_month and day.trade_count:
         classes.append("active")
-    trade_items = "".join(render_zero_dte_trade(trade) for trade in day.trades)
+    links = trade_card_links or {}
+    trade_items = "".join(render_zero_dte_trade(trade, links.get(trade.trade_id)) for trade in day.trades)
     unknown_hidden = "" if day.unknown_pnl_count else " hidden"
     unknown = f"<span class=\"unknown-note\" data-day-unresolved{unknown_hidden}>{day.unknown_pnl_count} unresolved</span>"
     pnl_text = html.escape(format_money(day.realised_pnl)) if day.in_month else "&nbsp;"
@@ -6763,7 +6783,7 @@ def dashboard_detail_timestamp(value: datetime) -> str:
     return f"{value:%H:%M:%S} {offset_label}".strip()
 
 
-def render_dashboard_trade_detail(detail: DashboardTradeDetail) -> str:
+def render_dashboard_trade_detail(detail: DashboardTradeDetail, card_id: str) -> str:
     opened_at = datetime.fromisoformat(detail.opened_at)
     closed_at = datetime.fromisoformat(detail.closed_at) if detail.closed_at else None
     quantity = detail.entry_legs[0].quantity if detail.entry_legs else 1
@@ -6806,8 +6826,78 @@ def render_dashboard_trade_detail(detail: DashboardTradeDetail) -> str:
         f"<small>Dashboard basis {html.escape(dashboard_basis_pnl)}</small>"
         "</td>"
         f"<td class=\"money-cell\"><strong class=\"{pnl_class(detail.dashboard_pnl)}\">{html.escape(dashboard_pnl)}</strong></td>"
-        f"<td><span class=\"detail-status {detail.match_status.lower()}\">{html.escape(status_label)}</span></td>"
+        f'<td><span class="detail-status {detail.match_status.lower()}">{html.escape(status_label)}</span>'
+        f'<button type="button" class="detail-card-link" data-open-trade-card="{html.escape(card_id)}">View card</button></td>'
         "</tr>"
+    )
+
+
+def dashboard_detail_key(detail: DashboardTradeDetail) -> tuple[str, str, str, str]:
+    return (
+        datetime.fromisoformat(detail.opened_at).date().isoformat(),
+        detail.symbol,
+        detail.strategy_type,
+        detail.strikes,
+    )
+
+
+def dashboard_trade_card_links(
+    dashboard: ZeroDteCalendar,
+    trade_details: list[DashboardTradeDetail],
+) -> dict[str, str]:
+    cards_by_key: dict[tuple[str, str, str, str], list[str]] = {}
+    for detail in trade_details:
+        cards_by_key.setdefault(dashboard_detail_key(detail), []).append(dashboard_trade_card_id(detail))
+    links: dict[str, str] = {}
+    for week in dashboard.weeks:
+        for day in week:
+            for trade in day.trades:
+                key = journal_trade_key(trade)
+                matching_cards = cards_by_key.get(key, []) if key else []
+                if matching_cards:
+                    links[trade.trade_id] = matching_cards.pop(0)
+    return links
+
+
+def render_dashboard_trade_card(detail: DashboardTradeDetail, screenshot_url: str | None = None) -> str:
+    card_id = dashboard_trade_card_id(detail)
+    opened_at = datetime.fromisoformat(detail.opened_at)
+    quantity = detail.entry_legs[0].quantity if detail.entry_legs else 1
+    if detail.exit_cost is not None:
+        close_value = dashboard_detail_price(detail.exit_cost, quantity)
+    elif detail.exit_credit is not None:
+        close_value = f"Credit {dashboard_detail_price(detail.exit_credit, quantity, signed=True)}"
+    else:
+        close_value = "UNRESOLVED"
+    result = format_money(detail.dashboard_pnl)
+    image = (
+        f'<img data-trade-screenshot src="{html.escape(screenshot_url)}" alt="Screenshot for {html.escape(detail.symbol)} trade on {opened_at:%d %B %Y}">'
+        if screenshot_url
+        else '<img data-trade-screenshot alt="Trade screenshot" hidden>'
+    )
+    placeholder_hidden = " hidden" if screenshot_url else ""
+    strategy_label = detail.strategy_type.replace("-", " ").title()
+    return (
+        f'<article class="trade-card" data-trade-card-id="{html.escape(card_id)}" data-trade-card-symbol="{html.escape(detail.symbol)}" hidden>'
+        '<button type="button" class="trade-card-back" data-close-trade-card>← Back to dashboard</button>'
+        '<div class="trade-card-header">'
+        f'<div><span class="trade-card-kicker">{html.escape(strategy_label)}</span><h2>{html.escape(detail.symbol)} trade</h2>'
+        f'<p>{html.escape(detail.strikes)} · Entered {html.escape(dashboard_detail_timestamp(opened_at))}</p></div>'
+        f'<strong class="trade-card-result {pnl_class(detail.dashboard_pnl)}">{html.escape(result)}</strong>'
+        '</div>'
+        '<div class="trade-card-layout"><section class="trade-card-metrics" aria-label="Trade metrics">'
+        f'<div><span>Index</span><strong>{html.escape(detail.symbol)}</strong></div>'
+        f'<div><span>Date</span><strong>{opened_at:%d %B %Y}</strong></div>'
+        f'<div><span>Credit collected</span><strong class="profit">{html.escape(dashboard_detail_price(detail.entry_credit, quantity, signed=True))}</strong></div>'
+        f'<div><span>Cost to close</span><strong>{html.escape(close_value)}</strong></div>'
+        f'<div class="trade-card-result-metric"><span>Trade result</span><strong class="{pnl_class(detail.dashboard_pnl)}">{html.escape(result)}</strong></div>'
+        '</section><section class="trade-screenshot-panel">'
+        '<div class="trade-screenshot-frame">'
+        f'{image}<div data-screenshot-placeholder{placeholder_hidden}><strong>No screenshot attached</strong><span>Add the chart or order screenshot for this trade.</span></div>'
+        '</div><div class="trade-screenshot-actions">'
+        f'<label class="attach-screenshot">Attach screenshot<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-screenshot-input data-card-id="{html.escape(card_id)}"></label>'
+        '<span data-screenshot-status>PNG, JPEG, WebP or GIF · maximum 15 MB</span>'
+        '</div></section></div></article>'
     )
 
 
@@ -6815,13 +6905,16 @@ def render_zero_dte_dashboard_html(
     dashboard: ZeroDteCalendar,
     trade_details: list[DashboardTradeDetail] | None = None,
     transaction_start: date | None = None,
+    screenshot_urls: dict[str, str] | None = None,
 ) -> str:
     trade_details = sorted(trade_details or [], key=lambda detail: datetime.fromisoformat(detail.opened_at))
+    screenshot_urls = screenshot_urls or {}
+    trade_card_links = dashboard_trade_card_links(dashboard, trade_details)
     month_label = dashboard.month_start.strftime("%B %Y")
     week_headers = "".join(f"<div>{label}</div>" for label in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Net"])
     week_rows: list[str] = []
     for week in dashboard.weeks:
-        day_cells = "".join(render_zero_dte_day(day) for day in week)
+        day_cells = "".join(render_zero_dte_day(day, trade_card_links) for day in week)
         total = zero_dte_week_total(week)
         trades = sum(day.trade_count for day in week if day.in_month)
         unknown = sum(day.unknown_pnl_count for day in week if day.in_month)
@@ -6837,10 +6930,16 @@ def render_zero_dte_dashboard_html(
             "</div>"
         )
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    detail_rows = "".join(render_dashboard_trade_detail(detail) for detail in trade_details)
+    detail_rows = "".join(
+        render_dashboard_trade_detail(detail, dashboard_trade_card_id(detail)) for detail in trade_details
+    )
+    trade_cards = "".join(
+        render_dashboard_trade_card(detail, screenshot_urls.get(dashboard_trade_card_id(detail)))
+        for detail in trade_details
+    )
     detail_start_label = transaction_start.strftime("%d %B %Y") if transaction_start else "the cached start date"
     return f"""<!doctype html>
-<html lang="en">
+<html lang="en" data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="refresh" content="{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS}">
@@ -7028,6 +7127,16 @@ def render_zero_dte_dashboard_html(
       font-size: .95rem;
       white-space: nowrap;
     }}
+    .trade-card-link {{
+      width: 100%;
+      border: 0;
+      background: transparent;
+      padding: 0;
+      text-align: left;
+      cursor: pointer;
+    }}
+    .trade-card-link:hover em, .trade-card-link:focus-visible em {{ text-decoration: underline; }}
+    .trade-card-link:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 4px; }}
     .day footer {{
       margin-top: 8px;
       min-height: 1rem;
@@ -7136,17 +7245,122 @@ def render_zero_dte_dashboard_html(
     .detail-status.diff {{ background: #fee4e2; color: var(--loss); }}
     .detail-status.unresolved {{ background: #fef0c7; color: var(--warn); }}
     .detail-unresolved {{ color: var(--warn); }}
+    .detail-card-link {{
+      display: block;
+      margin-top: 9px;
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--accent);
+      padding: 5px 8px;
+      font: inherit;
+      font-size: .75rem;
+      font-weight: 800;
+      cursor: pointer;
+    }}
     .details-empty {{
       padding: 28px;
       color: var(--muted);
       text-align: center;
     }}
+    body.trade-card-open .topbar, body.trade-card-open .dashboard-tabs {{ display: none; }}
+    .trade-card {{
+      width: min(1120px, 100%);
+      margin: 0 auto;
+    }}
+    .trade-card-back {{
+      border: 0;
+      background: transparent;
+      color: var(--accent);
+      padding: 0;
+      font: inherit;
+      font-weight: 800;
+      cursor: pointer;
+    }}
+    .trade-card-header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: end;
+      gap: 20px;
+      margin: 28px 0 18px;
+    }}
+    .trade-card-header h2 {{ margin: 3px 0 0; font-size: clamp(1.8rem, 3vw, 2.6rem); }}
+    .trade-card-header p {{ margin: 7px 0 0; color: var(--muted); }}
+    .trade-card-kicker {{ color: var(--accent); font-size: .78rem; font-weight: 850; text-transform: uppercase; }}
+    .trade-card-result {{ font-size: clamp(1.8rem, 3vw, 2.6rem); white-space: nowrap; }}
+    .trade-card-layout {{
+      display: grid;
+      grid-template-columns: minmax(280px, .72fr) minmax(420px, 1.28fr);
+      gap: 18px;
+    }}
+    .trade-card-metrics {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      align-content: start;
+    }}
+    .trade-card-metrics > div {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 16px;
+    }}
+    .trade-card-metrics span {{ display: block; color: var(--muted); font-size: .78rem; }}
+    .trade-card-metrics strong {{ display: block; margin-top: 7px; font-size: 1.15rem; }}
+    .trade-card-metrics .trade-card-result-metric {{ grid-column: 1 / -1; }}
+    .trade-card-metrics .trade-card-result-metric strong {{ font-size: 1.7rem; }}
+    .trade-screenshot-panel {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }}
+    .trade-screenshot-frame {{
+      min-height: 420px;
+      display: grid;
+      place-items: center;
+      background: #ebe7dc;
+    }}
+    .trade-screenshot-frame img {{ width: 100%; max-height: 680px; object-fit: contain; display: block; }}
+    .trade-screenshot-frame [data-screenshot-placeholder] {{
+      display: grid;
+      gap: 6px;
+      padding: 30px;
+      color: var(--muted);
+      text-align: center;
+    }}
+    .trade-screenshot-actions {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 14px;
+      border-top: 1px solid var(--line);
+    }}
+    .trade-screenshot-actions > span {{ color: var(--muted); font-size: .78rem; text-align: right; }}
+    .attach-screenshot {{
+      display: inline-block;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #fff;
+      padding: 9px 12px;
+      font-size: .82rem;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .attach-screenshot input {{ position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }}
     [hidden] {{ display: none !important; }}
     @media (max-width: 720px) {{
       main {{ width: calc(100vw - 20px); padding-top: 14px; }}
       .topbar {{ display: block; }}
       .filter-bar {{ margin-top: 14px; width: fit-content; }}
       .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .trade-card-header {{ align-items: start; }}
+      .trade-card-layout {{ grid-template-columns: 1fr; }}
+      .trade-screenshot-frame {{ min-height: 260px; }}
+      .trade-screenshot-actions {{ align-items: start; flex-direction: column; }}
+      .trade-screenshot-actions > span {{ text-align: left; }}
     }}
   </style>
 </head>
@@ -7199,14 +7413,23 @@ def render_zero_dte_dashboard_html(
         <div class="details-empty" data-details-empty{' hidden' if trade_details else ''}>No matching transaction details for this filter.</div>
       </div>
     </section>
+    <section data-dashboard-panel="trade-card" role="tabpanel" hidden>
+      {trade_cards}
+      <div class="details-empty" data-trade-cards-empty{' hidden' if trade_details else ''}>No matched trade cards are available.</div>
+    </section>
   </main>
   <script>
     (() => {{
       const storageKey = "index-0dte-dashboard-symbol-filter";
       const tabStorageKey = "index-0dte-dashboard-active-tab";
       const allowedFilters = new Set(["ALL", "SPX", "RUT"]);
-      const allowedTabs = new Set(["calendar", "transactions"]);
+      const allowedTabs = new Set(["calendar", "transactions", "trade-card"]);
       const moneyFormatter = new Intl.NumberFormat("en-US", {{ maximumFractionDigits: 0 }});
+      const uploadToken = document.documentElement.dataset.uploadToken || "";
+      const uploadEnabled = uploadToken && !uploadToken.startsWith("__");
+      let lastDashboardTab = "calendar";
+
+      if (uploadEnabled) document.querySelector('meta[http-equiv="refresh"]')?.remove();
 
       const formatMoney = (value) => (value >= 0 ? "+$" : "-$") + moneyFormatter.format(Math.abs(value));
       const pnlClass = (value) => value > 0 ? "profit" : value < 0 ? "loss" : "flat";
@@ -7284,14 +7507,59 @@ def render_zero_dte_dashboard_html(
 
       const applyDashboardTab = (tab, remember = true) => {{
         const selected = allowedTabs.has(tab) ? tab : "calendar";
+        if (selected !== "trade-card") lastDashboardTab = selected;
+        document.body.classList.toggle("trade-card-open", selected === "trade-card");
         document.querySelectorAll("[data-dashboard-tab]").forEach((button) => {{
           button.setAttribute("aria-selected", String(button.dataset.dashboardTab === selected));
         }});
         document.querySelectorAll("[data-dashboard-panel]").forEach((panel) => {{
           panel.hidden = panel.dataset.dashboardPanel !== selected;
         }});
-        if (remember) {{
+        if (remember && selected !== "trade-card") {{
           try {{ window.localStorage.setItem(tabStorageKey, selected); }} catch (error) {{ /* local file storage may be unavailable */ }}
+        }}
+      }};
+
+      const openTradeCard = (cardId) => {{
+        document.querySelectorAll("[data-trade-card-id]").forEach((card) => {{
+          card.hidden = card.dataset.tradeCardId !== cardId;
+        }});
+        applyDashboardTab("trade-card", false);
+        window.scrollTo({{ top: 0, behavior: "smooth" }});
+      }};
+
+      const closeTradeCard = () => {{
+        applyDashboardTab(lastDashboardTab, false);
+      }};
+
+      const uploadScreenshot = async (input) => {{
+        const card = input.closest("[data-trade-card-id]");
+        const status = card.querySelector("[data-screenshot-status]");
+        const file = input.files?.[0];
+        if (!file) return;
+        if (!uploadEnabled) {{
+          status.textContent = "Start the dashboard with --serve to attach screenshots.";
+          input.value = "";
+          return;
+        }}
+        status.textContent = "Saving screenshot…";
+        try {{
+          const response = await fetch(`/api/trades/${{input.dataset.cardId}}/screenshot`, {{
+            method: "POST",
+            headers: {{ "Content-Type": file.type || "application/octet-stream", "X-Dashboard-Token": uploadToken }},
+            body: file,
+          }});
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "Screenshot upload failed.");
+          const image = card.querySelector("[data-trade-screenshot]");
+          image.src = result.url;
+          image.hidden = false;
+          card.querySelector("[data-screenshot-placeholder]").hidden = true;
+          status.textContent = "Screenshot saved.";
+        }} catch (error) {{
+          status.textContent = error.message || "Screenshot upload failed.";
+        }} finally {{
+          input.value = "";
         }}
       }};
 
@@ -7300,6 +7568,15 @@ def render_zero_dte_dashboard_html(
       }});
       document.querySelectorAll("[data-dashboard-tab]").forEach((button) => {{
         button.addEventListener("click", () => applyDashboardTab(button.dataset.dashboardTab));
+      }});
+      document.querySelectorAll("[data-open-trade-card]").forEach((button) => {{
+        button.addEventListener("click", () => openTradeCard(button.dataset.openTradeCard));
+      }});
+      document.querySelectorAll("[data-close-trade-card]").forEach((button) => {{
+        button.addEventListener("click", closeTradeCard);
+      }});
+      document.querySelectorAll("[data-screenshot-input]").forEach((input) => {{
+        input.addEventListener("change", () => uploadScreenshot(input));
       }});
       applySymbolFilter(storedFilter() || "ALL", false);
       let storedTab = null;
@@ -7343,6 +7620,23 @@ def dashboard_trade_detail_source(
     return requested_start, []
 
 
+def dashboard_screenshot_urls(
+    output: Path,
+    screenshot_dir: Path,
+    trade_details: list[DashboardTradeDetail],
+) -> dict[str, str]:
+    urls: dict[str, str] = {}
+    for detail in trade_details:
+        card_id = dashboard_trade_card_id(detail)
+        for extension in SCREENSHOT_EXTENSIONS:
+            image_path = screenshot_dir / f"{card_id}{extension}"
+            if image_path.is_file():
+                relative = os.path.relpath(image_path.resolve(), output.resolve().parent)
+                urls[card_id] = urllib.parse.quote(relative.replace(os.sep, "/"))
+                break
+    return urls
+
+
 def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
     month_start = parse_dashboard_month(args.month)
     trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
@@ -7353,14 +7647,20 @@ def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
     target_symbols = {zero_dte_display_symbol(symbol) for symbol in zero_dte_symbol_aliases(args.symbol)}
     trade_details = [detail for detail in trade_details if detail.symbol in target_symbols]
     output = Path(args.output) if args.output else Path(f"{dashboard.symbol.lower()}-0dte-dashboard-{month_start:%Y-%m}.html")
+    screenshot_dir = Path(getattr(args, "screenshot_dir", DEFAULT_INDEX_0DTE_SCREENSHOT_DIR))
+    screenshot_urls = dashboard_screenshot_urls(output, screenshot_dir, trade_details)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start), encoding="utf-8")
+    output.write_text(
+        render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start, screenshot_urls),
+        encoding="utf-8",
+    )
     return output
 
 
 def write_index_zero_dte_dashboard(
     output: Path,
     transactions_cache: Path | None = DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH,
+    screenshot_dir: Path = DEFAULT_INDEX_0DTE_SCREENSHOT_DIR,
 ) -> Path:
     month_start = date.today().replace(day=1)
     trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
@@ -7369,8 +7669,12 @@ def write_index_zero_dte_dashboard(
         load_dashboard_trade_detail_cache(transactions_cache) if transactions_cache else (None, [])
     )
     trade_details = refresh_dashboard_trade_detail_pnl(trade_details, trades)
+    screenshot_urls = dashboard_screenshot_urls(output, screenshot_dir, trade_details)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start), encoding="utf-8")
+    output.write_text(
+        render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start, screenshot_urls),
+        encoding="utf-8",
+    )
     return output
 
 
@@ -7381,6 +7685,25 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
         console.print(Panel(str(exc), title="Dashboard Error", border_style="red", box=box.ROUNDED))
         return
     path = output.resolve()
+    if getattr(args, "serve", False):
+        screenshot_dir = Path(getattr(args, "screenshot_dir", DEFAULT_INDEX_0DTE_SCREENSHOT_DIR)).resolve()
+        port = int(getattr(args, "port", 8765))
+        url = f"http://127.0.0.1:{port}/"
+        if args.open:
+            webbrowser.open(url)
+        console.print(
+            Panel(
+                f"Dashboard available at {url}\nScreenshots saved to {screenshot_dir}\nPress Ctrl+C to stop.",
+                title=INDEX_0DTE_DASHBOARD_TITLE,
+                border_style="cyan",
+                box=box.ROUNDED,
+            )
+        )
+        try:
+            serve_dashboard(path, screenshot_dir, port)
+        except KeyboardInterrupt:
+            console.print("Dashboard server stopped.")
+        return
     if args.open:
         webbrowser.open(path.as_uri())
     console.print(Panel(f"Dashboard written to {path}", title=INDEX_0DTE_DASHBOARD_TITLE, border_style="cyan", box=box.ROUNDED))
@@ -8980,6 +9303,11 @@ More detail:
         action="store_true",
         help="Regenerate the dashboard from the existing transaction cache without refreshing it from the API.",
     )
+    sync_p.add_argument(
+        "--dashboard-screenshot-dir",
+        default=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
+        help="Ignored local directory containing dashboard trade screenshots.",
+    )
 
     history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
     history_import_p.add_argument("--start-date", type=parse_cli_date, required=True)
@@ -9158,7 +9486,18 @@ More detail:
         default=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
         help="Ignored local JSON cache used to preserve Trade details across sync-journal dashboard refreshes.",
     )
-    dashboard_p.add_argument("--open", action="store_true", help="Open the generated HTML file in the default browser.")
+    dashboard_p.add_argument(
+        "--screenshot-dir",
+        default=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
+        help="Ignored local directory used to store attached trade screenshots.",
+    )
+    dashboard_p.add_argument(
+        "--serve",
+        action="store_true",
+        help="Serve the dashboard securely on localhost so screenshots can be attached.",
+    )
+    dashboard_p.add_argument("--port", type=int, default=8765, help="Local dashboard server port. Defaults to 8765.")
+    dashboard_p.add_argument("--open", action="store_true", help="Open the generated dashboard in the default browser.")
     return parser
 
 

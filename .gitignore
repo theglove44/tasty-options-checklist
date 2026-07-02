@@ -10,5 +10,6 @@ spx-0dte-dashboard-*.html
 index-0dte-dashboard-*.html
 index-0dte-dashboard.html
 index-0dte-transactions.json
+index-0dte-trade-images/
 *.egg-info/
 .DS_Store

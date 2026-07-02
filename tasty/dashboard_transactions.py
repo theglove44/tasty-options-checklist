@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, replace
@@ -73,6 +74,19 @@ class DashboardTradeDetail:
     dashboard_pnl: float | None
     exit_source: str
     match_status: str
+
+
+def dashboard_trade_card_id(detail: DashboardTradeDetail) -> str:
+    identity = "|".join(
+        (
+            detail.opened_at,
+            detail.symbol,
+            detail.strategy_type,
+            detail.strikes,
+            detail.entry_order_id,
+        )
+    )
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
 
 
 def csv_number(value: object) -> float:
