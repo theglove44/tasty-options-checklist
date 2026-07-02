@@ -15,7 +15,13 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
         f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}"></html>',
         encoding="utf-8",
     )
-    server = create_dashboard_server(dashboard, screenshot_dir, 0)
+    rendered_months = []
+
+    def render_month(value):
+        rendered_months.append(value)
+        return f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">{value}</html>'
+
+    server = create_dashboard_server(dashboard, screenshot_dir, 0, render_month)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}"
@@ -26,6 +32,11 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
             page = response.read().decode("utf-8")
         assert server.upload_token in page
         assert DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER not in page
+
+        with urllib.request.urlopen(f"{base_url}/?month=2026-07") as response:
+            month_page = response.read().decode("utf-8")
+        assert "2026-07" in month_page
+        assert rendered_months == ["2026-07"]
 
         request = urllib.request.Request(
             f"{base_url}/api/trades/{card_id}/screenshot",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import calendar
+import errno
 import html
 import inspect
 import json
@@ -85,7 +86,7 @@ from tasty.dashboard_transactions import (
 from tasty.dashboard_server import (
     DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER,
     SCREENSHOT_EXTENSIONS,
-    serve_dashboard,
+    create_dashboard_server,
 )
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
@@ -6613,6 +6614,12 @@ def month_end(month_start: date) -> date:
     return month_start.replace(day=days_in_month)
 
 
+def shift_dashboard_month(month_start: date, offset: int) -> date:
+    month_index = month_start.year * 12 + month_start.month - 1 + offset
+    year, zero_based_month = divmod(month_index, 12)
+    return date(year, zero_based_month + 1, 1)
+
+
 def zero_dte_symbol_aliases(symbol: str) -> set[str]:
     target = symbol.upper()
     if target in {"INDEX", "INDICES", "ALL"}:
@@ -6911,6 +6918,9 @@ def render_zero_dte_dashboard_html(
     screenshot_urls = screenshot_urls or {}
     trade_card_links = dashboard_trade_card_links(dashboard, trade_details)
     month_label = dashboard.month_start.strftime("%B %Y")
+    previous_month = shift_dashboard_month(dashboard.month_start, -1)
+    next_month = shift_dashboard_month(dashboard.month_start, 1)
+    current_month = date.today().replace(day=1)
     week_headers = "".join(f"<div>{label}</div>" for label in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Net"])
     week_rows: list[str] = []
     for week in dashboard.weeks:
@@ -7042,6 +7052,27 @@ def render_zero_dte_dashboard_html(
       gap: 10px;
       margin-bottom: 18px;
     }}
+    .month-navigation {{
+      display: grid;
+      grid-template-columns: minmax(120px, 1fr) auto minmax(120px, 1fr);
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 10px 12px;
+    }}
+    .month-navigation h2 {{ margin: 0; font-size: 1.35rem; text-align: center; }}
+    .month-navigation a {{
+      color: var(--accent);
+      font-size: .85rem;
+      font-weight: 800;
+      text-decoration: none;
+    }}
+    .month-navigation a:last-child {{ text-align: right; }}
+    .month-navigation a:hover, .month-navigation a:focus-visible {{ text-decoration: underline; }}
+    .current-month-link {{ display: block; margin-top: 3px; text-align: center; font-size: .72rem !important; }}
     .metric {{
       border: 1px solid var(--line);
       background: var(--surface);
@@ -7356,6 +7387,9 @@ def render_zero_dte_dashboard_html(
       .topbar {{ display: block; }}
       .filter-bar {{ margin-top: 14px; width: fit-content; }}
       .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .month-navigation {{ grid-template-columns: 1fr auto 1fr; gap: 6px; }}
+      .month-navigation h2 {{ font-size: 1.05rem; }}
+      .month-navigation a {{ font-size: .75rem; }}
       .trade-card-header {{ align-items: start; }}
       .trade-card-layout {{ grid-template-columns: 1fr; }}
       .trade-screenshot-frame {{ min-height: 260px; }}
@@ -7382,6 +7416,14 @@ def render_zero_dte_dashboard_html(
       <button type="button" role="tab" data-dashboard-tab="transactions" aria-selected="false">Trade details <span data-detail-tab-count>{len(trade_details)}</span></button>
     </nav>
     <section data-dashboard-panel="calendar" role="tabpanel">
+      <nav class="month-navigation" aria-label="Calendar month navigation">
+        <a href="?month={previous_month:%Y-%m}" aria-label="Show {previous_month:%B %Y}">← {previous_month:%b %Y}</a>
+        <div>
+          <h2 data-calendar-month>{html.escape(month_label)}</h2>
+          <a class="current-month-link" href="?month={current_month:%Y-%m}">Current month</a>
+        </div>
+        <a href="?month={next_month:%Y-%m}" aria-label="Show {next_month:%B %Y}">{next_month:%b %Y} →</a>
+      </nav>
       <section class="summary">
         <div class="metric"><span>Month Net</span><strong data-month-net class="{pnl_class(dashboard.realised_pnl)}">{html.escape(format_money(dashboard.realised_pnl))}</strong></div>
         <div class="metric"><span>Total Trades</span><strong data-month-count>{dashboard.trade_count}</strong></div>
@@ -7689,6 +7731,26 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
         screenshot_dir = Path(getattr(args, "screenshot_dir", DEFAULT_INDEX_0DTE_SCREENSHOT_DIR)).resolve()
         port = int(getattr(args, "port", 8765))
         url = f"http://127.0.0.1:{port}/"
+
+        def render_requested_month(month_value: str) -> str:
+            parse_dashboard_month(month_value)
+            month_args = argparse.Namespace(**vars(args))
+            month_args.month = month_value
+            month_output = write_zero_dte_dashboard(month_args)
+            return month_output.read_text(encoding="utf-8")
+
+        try:
+            server = create_dashboard_server(path, screenshot_dir, port, render_requested_month)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                message = (
+                    f"Port {port} is already in use, usually by an earlier dashboard server.\n"
+                    "Stop the earlier terminal with Ctrl+C, or restart with a different port such as --port 8766."
+                )
+            else:
+                message = f"Dashboard server could not start: {exc}"
+            console.print(Panel(message, title="Dashboard Server Error", border_style="red", box=box.ROUNDED))
+            return
         if args.open:
             webbrowser.open(url)
         console.print(
@@ -7700,9 +7762,11 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
             )
         )
         try:
-            serve_dashboard(path, screenshot_dir, port)
+            server.serve_forever()
         except KeyboardInterrupt:
             console.print("Dashboard server stopped.")
+        finally:
+            server.server_close()
         return
     if args.open:
         webbrowser.open(path.as_uri())

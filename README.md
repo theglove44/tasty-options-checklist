@@ -94,7 +94,10 @@ calendar trade or the `View card` button in Trade details opens a trade card
 with the index, date, entry credit, close cost, result, and screenshot. Images
 are saved locally in the ignored `index-0dte-trade-images/` directory and remain
 linked when `sync-journal` regenerates the dashboard. The upload server binds to
-`127.0.0.1` only; press Ctrl+C in the terminal to stop it.
+`127.0.0.1` only; press Ctrl+C in the terminal to stop it. The calendar header
+shows the selected month and provides previous, next, and current-month links.
+If the default port is already occupied, stop the earlier dashboard terminal or
+start this one with another port, for example `--port 8766`.
 
 Use `spx-0dte-add` when a trade needs to be entered manually. It writes an
 SPX-only 0DTE journal row with the trade date as expiration, so it appears on

@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import errno
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -2472,6 +2473,9 @@ def test_zero_dte_dashboard_adds_matched_transaction_details_tab(tmp_path, monke
     assert "Cost to close" in html
     assert "Trade result" in html
     assert "Attach screenshot" in html
+    assert 'data-calendar-month>June 2026' in html
+    assert 'href="?month=2026-05"' in html
+    assert 'href="?month=2026-07"' in html
 
     screenshot_dir = tmp_path / "screenshots"
     screenshot_dir.mkdir()
@@ -2694,6 +2698,40 @@ def test_zero_dte_dashboard_parser_defaults_to_index_view():
     assert args.screenshot_dir == "index-0dte-trade-images"
     assert args.serve is False
     assert args.port == 8765
+
+
+def test_zero_dte_dashboard_reports_port_conflict_without_opening_browser(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "journal.sqlite3"
+    output = tmp_path / "dashboard.html"
+    opened_urls = []
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+    monkeypatch.setattr(
+        checklist_module,
+        "create_dashboard_server",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError(errno.EADDRINUSE, "Address already in use")),
+    )
+    monkeypatch.setattr(checklist_module.webbrowser, "open", opened_urls.append)
+
+    checklist_module.show_zero_dte_dashboard(
+        SimpleNamespace(
+            month="2026-06",
+            symbol="INDEX",
+            account=None,
+            output=str(output),
+            transactions_csv=None,
+            transactions_start=None,
+            transactions_cache=None,
+            screenshot_dir=str(tmp_path / "screenshots"),
+            serve=True,
+            port=8765,
+            open=True,
+        )
+    )
+
+    assert opened_urls == []
+    terminal_output = capsys.readouterr().out
+    assert "Port 8765 is already in use" in terminal_output
+    assert "--port 8766" in terminal_output
 
 
 def test_zero_dte_dashboard_parser_accepts_transaction_export_options():

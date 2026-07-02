@@ -6,7 +6,8 @@ import secrets
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Callable
+from urllib.parse import parse_qs, urlparse
 
 
 DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
@@ -31,6 +32,7 @@ class DashboardServer(ThreadingHTTPServer):
     dashboard_path: Path
     screenshot_dir: Path
     upload_token: str
+    render_month: Callable[[str], str] | None
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
@@ -49,10 +51,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_bytes(json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8", status)
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         if path in {"/", f"/{self.server.dashboard_path.name}"}:
             try:
-                content = self.server.dashboard_path.read_text(encoding="utf-8")
+                requested_month = parse_qs(parsed_url.query).get("month", [None])[0]
+                if requested_month and self.server.render_month:
+                    content = self.server.render_month(requested_month)
+                else:
+                    content = self.server.dashboard_path.read_text(encoding="utf-8")
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
             except OSError:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -115,11 +125,13 @@ def create_dashboard_server(
     dashboard_path: Path,
     screenshot_dir: Path,
     port: int = 8765,
+    render_month: Callable[[str], str] | None = None,
 ) -> DashboardServer:
     server = DashboardServer(("127.0.0.1", port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
     server.screenshot_dir = screenshot_dir.resolve()
     server.upload_token = secrets.token_urlsafe(32)
+    server.render_month = render_month
     return server
 
 
