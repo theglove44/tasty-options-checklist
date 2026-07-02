@@ -2473,6 +2473,7 @@ def test_zero_dte_dashboard_adds_matched_transaction_details_tab(tmp_path, monke
     assert "Cost to close" in html
     assert "Trade result" in html
     assert "Attach screenshot" in html
+    assert "refreshScreenshot" in html
     assert 'data-calendar-month>June 2026' in html
     assert 'href="?month=2026-05"' in html
     assert 'href="?month=2026-07"' in html

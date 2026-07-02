@@ -38,6 +38,13 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
         assert "2026-07" in month_page
         assert rendered_months == ["2026-07"]
 
+        lookup_request = urllib.request.Request(
+            f"{base_url}/api/trades/{card_id}/screenshot",
+            headers={"X-Dashboard-Token": server.upload_token},
+        )
+        with urllib.request.urlopen(lookup_request) as response:
+            assert json.loads(response.read()) == {"url": None}
+
         request = urllib.request.Request(
             f"{base_url}/api/trades/{card_id}/screenshot",
             data=png,
@@ -48,6 +55,10 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
             payload = json.loads(response.read())
         assert payload["url"].startswith(f"/trade-images/{card_id}.png?v=")
         assert (screenshot_dir / f"{card_id}.png").read_bytes() == png
+
+        with urllib.request.urlopen(lookup_request) as response:
+            lookup_payload = json.loads(response.read())
+        assert lookup_payload["url"].startswith(f"/trade-images/{card_id}.png?v=")
 
         with urllib.request.urlopen(f"{base_url}/trade-images/{card_id}.png") as response:
             assert response.headers["Content-Type"] == "image/png"

@@ -69,6 +69,23 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             content = content.replace(DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER, self.server.upload_token)
             self.send_bytes(content.encode("utf-8"), "text/html; charset=utf-8")
             return
+        screenshot_match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/screenshot", path)
+        if screenshot_match:
+            if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+                self.send_json({"error": "Invalid dashboard upload token."}, HTTPStatus.FORBIDDEN)
+                return
+            card_id = screenshot_match.group(1)
+            screenshot = next(
+                (
+                    self.server.screenshot_dir / f"{card_id}{extension}"
+                    for extension in SCREENSHOT_EXTENSIONS
+                    if (self.server.screenshot_dir / f"{card_id}{extension}").is_file()
+                ),
+                None,
+            )
+            url = f"/trade-images/{screenshot.name}?v={screenshot.stat().st_mtime_ns}" if screenshot else None
+            self.send_json({"url": url})
+            return
         match = re.fullmatch(r"/(?:[^/]+/)*([^/]+)", path)
         if match and IMAGE_NAME_PATTERN.fullmatch(match.group(1)):
             image_path = self.server.screenshot_dir / match.group(1)

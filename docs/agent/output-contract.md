@@ -63,6 +63,7 @@ Do not describe planned or desired behavior as current behavior.
 - The index dashboard has `All qualifying`, `SPX`, and `RUT` browser filters. Selecting one recalculates the visible daily, weekly, and monthly P/L and trade counts, and the selection persists across the dashboard's automatic refresh.
 - The dashboard's `Trade details` tab shows matched entry and exit legs, broker order numbers, strategy-level entry credit and exit cost, gross transaction P/L, commissions/fees, net transaction P/L, dashboard-basis P/L, dashboard P/L, and a MATCH/CHECK status.
 - Clicking a matched calendar trade or `View card` opens a focused trade card with the index, date, credit collected, cost to close, trade result, and attached screenshot. Screenshot attachment is available when the dashboard runs with `--serve`.
+- A served trade card refreshes its saved screenshot state each time it opens, rather than relying on the HTML state present when the server started.
 - The calendar view displays the full selected month and includes previous, next, and current-month navigation when served locally.
 - `sync-journal` reports the number of dashboard transaction details refreshed from the API, or an explicit API-refresh failure while preserving the existing cache.
 - Trade-detail rows show exact entry and exit timestamps with UTC offset and are ordered by entry timestamp, earliest first within each trading day.

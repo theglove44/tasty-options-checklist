@@ -7562,10 +7562,42 @@ def render_zero_dte_dashboard_html(
         }}
       }};
 
+      const showScreenshot = (card, url) => {{
+        const image = card.querySelector("[data-trade-screenshot]");
+        const placeholder = card.querySelector("[data-screenshot-placeholder]");
+        if (url) {{
+          image.src = url;
+          image.hidden = false;
+          placeholder.hidden = true;
+        }} else {{
+          image.removeAttribute("src");
+          image.hidden = true;
+          placeholder.hidden = false;
+        }}
+      }};
+
+      const refreshScreenshot = async (card) => {{
+        if (!uploadEnabled) return;
+        try {{
+          const response = await fetch(`/api/trades/${{card.dataset.tradeCardId}}/screenshot`, {{
+            headers: {{ "X-Dashboard-Token": uploadToken }},
+            cache: "no-store",
+          }});
+          if (!response.ok) return;
+          const result = await response.json();
+          showScreenshot(card, result.url);
+        }} catch (error) {{
+          /* Keep the current card state if the local server is unavailable. */
+        }}
+      }};
+
       const openTradeCard = (cardId) => {{
+        let selectedCard = null;
         document.querySelectorAll("[data-trade-card-id]").forEach((card) => {{
           card.hidden = card.dataset.tradeCardId !== cardId;
+          if (!card.hidden) selectedCard = card;
         }});
+        if (selectedCard) refreshScreenshot(selectedCard);
         applyDashboardTab("trade-card", false);
         window.scrollTo({{ top: 0, behavior: "smooth" }});
       }};
@@ -7593,10 +7625,7 @@ def render_zero_dte_dashboard_html(
           }});
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || "Screenshot upload failed.");
-          const image = card.querySelector("[data-trade-screenshot]");
-          image.src = result.url;
-          image.hidden = false;
-          card.querySelector("[data-screenshot-placeholder]").hidden = true;
+          showScreenshot(card, result.url);
           status.textContent = "Screenshot saved.";
         }} catch (error) {{
           status.textContent = error.message || "Screenshot upload failed.";
