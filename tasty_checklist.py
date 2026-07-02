@@ -100,6 +100,19 @@ DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = Path("index-0dte-trade-images")
 INDEX_0DTE_DASHBOARD_TITLE = "Anti-Vestor Premium Popper Trades"
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
+DEFAULT_OTHER_TRADES_DASHBOARD_PATH = Path("other-trades-dashboard.html")
+OTHER_TRADES_DASHBOARD_TITLE = "All Other Trades"
+OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "XSP", "XSPW", "RUT", "RUTW"}
+OTHER_TRADES_HISTORY_STRATEGIES = {
+    "put-credit-spread",
+    "call-credit-spread",
+    "iron-condor",
+    "long-call",
+    "long-put",
+    "short-call",
+    "short-put",
+    "short-strangle",
+}
 CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
@@ -5524,6 +5537,22 @@ def index_zero_dte_open_group(group: HistoryOrderFills) -> bool:
     )
 
 
+def other_trade_history_open_group(group: HistoryOrderFills) -> bool:
+    if not group.fills or group.executed_at is None:
+        return False
+    roots = {fill.underlying.upper() for fill in group.fills}
+    expirations = {fill.expiration for fill in group.fills}
+    return (
+        len(roots) == 1
+        and len(expirations) == 1
+        and not roots.intersection(OTHER_TRADES_EXCLUDED_ROOTS)
+        and all(
+            normalize_order_action(fill.action) in {"sell to open", "buy to open"}
+            for fill in group.fills
+        )
+    )
+
+
 def position_leg_from_open_history_fill(fill: ClosingFill) -> PositionLeg:
     action = normalize_order_action(fill.action)
     quantity = -abs(fill.quantity) if action == "sell to open" else abs(fill.quantity)
@@ -5664,6 +5693,22 @@ def history_index_0dte_trade_id(source_account: str | None, open_order_id: str, 
     return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)[:160]
 
 
+def history_other_trade_id(source_account: str | None, open_order_id: str, strategy: OpenStrategy) -> str:
+    raw = "|".join(
+        [
+            source_account or "default",
+            "other-trade-history",
+            open_order_id,
+            strategy.underlying,
+            strategy.strategy,
+            strategy.expiration.isoformat(),
+            strategy_strikes(strategy),
+            str(strategy.quantity),
+        ]
+    )
+    return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)[:160]
+
+
 def equivalent_history_trade_exists(trade: JournalTrade, existing: list[JournalTrade]) -> bool:
     opened_on = journal_date(trade.opened_at)
     for row in existing:
@@ -5728,6 +5773,69 @@ def journal_trade_from_index_0dte_history(
         status="CLOSED",
         notes=f"{strategy.underlying} 0DTE history backfill; open order {open_order_id}; close order {close_order_id}",
         tags=f"[{strategy.underlying}-0DTE] [INDEX-0DTE] [HISTORY-BACKFILL]",
+        source_account=source_account,
+        entry_debit=entry_debit,
+        exit_credit=close.exit_credit,
+        net_opening_cashflow=strategy_net_credit(strategy.legs),
+        net_closing_cashflow=close.net_closing_cashflow,
+        realised_pnl_source=close.source,
+        legs_json=journal_leg_payload(strategy),
+        opening_side=strategy.opening_side,
+        max_profit=entry_credit_dollars,
+        premium_capture=premium_capture_value,
+    )
+
+
+def journal_trade_from_other_history(
+    strategy: OpenStrategy,
+    source_account: str | None,
+    open_order_id: str,
+    close_order_id: str,
+    opened_at: datetime,
+    close: ReconciledClose,
+) -> JournalTrade:
+    entry_credit_dollars = strategy_entry_credit(strategy)
+    entry_debit_dollars = strategy_entry_debit(strategy)
+    contracts = max(abs(strategy.quantity), 1)
+    entry_credit = (
+        round(entry_credit_dollars / (contracts * CONTRACT_MULTIPLIER), 4)
+        if entry_credit_dollars is not None
+        else None
+    )
+    entry_debit = (
+        round(entry_debit_dollars / (contracts * CONTRACT_MULTIPLIER), 4)
+        if entry_debit_dollars is not None
+        else None
+    )
+    max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+    premium_capture_value = (
+        round(close.realised_pnl / entry_credit_dollars, 4)
+        if entry_credit_dollars not in {None, 0}
+        else None
+    )
+    dte = max((strategy.expiration - opened_at.date()).days, 0)
+    return JournalTrade(
+        trade_id=history_other_trade_id(source_account, open_order_id, strategy),
+        opened_at=opened_at.isoformat(timespec="seconds"),
+        closed_at=close.closed_at,
+        symbol=strategy.underlying,
+        strategy_type=strategy.strategy,
+        expiration=strategy.expiration.isoformat(),
+        dte_at_entry=dte,
+        quantity=strategy.quantity,
+        strikes=strategy_strikes(strategy),
+        entry_credit=entry_credit,
+        exit_debit=close.exit_debit,
+        max_risk=max_risk,
+        realised_pnl=close.realised_pnl,
+        pnl_pct_of_max=round(close.realised_pnl / max_risk, 4) if max_risk not in {None, 0} else None,
+        winner=close.realised_pnl > 0,
+        status="EXPIRED" if close.source == "EXPIRED" else "CLOSED",
+        notes=(
+            f"{strategy.underlying} history backfill; open order {open_order_id}; "
+            f"close order {close_order_id}"
+        ),
+        tags="[OTHER-TRADES] [HISTORY-BACKFILL]",
         source_account=source_account,
         entry_debit=entry_debit,
         exit_credit=close.exit_credit,
@@ -5812,6 +5920,89 @@ async def backfill_index_0dte_history_trades(
             imported += 1
     if debug:
         console.print(f"Index 0DTE history backfill candidates {len(trades)} imported {imported} skipped {skipped}")
+    return imported, skipped
+
+
+def other_history_trades_from_records(
+    records: list[dict[str, Any]],
+    source_account: str | None,
+    existing: list[JournalTrade],
+) -> tuple[list[JournalTrade], int]:
+    open_groups = [
+        group
+        for group in history_order_groups(records, {"sell to open", "buy to open"})
+        if other_trade_history_open_group(group)
+    ]
+    close_groups = history_order_groups(records, {"sell to close", "buy to close"})
+    settlements = history_settlement_records(records)
+    used_close_order_ids: set[str] = set()
+    used_settlement_ids: set[str] = set()
+    trades: list[JournalTrade] = []
+    skipped = 0
+    for group in open_groups:
+        opened_at = group.executed_at
+        if opened_at is None:
+            skipped += 1
+            continue
+        strategies = group_open_strategies(
+            [position_leg_from_open_history_fill(fill) for fill in group.fills]
+        )
+        if len(strategies) != 1 or strategies[0].strategy not in OTHER_TRADES_HISTORY_STRATEGIES:
+            skipped += 1
+            continue
+        strategy = strategies[0]
+        matched_close = history_close_group_for_strategy(
+            strategy, close_groups, opened_at, used_close_order_ids
+        )
+        settlement_ids: set[str] = set()
+        if matched_close is None:
+            matched_settlement = history_settlement_close_for_strategy(
+                strategy, settlements, opened_at, used_settlement_ids
+            )
+            if matched_settlement is None:
+                skipped += 1
+                continue
+            close_order_id, close, settlement_ids = matched_settlement
+        else:
+            close_order_id, close = matched_close
+        trade = journal_trade_from_other_history(
+            strategy, source_account, group.order_id, close_order_id, opened_at, close
+        )
+        if equivalent_history_trade_exists(trade, existing + trades):
+            skipped += 1
+        else:
+            trades.append(trade)
+        if settlement_ids:
+            used_settlement_ids.update(settlement_ids)
+        else:
+            used_close_order_ids.add(close_order_id)
+    return trades, skipped
+
+
+async def backfill_other_history_trades(
+    session: Any,
+    account: Any,
+    source_account: str | None,
+    days: int,
+    debug: bool = False,
+) -> tuple[int, int]:
+    end = date.today()
+    start = end - timedelta(days=max(int(days), 1))
+    try:
+        records = await fetch_account_history(session, account, start, end, None)
+    except Exception as exc:
+        if debug:
+            console.print(
+                f"[yellow]Other-trades history backfill unavailable: {type(exc).__name__}: {exc}[/yellow]"
+            )
+        return 0, 0
+    existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    trades, skipped = other_history_trades_from_records(records, source_account, existing)
+    imported = sum(1 for trade in trades if journal_db.upsert_trade(trade, DB_PATH))
+    if debug:
+        console.print(
+            f"Other-trades history backfill candidates {len(trades)} imported {imported} skipped {skipped}"
+        )
     return imported, skipped
 
 
@@ -6246,6 +6437,13 @@ async def sync_journal(args: argparse.Namespace) -> None:
         index_history_imported, index_history_skipped = await backfill_index_0dte_history_trades(
             session, account, source_account, index_history_days, debug_fills
         )
+    other_history_days = int(getattr(args, "other_history_backfill_days", 0) or 0)
+    other_history_imported = 0
+    other_history_skipped = 0
+    if other_history_days > 0:
+        other_history_imported, other_history_skipped = await backfill_other_history_trades(
+            session, account, source_account, other_history_days, debug_fills
+        )
     dashboard_status: str | None = None
     dashboard_transaction_status: str | None = None
     cache_value = getattr(args, "dashboard_transactions_cache", None)
@@ -6286,6 +6484,17 @@ async def sync_journal(args: argparse.Namespace) -> None:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
             dashboard_status = f"0DTE dashboard update failed {error}"
+    other_dashboard_status: str | None = None
+    other_dashboard_output = getattr(args, "other_dashboard_output", None)
+    if other_dashboard_output:
+        try:
+            other_path = write_other_trades_dashboard(
+                Path(other_dashboard_output), getattr(args, "account", None)
+            ).resolve()
+            other_dashboard_status = f"Other-trades dashboard updated {other_path}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
+            other_dashboard_status = f"Other-trades dashboard update failed {error}"
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
@@ -6298,8 +6507,17 @@ async def sync_journal(args: argparse.Namespace) -> None:
         f"closed unknown still unknown {repair_unknown}",
         f"Index 0DTE history backfilled {index_history_imported}",
         f"Index 0DTE history skipped {index_history_skipped}",
+        *(
+            [
+                f"Other-trades history backfilled {other_history_imported}",
+                f"Other-trades history skipped {other_history_skipped}",
+            ]
+            if other_history_days > 0
+            else []
+        ),
         *([dashboard_transaction_status] if dashboard_transaction_status else []),
         *([dashboard_status] if dashboard_status else []),
+        *([other_dashboard_status] if other_dashboard_status else []),
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
     ]
@@ -7658,6 +7876,194 @@ def render_zero_dte_dashboard_html(
 </body>
 </html>
 """
+
+
+def other_trades_rows(trades: list[JournalTrade], account: str | None = None) -> list[JournalTrade]:
+    rows = [
+        trade
+        for trade in trades
+        if trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS
+        and (account is None or trade.source_account == account)
+    ]
+    return sorted(rows, key=lambda trade: (trade.opened_at, trade.trade_id))
+
+
+def build_other_trades_calendar(trades: list[JournalTrade], month_start: date) -> ZeroDteCalendar:
+    end = month_end(month_start)
+    grouped: dict[date, list[JournalTrade]] = {}
+    for trade in other_trades_rows(trades):
+        opened_on = journal_date(trade.opened_at)
+        if opened_on is not None and month_start <= opened_on <= end:
+            grouped.setdefault(opened_on, []).append(trade)
+    cal = calendar.Calendar(firstweekday=calendar.MONDAY)
+    weeks: list[tuple[ZeroDteCalendarDay, ...]] = []
+    for week in cal.monthdatescalendar(month_start.year, month_start.month):
+        days: list[ZeroDteCalendarDay] = []
+        for day in week:
+            rows = tuple(grouped.get(day, [])) if day.month == month_start.month else ()
+            realised = round(sum(float(trade.realised_pnl or 0) for trade in rows), 2)
+            unknown = sum(1 for trade in rows if trade.realised_pnl is None)
+            days.append(ZeroDteCalendarDay(day, day.month == month_start.month, rows, realised, unknown))
+        weeks.append(tuple(days))
+    return ZeroDteCalendar("OTHER", month_start, tuple(weeks))
+
+
+def other_trade_return(trade: JournalTrade) -> float | None:
+    if trade.realised_pnl is None:
+        return None
+    if trade.opening_side == "DEBIT" and trade.entry_debit:
+        basis = trade.entry_debit * max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER
+    else:
+        basis = trade.max_risk
+    return None if basis in {None, 0} else trade.realised_pnl / basis
+
+
+def render_other_trade_history_row(trade: JournalTrade) -> str:
+    opened = journal_date(trade.opened_at)
+    closed = journal_date(trade.closed_at)
+    opening = (
+        f"Credit ${trade.entry_credit:,.2f}"
+        if trade.entry_credit is not None
+        else f"Debit ${trade.entry_debit:,.2f}"
+        if trade.entry_debit is not None
+        else "Unknown"
+    )
+    strategy = trade.strategy_type.replace("-", " ").title()
+    source = trade.realised_pnl_source.replace("_", " ").title() if trade.realised_pnl_source else "Unknown"
+    opened_label = f"{opened:%d %b %Y}" if opened else "Unknown"
+    closed_label = f"{closed:%d %b %Y} close" if closed else "Open"
+    return (
+        f'<tr data-symbol="{html.escape(trade.symbol.upper())}" data-strategy="{html.escape(trade.strategy_type)}">'
+        f"<td><strong>{opened_label}</strong><small>{closed_label}</small></td>"
+        f"<td><strong>{html.escape(trade.symbol)}</strong><small>{html.escape(strategy)}</small></td>"
+        f"<td>{html.escape(trade.expiration)}<small>{trade.dte_at_entry if trade.dte_at_entry is not None else '—'} DTE</small></td>"
+        f"<td>{html.escape(trade.strikes)}<small>{abs(trade.quantity)} contract{'s' if abs(trade.quantity) != 1 else ''}</small></td>"
+        f"<td>{html.escape(opening)}<small>Risk {html.escape(format_money(trade.max_risk))}</small></td>"
+        f'<td><strong class="{pnl_class(trade.realised_pnl)}">{html.escape(format_money(trade.realised_pnl))}</strong>'
+        f"<small>Return {html.escape(format_percent(other_trade_return(trade)))}</small></td>"
+        f"<td>{html.escape(format_percent(trade.premium_capture))}<small>{html.escape(source)}</small></td>"
+        f"<td><span class=\"status\">{html.escape(trade.status)}</span></td></tr>"
+    )
+
+
+def render_other_trades_dashboard_html(
+    trades: list[JournalTrade],
+    month_start: date,
+) -> str:
+    rows = other_trades_rows(trades)
+    dashboard = build_other_trades_calendar(rows, month_start)
+    stats = stat_block(rows)
+    month_label = month_start.strftime("%B %Y")
+    previous_month = shift_dashboard_month(month_start, -1)
+    next_month = shift_dashboard_month(month_start, 1)
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    symbols = sorted({trade.symbol.upper() for trade in rows})
+    strategies = sorted({trade.strategy_type for trade in rows})
+    symbol_options = "".join(f'<option value="{html.escape(symbol)}">{html.escape(symbol)}</option>' for symbol in symbols)
+    strategy_options = "".join(
+        f'<option value="{html.escape(strategy)}">{html.escape(strategy.replace("-", " ").title())}</option>'
+        for strategy in strategies
+    )
+    week_headers = "".join(f"<div>{label}</div>" for label in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Net"])
+    week_rows: list[str] = []
+    for week in dashboard.weeks:
+        days = "".join(render_zero_dte_day(day) for day in week)
+        week_rows.append(
+            '<div class="week-row">'
+            f"{days}<aside class=\"week-total\"><span>Week Net</span>"
+            f'<strong class="{pnl_class(zero_dte_week_total(week))}">{html.escape(format_money(zero_dte_week_total(week)))}</strong>'
+            f"<small>{sum(day.trade_count for day in week if day.in_month)} trades</small></aside></div>"
+        )
+    history_rows = "".join(render_other_trade_history_row(trade) for trade in reversed(rows))
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="refresh" content="{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</title>
+  <style>
+    :root {{ --bg:#f6f4ef; --surface:#fff; --ink:#1f2933; --muted:#667085; --line:#d6d3ca; --profit:#0b7a4b; --loss:#b42318; --flat:#475467; --accent:#2f5d8c; --warn:#b54708; }}
+    * {{ box-sizing:border-box }} body {{ margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif }}
+    main {{ width:min(1480px,calc(100vw - 32px));margin:auto;padding:24px 0 40px }}
+    h1,h2 {{ margin:0 }} .topbar {{ display:flex;justify-content:space-between;align-items:end;gap:16px;margin-bottom:18px }}
+    .subtitle,small {{ display:block;color:var(--muted);font-size:.78rem;margin-top:4px }}
+    .tabs {{ display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:18px }}
+    .tabs button {{ border:0;border-bottom:3px solid transparent;background:transparent;padding:10px 14px;font:inherit;font-weight:750;color:var(--muted);cursor:pointer }}
+    .tabs button[aria-selected="true"] {{ color:var(--accent);border-bottom-color:var(--accent) }}
+    .summary {{ display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:18px }}
+    .metric {{ border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:12px 14px }}
+    .metric span,.week-total span,.day footer {{ display:block;color:var(--muted);font-size:.78rem }} .metric strong {{ display:block;margin-top:4px;font-size:1.3rem }}
+    .nav {{ display:grid;grid-template-columns:1fr auto 1fr;align-items:center;border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:10px 12px;margin-bottom:14px }}
+    .nav a {{ color:var(--accent);font-weight:800;text-decoration:none }} .nav a:last-child {{ text-align:right }}
+    .calendar-wrap,.table-wrap {{ overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--surface) }}
+    .calendar {{ min-width:1080px }} .weekday-row,.week-row {{ display:grid;grid-template-columns:repeat(7,minmax(132px,1fr)) minmax(132px,.82fr) }}
+    .weekday-row {{ background:#ebe7dc }} .weekday-row div {{ padding:10px;font-size:.78rem;font-weight:700;text-transform:uppercase }}
+    .week-row {{ border-top:1px solid var(--line) }} .day,.week-total {{ min-height:116px;border-right:1px solid var(--line);padding:10px }}
+    .day header {{ display:flex;justify-content:space-between;margin-bottom:8px }} .day ul {{ list-style:none;margin:0;padding:0;display:grid;gap:5px }}
+    .day li {{ background:#f9fafb;padding:5px 8px;border-radius:6px }} .day li em {{ font-style:normal;font-weight:800 }} .outside {{ background:#f2f1ec;color:#98a2b3 }}
+    .week-total {{ border-right:0;background:#f5f8fb;display:flex;flex-direction:column;justify-content:center;gap:6px }}
+    .profit {{ color:var(--profit) }} .loss {{ color:var(--loss) }} .flat {{ color:var(--flat) }} .unknown,.unknown-note {{ color:var(--warn) }}
+    .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }}
+    select {{ display:block;margin-top:4px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font:inherit }}
+    table {{ width:100%;min-width:1120px;border-collapse:collapse;font-size:.86rem }} th {{ padding:10px;background:#ebe7dc;text-align:left;font-size:.72rem;text-transform:uppercase }}
+    td {{ padding:11px 10px;border-top:1px solid var(--line);vertical-align:top }} td>strong {{ display:block }} .status {{ font-size:.7rem;font-weight:800;background:#eef2f6;border-radius:999px;padding:4px 8px }}
+    .history-count {{ margin-left:auto;color:var(--accent);font-weight:800 }} [hidden] {{ display:none!important }}
+    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
+  </style>
+</head>
+<body><main>
+  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX, XSP and RUT families · generated {generated_at}</div></div></div>
+  <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
+  <section data-panel="calendar">
+    <div class="summary">
+      <div class="metric"><span>All-time Net</span><strong class="{pnl_class(stats.total_realised_pnl)}">{html.escape(format_money(stats.total_realised_pnl))}</strong></div>
+      <div class="metric"><span>Closed Trades</span><strong>{stats.closed_trades}</strong></div>
+      <div class="metric"><span>Win Rate</span><strong>{html.escape(format_percent(stats.win_rate))}</strong></div>
+      <div class="metric"><span>Expectancy</span><strong class="{pnl_class(stats.expectancy)}">{html.escape(format_money(stats.expectancy))}</strong></div>
+      <div class="metric"><span>Average P/L</span><strong class="{pnl_class(stats.average_pnl)}">{html.escape(format_money(stats.average_pnl))}</strong></div>
+      <div class="metric"><span>Avg Premium Capture</span><strong>{html.escape(format_percent(stats.average_premium_capture))}</strong></div>
+      <div class="metric"><span>Avg Debit Return</span><strong>{html.escape(format_percent(stats.average_return_on_debit))}</strong></div>
+      <div class="metric"><span>Open / Adjusted</span><strong>{stats.open_trades} / {stats.adjusted_trades}</strong></div>
+    </div>
+    <nav class="nav"><a href="?month={previous_month:%Y-%m}">← {previous_month:%b %Y}</a><h2>{month_label}</h2><a href="?month={next_month:%Y-%m}">{next_month:%b %Y} →</a></nav>
+    <div class="calendar-wrap"><div class="calendar"><div class="weekday-row">{week_headers}</div>{''.join(week_rows)}</div></div>
+  </section>
+  <section data-panel="history" hidden>
+    <div class="filters"><label>Symbol<select id="symbol-filter"><option value="ALL">All symbols</option>{symbol_options}</select></label><label>Strategy<select id="strategy-filter"><option value="ALL">All strategies</option>{strategy_options}</select></label><strong class="history-count"><span id="visible-count">{len(rows)}</span> trades</strong></div>
+    <div class="table-wrap"><table><thead><tr><th>Opened / closed</th><th>Symbol / strategy</th><th>Expiration</th><th>Strikes</th><th>Opening / risk</th><th>P/L / return</th><th>Capture / source</th><th>Status</th></tr></thead><tbody id="history-body">{history_rows}</tbody></table></div>
+  </section>
+  <script>(()=>{{
+    const tabs=[...document.querySelectorAll('[data-tab]')];
+    tabs.forEach(button=>button.addEventListener('click',()=>{{tabs.forEach(item=>item.setAttribute('aria-selected',String(item===button)));document.querySelectorAll('[data-panel]').forEach(panel=>panel.hidden=panel.dataset.panel!==button.dataset.tab);}}));
+    const symbol=document.querySelector('#symbol-filter'),strategy=document.querySelector('#strategy-filter'),rows=[...document.querySelectorAll('#history-body tr')];
+    const apply=()=>{{let visible=0;rows.forEach(row=>{{row.hidden=(symbol.value!=='ALL'&&row.dataset.symbol!==symbol.value)||(strategy.value!=='ALL'&&row.dataset.strategy!==strategy.value);if(!row.hidden)visible++;}});document.querySelector('#visible-count').textContent=visible;}};
+    symbol.addEventListener('change',apply);strategy.addEventListener('change',apply);
+  }})();</script>
+</main></body></html>"""
+
+
+def write_other_trades_dashboard(output: Path, account: str | None = None, month: str | None = None) -> Path:
+    month_start = parse_dashboard_month(month)
+    trades = other_trades_rows(journal_db.list_trades({"limit": 100000}, DB_PATH), account)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_other_trades_dashboard_html(trades, month_start), encoding="utf-8")
+    return output
+
+
+def show_other_trades_dashboard(args: argparse.Namespace) -> None:
+    try:
+        output = write_other_trades_dashboard(
+            Path(getattr(args, "output", DEFAULT_OTHER_TRADES_DASHBOARD_PATH)),
+            getattr(args, "account", None),
+            getattr(args, "month", None),
+        ).resolve()
+    except ValueError as exc:
+        console.print(Panel(str(exc), title="Dashboard Error", border_style="red", box=box.ROUNDED))
+        return
+    if getattr(args, "open", False):
+        webbrowser.open(output.as_uri())
+    console.print(Panel(f"Dashboard written to {output}", title=OTHER_TRADES_DASHBOARD_TITLE, border_style="cyan", box=box.ROUNDED))
 
 
 def dashboard_trade_detail_source(
@@ -9207,6 +9613,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog="""Daily workflow:
   toc dashboard     Sync latest trades, then open the dashboard
+  toc other         Sync, backfill, and open all non-SPX/XSP/RUT trades
   toc sync          Sync latest account activity into the journal
   toc m             Review open positions and alerts
   toc journal       Review open and closed trades
@@ -9402,6 +9809,17 @@ More detail:
         default=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
         help="Ignored local directory containing dashboard trade screenshots.",
     )
+    sync_p.add_argument(
+        "--other-history-backfill-days",
+        type=int,
+        default=0,
+        help="Backfill closed non-SPX/XSP/RUT option trades from account history; set 0 to disable.",
+    )
+    sync_p.add_argument(
+        "--other-dashboard-output",
+        default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
+        help="Persistent all-other-trades dashboard HTML path updated after each sync.",
+    )
 
     history_import_p = sub.add_parser("history-import", help="Fetch and store raw tastytrade account history.")
     history_import_p.add_argument("--start-date", type=parse_cli_date, required=True)
@@ -9593,6 +10011,51 @@ More detail:
         open=True,
     )
 
+    other_quick_dashboard_p = sub.add_parser(
+        "other-dashboard",
+        aliases=["other"],
+        help="Sync, backfill, and open the dashboard for every trade except SPX, XSP and RUT.",
+    )
+    other_quick_dashboard_p.add_argument("--month", help="Month to open as YYYY-MM. Defaults to the current month.")
+    other_quick_dashboard_p.add_argument("--account", help="Tastytrade account number when an explicit account is required.")
+    other_quick_dashboard_p.add_argument(
+        "--history-days",
+        dest="other_history_backfill_days",
+        type=int,
+        default=365,
+        help="Account-history lookback in days. Defaults to 365; set 0 to skip history backfill.",
+    )
+    other_quick_dashboard_p.add_argument(
+        "--output",
+        default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
+        help="All-other-trades dashboard HTML path.",
+    )
+    other_quick_dashboard_p.add_argument("--no-open", dest="open", action="store_false", help="Write without opening the dashboard.")
+    other_quick_dashboard_p.set_defaults(
+        quote_timeout=6,
+        debug=False,
+        debug_fills=False,
+        debug_adjustments=False,
+        index_0dte_backfill_days=7,
+        dashboard_output=str(DEFAULT_INDEX_0DTE_DASHBOARD_PATH),
+        no_dashboard=False,
+        dashboard_transactions_cache=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
+        dashboard_transactions_start=None,
+        no_dashboard_transactions_api=False,
+        dashboard_screenshot_dir=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
+        other_dashboard_output=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
+        open=True,
+    )
+
+    other_dashboard_p = sub.add_parser(
+        "other-trades-dashboard",
+        help="Build the all-other-trades dashboard from the local journal without syncing.",
+    )
+    other_dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
+    other_dashboard_p.add_argument("--account", help="Only include journal rows for this source account.")
+    other_dashboard_p.add_argument("--output", default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH))
+    other_dashboard_p.add_argument("--open", action="store_true", help="Open the generated dashboard.")
+
     dashboard_p = sub.add_parser("spx-0dte-dashboard", help="Build a browser calendar dashboard for index 0DTE journal trades.")
     dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
     dashboard_p.add_argument("--symbol", default="INDEX", help="Symbol set to include. Defaults to INDEX (SPX/SPXW/RUT/RUTW); use SPX or RUT for one index.")
@@ -9643,6 +10106,10 @@ async def dispatch_command(args: argparse.Namespace) -> None:
     elif args.command == "dashboard":
         await sync_journal(args)
         show_zero_dte_dashboard(args)
+    elif args.command in {"other-dashboard", "other"}:
+        args.other_dashboard_output = args.output
+        await sync_journal(args)
+        show_other_trades_dashboard(args)
     elif args.command == "history-import":
         await history_import(args)
     elif args.command == "history-raw":
@@ -9675,6 +10142,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         show_stats(args)
     elif args.command == "spx-0dte-dashboard":
         show_zero_dte_dashboard(args)
+    elif args.command == "other-trades-dashboard":
+        show_other_trades_dashboard(args)
 
 
 def main() -> None:

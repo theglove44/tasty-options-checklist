@@ -54,6 +54,7 @@ Do not describe planned or desired behavior as current behavior.
 - `stats` prints overall stats and group stats by strategy, symbol, and DTE.
 - `sync-journal` prints index 0DTE history backfill imported/skipped counts when the recent account-history backfill is enabled.
 - `sync-journal` prints the persistent 0DTE dashboard update status when a dashboard output path is configured.
+- `sync-journal` prints non-index history imported/skipped counts when `--other-history-backfill-days` is enabled and reports the all-other-trades dashboard update status when configured.
 - `dashboard` prints the normal journal-sync result before starting the local dashboard server; it does not silently skip the tastytrade refresh.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
 - `history-journal-repair-preview` uses a compact default table; selecting one `--suggestion-id` shows full evidence, legs, reason, next step, and current apply eligibility.
@@ -71,6 +72,8 @@ Do not describe planned or desired behavior as current behavior.
 - Normal closing orders tally to the dashboard on gross fill cashflows. Cash-settled exits tally on gross opening credit plus broker settlement totals because the journal includes cash-settlement fees in the closing cashflow.
 - Generated dashboard HTML refreshes every 30 seconds so the persistent file can stay open in a browser while later syncs rewrite it.
 - Dashboard totals do not include trades with unknown realised P/L; those trades stay visible as unresolved entries.
+- The all-other-trades dashboard uses the Premium Popper visual style but remains a separate view. It excludes SPX/SPXW, XSP/XSPW, and RUT/RUTW and shows all-time net P/L, closed trades, win rate, expectancy, average P/L, average premium capture, average debit return, and open/adjusted counts.
+- Its calendar includes non-0DTE trades by opening date. Its history table shows opened/closed dates, symbol, strategy, expiration, DTE, strikes, quantity, opening price, max risk, realised P/L, return, premium capture, P/L source, and status, with symbol and strategy filters.
 
 ## Do Not
 

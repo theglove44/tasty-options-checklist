@@ -11,5 +11,7 @@ index-0dte-dashboard-*.html
 index-0dte-dashboard.html
 index-0dte-transactions.json
 index-0dte-trade-images/
+other-trades-dashboard.html
+other-trades-dashboard-*.html
 *.egg-info/
 .DS_Store

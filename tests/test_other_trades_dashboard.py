@@ -1,0 +1,104 @@
+from datetime import date
+
+from journal.models import JournalTrade
+from tasty_checklist import (
+    build_other_trades_calendar,
+    build_parser,
+    other_history_trades_from_records,
+    other_trades_rows,
+    render_other_trades_dashboard_html,
+)
+
+
+def trade(symbol: str, pnl: float | None = 125.0) -> JournalTrade:
+    return JournalTrade(
+        trade_id=f"trade-{symbol}",
+        opened_at="2026-06-03T14:00:00+00:00",
+        closed_at="2026-06-05T14:00:00+00:00" if pnl is not None else None,
+        symbol=symbol,
+        strategy_type="put-credit-spread",
+        expiration="2026-07-17",
+        dte_at_entry=44,
+        quantity=1,
+        strikes="500/495P",
+        entry_credit=1.25,
+        exit_debit=0.50 if pnl is not None else None,
+        max_risk=375.0,
+        realised_pnl=pnl,
+        pnl_pct_of_max=(pnl / 375.0) if pnl is not None else None,
+        winner=pnl is not None and pnl > 0,
+        status="CLOSED" if pnl is not None else "OPEN",
+        opening_side="CREDIT",
+        premium_capture=(pnl / 125.0) if pnl is not None else None,
+        realised_pnl_source="FILL_RECONCILED" if pnl is not None else "UNKNOWN",
+    )
+
+
+def history_record(symbol: str, action: str, price: float, timestamp: str, order_id: str) -> dict:
+    return {
+        "raw": {
+            "symbol": symbol,
+            "action": action,
+            "quantity": 1,
+            "price": price,
+            "executed-at": timestamp,
+            "ext-global-order-number": order_id,
+            "underlying-symbol": "QQQ",
+        }
+    }
+
+
+def test_other_dashboard_excludes_all_requested_index_families():
+    rows = other_trades_rows([trade("SPY"), trade("SPX"), trade("SPXW"), trade("XSP"), trade("RUTW")])
+
+    assert [row.symbol for row in rows] == ["SPY"]
+
+
+def test_other_dashboard_calendar_includes_non_zero_dte_trades():
+    dashboard = build_other_trades_calendar([trade("SPY")], date(2026, 6, 1))
+
+    assert dashboard.trade_count == 1
+    assert dashboard.days[date(2026, 6, 3)].realised_pnl == 125.0
+
+
+def test_other_dashboard_renders_history_and_backfilled_metrics():
+    rendered = render_other_trades_dashboard_html([trade("SPY")], date(2026, 6, 1))
+
+    assert "All Other Trades" in rendered
+    assert "SPX, XSP and RUT" in rendered
+    assert "Win Rate" in rendered
+    assert "Avg Premium Capture" in rendered
+    assert "SPY" in rendered
+    assert "44 DTE" in rendered
+    assert "Fill Reconciled" in rendered
+
+
+def test_other_history_backfill_reconstructs_non_index_spread_metrics():
+    records = [
+        history_record("QQQ   260717P00500000", "Sell to Open", 2.00, "2026-06-03T14:00:00+00:00", "open-1"),
+        history_record("QQQ   260717P00495000", "Buy to Open", 1.00, "2026-06-03T14:00:00+00:00", "open-1"),
+        history_record("QQQ   260717P00500000", "Buy to Close", 0.70, "2026-06-05T14:00:00+00:00", "close-1"),
+        history_record("QQQ   260717P00495000", "Sell to Close", 0.30, "2026-06-05T14:00:00+00:00", "close-1"),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    result = trades[0]
+    assert result.symbol == "QQQ"
+    assert result.dte_at_entry == 44
+    assert result.entry_credit == 1.0
+    assert result.max_risk == 400.0
+    assert result.realised_pnl == 60.0
+    assert result.pnl_pct_of_max == 0.15
+    assert result.premium_capture == 0.6
+    assert result.realised_pnl_source == "FILL_RECONCILED"
+
+
+def test_other_dashboard_quick_command_defaults_to_one_year_history():
+    args = build_parser().parse_args(["other-dashboard", "--no-open"])
+
+    assert args.other_history_backfill_days == 365
+    assert args.output == "other-trades-dashboard.html"
+    assert args.open is False
