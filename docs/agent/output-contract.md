@@ -54,6 +54,7 @@ Do not describe planned or desired behavior as current behavior.
 - `stats` prints overall stats and group stats by strategy, symbol, and DTE.
 - `sync-journal` prints index 0DTE history backfill imported/skipped counts when the recent account-history backfill is enabled.
 - `sync-journal` prints the persistent 0DTE dashboard update status when a dashboard output path is configured.
+- `dashboard` prints the normal journal-sync result before starting the local dashboard server; it does not silently skip the tastytrade refresh.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
 - `history-journal-repair-preview` uses a compact default table; selecting one `--suggestion-id` shows full evidence, legs, reason, next step, and current apply eligibility.
 - `history-journal-apply` labels dry-run, confirmed, and refused outcomes explicitly. Dry runs confirm that no journal rows or trade events changed; confirmed applies report one journal row changed and zero trade events changed.

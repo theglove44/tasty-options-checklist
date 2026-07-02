@@ -9206,6 +9206,7 @@ def build_parser() -> argparse.ArgumentParser:
             "options scanning, position monitoring, journaling, and read-only assistant workflows."
         ),
         epilog="""Daily workflow:
+  toc dashboard     Sync latest trades, then open the dashboard
   toc sync          Sync latest account activity into the journal
   toc m             Review open positions and alerts
   toc journal       Review open and closed trades
@@ -9563,6 +9564,35 @@ More detail:
     stats_p.add_argument("--json", action="store_true")
     stats_p.add_argument("--telegram", action="store_true")
 
+    quick_dashboard_p = sub.add_parser(
+        "dashboard",
+        help="Sync latest journal trades, then open the screenshot-enabled index 0DTE dashboard.",
+    )
+    quick_dashboard_p.add_argument("--month", help="Month to open as YYYY-MM. Defaults to the current month.")
+    quick_dashboard_p.add_argument("--account", help="Tastytrade account number when an explicit account is required.")
+    quick_dashboard_p.add_argument("--port", type=int, default=8765, help="Local dashboard server port. Defaults to 8765.")
+    quick_dashboard_p.set_defaults(
+        quote_timeout=6,
+        debug=False,
+        debug_fills=False,
+        debug_adjustments=False,
+        index_0dte_backfill_days=7,
+        dashboard_output=str(DEFAULT_INDEX_0DTE_DASHBOARD_PATH),
+        no_dashboard=False,
+        dashboard_transactions_cache=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
+        dashboard_transactions_start=None,
+        no_dashboard_transactions_api=False,
+        dashboard_screenshot_dir=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
+        symbol="INDEX",
+        output=str(DEFAULT_INDEX_0DTE_DASHBOARD_PATH),
+        transactions_csv=None,
+        transactions_start=None,
+        transactions_cache=str(DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH),
+        screenshot_dir=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
+        serve=True,
+        open=True,
+    )
+
     dashboard_p = sub.add_parser("spx-0dte-dashboard", help="Build a browser calendar dashboard for index 0DTE journal trades.")
     dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
     dashboard_p.add_argument("--symbol", default="INDEX", help="Symbol set to include. Defaults to INDEX (SPX/SPXW/RUT/RUTW); use SPX or RUT for one index.")
@@ -9610,6 +9640,9 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await monitor(args)
     elif args.command == "sync-journal":
         await sync_journal(args)
+    elif args.command == "dashboard":
+        await sync_journal(args)
+        show_zero_dte_dashboard(args)
     elif args.command == "history-import":
         await history_import(args)
     elif args.command == "history-raw":

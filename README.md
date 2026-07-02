@@ -31,6 +31,7 @@ Fill in `.env` with your tastytrade OAuth `client_secret` and personal grant
 .venv/bin/python tasty_checklist.py scan-watchlist SPY QQQ IWM NVDA
 .venv/bin/python tasty_checklist.py monitor
 .venv/bin/python tasty_checklist.py sync-journal
+toc dashboard
 .venv/bin/python tasty_checklist.py journal --open --debug-live-pnl
 .venv/bin/python tasty_checklist.py journal-set-exit TRADE_ID --exit-price 0.55
 .venv/bin/python tasty_checklist.py stats
@@ -80,6 +81,12 @@ choose another file or `--no-dashboard` to skip the dashboard write. `journal`
 displays stored trades with filters such as `--open`, `--closed`, `--symbol`,
 `--strategy`, `--only-winners`, and `--only-losers`. Use `journal-set-exit` to
 manually set a closing fill for a stored trade.
+
+`toc dashboard` is the normal dashboard launcher. It runs `sync-journal` first,
+refreshes the tastytrade transaction-detail cache, regenerates the current
+index dashboard, and then opens the screenshot-enabled local server. Use
+`toc d` as the shortest alias. Optional overrides remain available, for example
+`toc dashboard --month 2026-06 --port 8766`.
 
 `spx-0dte-dashboard` can also write a standalone dated HTML month calendar for
 index 0DTE journal rows. The default `INDEX` view includes `SPX`/`SPXW` and

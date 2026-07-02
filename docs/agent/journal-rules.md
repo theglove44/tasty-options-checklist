@@ -46,6 +46,7 @@ Do not describe planned or desired behavior as current behavior.
   - `.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id ID`
   - `.venv/bin/python tasty_checklist.py spx-0dte-add`
   - `.venv/bin/python tasty_checklist.py spx-0dte-dashboard`
+  - `toc dashboard`
 - `journal` filters confirmed by help/code:
   - `--open`
   - `--closed`
@@ -79,6 +80,7 @@ Do not describe planned or desired behavior as current behavior.
 - Stats count active `ADJUSTED` and `REVIEW` rows as open lifecycle trades but exclude linked split-repair marker rows from active open counts; unknown adjustment P/L is not included in realised expectancy.
 - `spx-0dte-add` manually creates SPX-only zero-DTE journal rows for dashboard use; it sets expiration to the trade date, `dte_at_entry = 0`, and marks realised P/L as `MANUAL` when `--pnl` is provided.
 - `spx-0dte-dashboard` writes a standalone HTML month calendar from journal rows for a selected symbol set, defaulting to `INDEX`.
+- `toc dashboard` (or `toc d`) is the one-command launcher: it runs the normal `sync-journal` workflow first, including API transaction-detail refresh and dashboard regeneration, then opens the screenshot-enabled localhost dashboard.
 - The dashboard's default `INDEX` view includes `SPX`/`SPXW` and `RUT`/`RUTW`; use `--symbol SPX` or `--symbol RUT` for one index.
 - The generated dashboard HTML includes a 30-second browser refresh so an open persistent file reloads after later syncs update it.
 - Dashboard inclusion requires an SPX/SPXW or RUT/RUTW zero-DTE journal row classified as a `put-credit-spread` or `call-credit-spread` with exactly two recorded legs. Iron flies, iron condors, other strategies, and rows without a clean two-leg structure are excluded.

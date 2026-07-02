@@ -2701,6 +2701,39 @@ def test_zero_dte_dashboard_parser_defaults_to_index_view():
     assert args.port == 8765
 
 
+def test_quick_dashboard_parser_syncs_and_serves_with_one_command():
+    args = build_parser().parse_args(["dashboard"])
+
+    assert args.dashboard_output == "index-0dte-dashboard.html"
+    assert args.dashboard_transactions_cache == "index-0dte-transactions.json"
+    assert args.output == "index-0dte-dashboard.html"
+    assert args.screenshot_dir == "index-0dte-trade-images"
+    assert args.index_0dte_backfill_days == 7
+    assert args.serve is True
+    assert args.open is True
+    assert args.port == 8765
+
+
+def test_quick_dashboard_dispatch_syncs_before_opening(monkeypatch):
+    events = []
+
+    async def fake_sync(args):
+        events.append(("sync", args.command))
+
+    def fake_show(args):
+        events.append(("show", args.command))
+
+    monkeypatch.setattr(checklist_module, "sync_journal", fake_sync)
+    monkeypatch.setattr(checklist_module, "show_zero_dte_dashboard", fake_show)
+
+    args = build_parser().parse_args(["dashboard", "--month", "2026-06", "--port", "8766"])
+    asyncio.run(checklist_module.dispatch_command(args))
+
+    assert events == [("sync", "dashboard"), ("show", "dashboard")]
+    assert args.month == "2026-06"
+    assert args.port == 8766
+
+
 def test_zero_dte_dashboard_reports_port_conflict_without_opening_browser(tmp_path, monkeypatch, capsys):
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "dashboard.html"
