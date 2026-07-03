@@ -1,12 +1,15 @@
+from argparse import Namespace
 from datetime import date
 
 from journal.models import JournalTrade
+import tasty_checklist as checklist_module
 from tasty_checklist import (
     build_other_trades_calendar,
     build_parser,
     other_history_trades_from_records,
     other_trades_rows,
     render_other_trades_dashboard_html,
+    show_other_trades_dashboard,
 )
 
 
@@ -102,3 +105,55 @@ def test_other_dashboard_quick_command_defaults_to_one_year_history():
     assert args.other_history_backfill_days == 365
     assert args.output == "other-trades-dashboard.html"
     assert args.open is False
+    assert args.serve is True
+    assert args.port == 8766
+
+
+def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_path):
+    output = tmp_path / "other-dashboard.html"
+    rendered_months = []
+
+    def fake_write(path, account=None, month=None):
+        rendered_months.append(month)
+        path.write_text(f"month={month}", encoding="utf-8")
+        return path
+
+    class FakeServer:
+        def __init__(self, render_month):
+            self.render_month = render_month
+            self.closed = False
+
+        def serve_forever(self):
+            assert self.render_month("2026-06") == "month=2026-06"
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            self.closed = True
+
+    captured = {}
+
+    def fake_create(path, screenshot_dir, port, render_month):
+        captured["path"] = path
+        captured["port"] = port
+        captured["server"] = FakeServer(render_month)
+        return captured["server"]
+
+    monkeypatch.setattr(checklist_module, "write_other_trades_dashboard", fake_write)
+    monkeypatch.setattr(checklist_module, "create_dashboard_server", fake_create)
+
+    show_other_trades_dashboard(
+        Namespace(
+            output=str(output),
+            account=None,
+            month="2026-07",
+            serve=True,
+            port=8766,
+            screenshot_dir=str(tmp_path / "images"),
+            open=False,
+        )
+    )
+
+    assert rendered_months == ["2026-07", "2026-06"]
+    assert captured["path"] == output.resolve()
+    assert captured["port"] == 8766
+    assert captured["server"].closed is True

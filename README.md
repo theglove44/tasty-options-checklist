@@ -95,8 +95,10 @@ can be matched, and opens `other-trades-dashboard.html`. This separate dashboard
 includes every journaled symbol except the SPX/SPXW, XSP/XSPW, and RUT/RUTW
 families. It shows all-time performance metrics, a monthly trade calendar, and a
 filterable history table with DTE, opening price, risk, realised P/L, return,
-premium capture, and P/L source. Use `--history-days N` to change the backfill
-window or `--no-open` to regenerate the file without opening it.
+premium capture, and P/L source. It serves the dashboard on localhost so the
+previous/next month links regenerate the calendar. Use `--history-days N` to
+change the backfill window, `--port N` to change port 8766, or `--no-serve` to
+write a static file without interactive month navigation.
 
 `spx-0dte-dashboard` can also write a standalone dated HTML month calendar for
 index 0DTE journal rows. The default `INDEX` view includes `SPX`/`SPXW` and

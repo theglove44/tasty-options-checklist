@@ -101,6 +101,7 @@ INDEX_0DTE_DASHBOARD_TITLE = "Anti-Vestor Premium Popper Trades"
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 DEFAULT_OTHER_TRADES_DASHBOARD_PATH = Path("other-trades-dashboard.html")
+DEFAULT_OTHER_TRADES_SCREENSHOT_DIR = Path("other-trades-trade-images")
 OTHER_TRADES_DASHBOARD_TITLE = "All Other Trades"
 OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "XSP", "XSPW", "RUT", "RUTW"}
 OTHER_TRADES_HISTORY_STRATEGIES = {
@@ -8061,6 +8062,53 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
     except ValueError as exc:
         console.print(Panel(str(exc), title="Dashboard Error", border_style="red", box=box.ROUNDED))
         return
+    if getattr(args, "serve", False):
+        port = int(getattr(args, "port", 8766))
+        url = f"http://127.0.0.1:{port}/"
+
+        def render_requested_month(month_value: str) -> str:
+            parse_dashboard_month(month_value)
+            month_output = write_other_trades_dashboard(
+                output,
+                getattr(args, "account", None),
+                month_value,
+            )
+            return month_output.read_text(encoding="utf-8")
+
+        try:
+            server = create_dashboard_server(
+                output,
+                Path(getattr(args, "screenshot_dir", DEFAULT_OTHER_TRADES_SCREENSHOT_DIR)),
+                port,
+                render_requested_month,
+            )
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                message = (
+                    f"Port {port} is already in use, usually by an earlier dashboard server.\n"
+                    "Stop the earlier terminal with Ctrl+C, or restart with a different port such as --port 8767."
+                )
+            else:
+                message = f"Dashboard server could not start: {exc}"
+            console.print(Panel(message, title="Dashboard Server Error", border_style="red", box=box.ROUNDED))
+            return
+        if getattr(args, "open", False):
+            webbrowser.open(url)
+        console.print(
+            Panel(
+                f"Dashboard available at {url}\nMonth navigation is enabled.\nPress Ctrl+C to stop.",
+                title=OTHER_TRADES_DASHBOARD_TITLE,
+                border_style="cyan",
+                box=box.ROUNDED,
+            )
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            console.print("Dashboard server stopped.")
+        finally:
+            server.server_close()
+        return
     if getattr(args, "open", False):
         webbrowser.open(output.as_uri())
     console.print(Panel(f"Dashboard written to {output}", title=OTHER_TRADES_DASHBOARD_TITLE, border_style="cyan", box=box.ROUNDED))
@@ -10030,7 +10078,9 @@ More detail:
         default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
         help="All-other-trades dashboard HTML path.",
     )
-    other_quick_dashboard_p.add_argument("--no-open", dest="open", action="store_false", help="Write without opening the dashboard.")
+    other_quick_dashboard_p.add_argument("--port", type=int, default=8766, help="Local dashboard server port. Defaults to 8766.")
+    other_quick_dashboard_p.add_argument("--no-serve", dest="serve", action="store_false", help="Write the dashboard without starting localhost month navigation.")
+    other_quick_dashboard_p.add_argument("--no-open", dest="open", action="store_false", help="Do not open the browser automatically.")
     other_quick_dashboard_p.set_defaults(
         quote_timeout=6,
         debug=False,
@@ -10044,6 +10094,8 @@ More detail:
         no_dashboard_transactions_api=False,
         dashboard_screenshot_dir=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
         other_dashboard_output=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
+        screenshot_dir=str(DEFAULT_OTHER_TRADES_SCREENSHOT_DIR),
+        serve=True,
         open=True,
     )
 
@@ -10054,6 +10106,9 @@ More detail:
     other_dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
     other_dashboard_p.add_argument("--account", help="Only include journal rows for this source account.")
     other_dashboard_p.add_argument("--output", default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH))
+    other_dashboard_p.add_argument("--serve", action="store_true", help="Serve on localhost so month navigation can regenerate the calendar.")
+    other_dashboard_p.add_argument("--port", type=int, default=8766, help="Local dashboard server port. Defaults to 8766.")
+    other_dashboard_p.add_argument("--screenshot-dir", default=str(DEFAULT_OTHER_TRADES_SCREENSHOT_DIR), help=argparse.SUPPRESS)
     other_dashboard_p.add_argument("--open", action="store_true", help="Open the generated dashboard.")
 
     dashboard_p = sub.add_parser("spx-0dte-dashboard", help="Build a browser calendar dashboard for index 0DTE journal trades.")
