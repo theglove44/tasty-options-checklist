@@ -8005,7 +8005,6 @@ def render_other_trades_dashboard_html(
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</title>
   <style>
@@ -8076,6 +8075,7 @@ def render_other_trades_dashboard_html(
     const apply=()=>{{let visible=0;rows.forEach(row=>{{row.hidden=(symbol.value!=='ALL'&&row.dataset.symbol!==symbol.value)||(strategy.value!=='ALL'&&row.dataset.strategy!==strategy.value);if(!row.hidden)visible++;}});document.querySelector('#visible-count').textContent=visible;}};
     symbol.addEventListener('change',apply);strategy.addEventListener('change',apply);
     selectTab(new URLSearchParams(window.location.search).get('view')||'calendar',false);
+    window.setTimeout(()=>window.location.reload(),{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS * 1000});
   }})();</script>
 </main></body></html>"""
 

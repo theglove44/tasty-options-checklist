@@ -102,6 +102,8 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "SPY" in rendered
     assert "44 DTE" in rendered
     assert "Fill Reconciled" in rendered
+    assert '<meta http-equiv="refresh"' not in rendered
+    assert "window.setTimeout(()=>window.location.reload(),30000)" in rendered
 
 
 def test_other_history_backfill_reconstructs_non_index_spread_metrics():
