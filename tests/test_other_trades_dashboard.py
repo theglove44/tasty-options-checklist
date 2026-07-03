@@ -7,17 +7,22 @@ from tasty_checklist import (
     build_other_trades_calendar,
     build_parser,
     other_history_trades_from_records,
+    other_trades_monthly_net,
     other_trades_rows,
     render_other_trades_dashboard_html,
     show_other_trades_dashboard,
 )
 
 
-def trade(symbol: str, pnl: float | None = 125.0) -> JournalTrade:
+def trade(
+    symbol: str,
+    pnl: float | None = 125.0,
+    opened_at: str = "2026-06-03T14:00:00+00:00",
+) -> JournalTrade:
     return JournalTrade(
-        trade_id=f"trade-{symbol}",
-        opened_at="2026-06-03T14:00:00+00:00",
-        closed_at="2026-06-05T14:00:00+00:00" if pnl is not None else None,
+        trade_id=f"trade-{symbol}-{opened_at}",
+        opened_at=opened_at,
+        closed_at=opened_at if pnl is not None else None,
         symbol=symbol,
         strategy_type="put-credit-spread",
         expiration="2026-07-17",
@@ -62,6 +67,29 @@ def test_other_dashboard_calendar_includes_non_zero_dte_trades():
 
     assert dashboard.trade_count == 1
     assert dashboard.days[date(2026, 6, 3)].realised_pnl == 125.0
+
+
+def test_other_dashboard_annual_view_has_one_net_figure_per_month():
+    trades = [
+        trade("SPY", 125.0),
+        trade("QQQ", -75.0, "2026-07-08T14:00:00+00:00"),
+        trade("SPX", 999.0),
+        trade("AAPL", None, "2026-07-09T14:00:00+00:00"),
+    ]
+
+    monthly = other_trades_monthly_net(trades, 2026)
+    rendered = render_other_trades_dashboard_html(trades, date(2026, 7, 1))
+
+    assert len(monthly) == 12
+    assert monthly[date(2026, 6, 1)] == 125.0
+    assert monthly[date(2026, 7, 1)] == -75.0
+    assert rendered.count('class="month-summary ') == 12
+    assert "12-month view" in rendered
+    assert "2026 monthly net P/L" in rendered
+    assert 'href="?month=2026-06&amp;view=calendar"' in rendered
+    assert "+$125" in rendered
+    assert "-$75" in rendered
+    assert "<strong>$0</strong>" in rendered
 
 
 def test_other_dashboard_renders_history_and_backfilled_metrics():

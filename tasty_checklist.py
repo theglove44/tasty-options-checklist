@@ -7909,6 +7909,21 @@ def build_other_trades_calendar(trades: list[JournalTrade], month_start: date) -
     return ZeroDteCalendar("OTHER", month_start, tuple(weeks))
 
 
+def other_trades_monthly_net(trades: list[JournalTrade], year: int) -> dict[date, float]:
+    totals = {date(year, month, 1): 0.0 for month in range(1, 13)}
+    for trade in other_trades_rows(trades):
+        opened_on = journal_date(trade.opened_at)
+        if opened_on is None or opened_on.year != year or trade.realised_pnl is None:
+            continue
+        month_start = opened_on.replace(day=1)
+        totals[month_start] = round(totals[month_start] + float(trade.realised_pnl), 2)
+    return totals
+
+
+def format_monthly_net(value: float) -> str:
+    return "$0" if value == 0 else format_money(value)
+
+
 def other_trade_return(trade: JournalTrade) -> float | None:
     if trade.realised_pnl is None:
         return None
@@ -7957,6 +7972,9 @@ def render_other_trades_dashboard_html(
     month_label = month_start.strftime("%B %Y")
     previous_month = shift_dashboard_month(month_start, -1)
     next_month = shift_dashboard_month(month_start, 1)
+    previous_year = month_start.year - 1
+    next_year = month_start.year + 1
+    monthly_net = other_trades_monthly_net(rows, month_start.year)
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     symbols = sorted({trade.symbol.upper() for trade in rows})
     strategies = sorted({trade.strategy_type for trade in rows})
@@ -7976,6 +7994,13 @@ def render_other_trades_dashboard_html(
             f"<small>{sum(day.trade_count for day in week if day.in_month)} trades</small></aside></div>"
         )
     history_rows = "".join(render_other_trade_history_row(trade) for trade in reversed(rows))
+    year_months = "".join(
+        (
+            f'<a class="month-summary {pnl_class(net)}" href="?month={month:%Y-%m}&amp;view=calendar">'
+            f"<span>{month:%B}</span><strong>{html.escape(format_monthly_net(net))}</strong></a>"
+        )
+        for month, net in monthly_net.items()
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -8005,17 +8030,21 @@ def render_other_trades_dashboard_html(
     .day li {{ background:#f9fafb;padding:5px 8px;border-radius:6px }} .day li em {{ font-style:normal;font-weight:800 }} .outside {{ background:#f2f1ec;color:#98a2b3 }}
     .week-total {{ border-right:0;background:#f5f8fb;display:flex;flex-direction:column;justify-content:center;gap:6px }}
     .profit {{ color:var(--profit) }} .loss {{ color:var(--loss) }} .flat {{ color:var(--flat) }} .unknown,.unknown-note {{ color:var(--warn) }}
+    .year-grid {{ display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px }}
+    .month-summary {{ min-height:132px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);text-decoration:none }}
+    .month-summary span {{ color:var(--muted);font-size:.82rem;font-weight:800;text-transform:uppercase }} .month-summary strong {{ font-size:1.75rem }}
+    .month-summary.profit {{ border-color:#9bd7bc;background:#f2fbf6 }} .month-summary.loss {{ border-color:#f4aaa5;background:#fff5f4 }} .month-summary:hover {{ box-shadow:0 3px 12px rgba(31,41,51,.12) }}
     .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }}
     select {{ display:block;margin-top:4px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font:inherit }}
     table {{ width:100%;min-width:1120px;border-collapse:collapse;font-size:.86rem }} th {{ padding:10px;background:#ebe7dc;text-align:left;font-size:.72rem;text-transform:uppercase }}
     td {{ padding:11px 10px;border-top:1px solid var(--line);vertical-align:top }} td>strong {{ display:block }} .status {{ font-size:.7rem;font-weight:800;background:#eef2f6;border-radius:999px;padding:4px 8px }}
     .history-count {{ margin-left:auto;color:var(--accent);font-weight:800 }} [hidden] {{ display:none!important }}
-    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
+    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary,.year-grid {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
   </style>
 </head>
 <body><main>
   <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX, XSP and RUT families · generated {generated_at}</div></div></div>
-  <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
+  <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="year" aria-selected="false">12-month view</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
   <section data-panel="calendar">
     <div class="summary">
       <div class="metric"><span>All-time Net</span><strong class="{pnl_class(stats.total_realised_pnl)}">{html.escape(format_money(stats.total_realised_pnl))}</strong></div>
@@ -8027,8 +8056,12 @@ def render_other_trades_dashboard_html(
       <div class="metric"><span>Avg Debit Return</span><strong>{html.escape(format_percent(stats.average_return_on_debit))}</strong></div>
       <div class="metric"><span>Open / Adjusted</span><strong>{stats.open_trades} / {stats.adjusted_trades}</strong></div>
     </div>
-    <nav class="nav"><a href="?month={previous_month:%Y-%m}">← {previous_month:%b %Y}</a><h2>{month_label}</h2><a href="?month={next_month:%Y-%m}">{next_month:%b %Y} →</a></nav>
+    <nav class="nav"><a href="?month={previous_month:%Y-%m}&amp;view=calendar">← {previous_month:%b %Y}</a><h2>{month_label}</h2><a href="?month={next_month:%Y-%m}&amp;view=calendar">{next_month:%b %Y} →</a></nav>
     <div class="calendar-wrap"><div class="calendar"><div class="weekday-row">{week_headers}</div>{''.join(week_rows)}</div></div>
+  </section>
+  <section data-panel="year" hidden>
+    <nav class="nav"><a href="?month={previous_year}-01&amp;view=year">← {previous_year}</a><h2>{month_start.year} monthly net P/L</h2><a href="?month={next_year}-01&amp;view=year">{next_year} →</a></nav>
+    <div class="year-grid">{year_months}</div>
   </section>
   <section data-panel="history" hidden>
     <div class="filters"><label>Symbol<select id="symbol-filter"><option value="ALL">All symbols</option>{symbol_options}</select></label><label>Strategy<select id="strategy-filter"><option value="ALL">All strategies</option>{strategy_options}</select></label><strong class="history-count"><span id="visible-count">{len(rows)}</span> trades</strong></div>
@@ -8036,10 +8069,13 @@ def render_other_trades_dashboard_html(
   </section>
   <script>(()=>{{
     const tabs=[...document.querySelectorAll('[data-tab]')];
-    tabs.forEach(button=>button.addEventListener('click',()=>{{tabs.forEach(item=>item.setAttribute('aria-selected',String(item===button)));document.querySelectorAll('[data-panel]').forEach(panel=>panel.hidden=panel.dataset.panel!==button.dataset.tab);}}));
+    const allowedTabs=new Set(['calendar','year','history']);
+    const selectTab=(requested,remember=true)=>{{const selected=allowedTabs.has(requested)?requested:'calendar';tabs.forEach(item=>item.setAttribute('aria-selected',String(item.dataset.tab===selected)));document.querySelectorAll('[data-panel]').forEach(panel=>panel.hidden=panel.dataset.panel!==selected);if(remember){{const url=new URL(window.location.href);url.searchParams.set('view',selected);window.history.replaceState(null,'',url);}}}};
+    tabs.forEach(button=>button.addEventListener('click',()=>selectTab(button.dataset.tab)));
     const symbol=document.querySelector('#symbol-filter'),strategy=document.querySelector('#strategy-filter'),rows=[...document.querySelectorAll('#history-body tr')];
     const apply=()=>{{let visible=0;rows.forEach(row=>{{row.hidden=(symbol.value!=='ALL'&&row.dataset.symbol!==symbol.value)||(strategy.value!=='ALL'&&row.dataset.strategy!==strategy.value);if(!row.hidden)visible++;}});document.querySelector('#visible-count').textContent=visible;}};
     symbol.addEventListener('change',apply);strategy.addEventListener('change',apply);
+    selectTab(new URLSearchParams(window.location.search).get('view')||'calendar',false);
   }})();</script>
 </main></body></html>"""
 

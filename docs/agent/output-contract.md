@@ -75,6 +75,7 @@ Do not describe planned or desired behavior as current behavior.
 - The all-other-trades dashboard uses the Premium Popper visual style but remains a separate view. It excludes SPX/SPXW, XSP/XSPW, and RUT/RUTW and shows all-time net P/L, closed trades, win rate, expectancy, average P/L, average premium capture, average debit return, and open/adjusted counts.
 - Its calendar includes non-0DTE trades by opening date. Its history table shows opened/closed dates, symbol, strategy, expiration, DTE, strikes, quantity, opening price, max risk, realised P/L, return, premium capture, P/L source, and status, with symbol and strategy filters.
 - `toc other-dashboard` serves the generated page on localhost and its previous/next month links request a freshly rendered calendar month. Static `--no-serve` output does not provide interactive month regeneration.
+- The all-other-trades `12-month view` shows January through December for the selected year with one realised net P/L figure per month, coloured by profit/loss/flat. Previous/next year links preserve the annual view, and selecting a month opens its detailed calendar.
 
 ## Do Not
 
