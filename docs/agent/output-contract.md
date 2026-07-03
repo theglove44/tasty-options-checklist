@@ -77,6 +77,7 @@ Do not describe planned or desired behavior as current behavior.
 - `toc other-dashboard` serves the generated page on localhost and its previous/next month links request a freshly rendered calendar month. Static `--no-serve` output does not provide interactive month regeneration.
 - The all-other-trades `12-month view` shows January through December for the selected year with one realised net P/L figure per month, coloured by profit/loss/flat. Previous/next year links preserve the annual view, and selecting a month opens its detailed calendar.
 - The all-other-trades 30-second refresh reloads the browser's current URL, so Calendar, 12-month, and Trade History tab selections persist across refreshes.
+- Trade History writes its symbol and strategy selections into the current URL and restores them on load, so both filters persist across the 30-second refresh.
 
 ## Do Not
 

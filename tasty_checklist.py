@@ -8072,9 +8072,14 @@ def render_other_trades_dashboard_html(
     const selectTab=(requested,remember=true)=>{{const selected=allowedTabs.has(requested)?requested:'calendar';tabs.forEach(item=>item.setAttribute('aria-selected',String(item.dataset.tab===selected)));document.querySelectorAll('[data-panel]').forEach(panel=>panel.hidden=panel.dataset.panel!==selected);if(remember){{const url=new URL(window.location.href);url.searchParams.set('view',selected);window.history.replaceState(null,'',url);}}}};
     tabs.forEach(button=>button.addEventListener('click',()=>selectTab(button.dataset.tab)));
     const symbol=document.querySelector('#symbol-filter'),strategy=document.querySelector('#strategy-filter'),rows=[...document.querySelectorAll('#history-body tr')];
-    const apply=()=>{{let visible=0;rows.forEach(row=>{{row.hidden=(symbol.value!=='ALL'&&row.dataset.symbol!==symbol.value)||(strategy.value!=='ALL'&&row.dataset.strategy!==strategy.value);if(!row.hidden)visible++;}});document.querySelector('#visible-count').textContent=visible;}};
-    symbol.addEventListener('change',apply);strategy.addEventListener('change',apply);
-    selectTab(new URLSearchParams(window.location.search).get('view')||'calendar',false);
+    const apply=(remember=true)=>{{let visible=0;rows.forEach(row=>{{row.hidden=(symbol.value!=='ALL'&&row.dataset.symbol!==symbol.value)||(strategy.value!=='ALL'&&row.dataset.strategy!==strategy.value);if(!row.hidden)visible++;}});document.querySelector('#visible-count').textContent=visible;if(remember){{const url=new URL(window.location.href);symbol.value==='ALL'?url.searchParams.delete('symbol'):url.searchParams.set('symbol',symbol.value);strategy.value==='ALL'?url.searchParams.delete('strategy'):url.searchParams.set('strategy',strategy.value);window.history.replaceState(null,'',url);}}}};
+    symbol.addEventListener('change',()=>apply());strategy.addEventListener('change',()=>apply());
+    const params=new URLSearchParams(window.location.search);
+    const requestedSymbol=params.get('symbol'),requestedStrategy=params.get('strategy');
+    if(requestedSymbol&&[...symbol.options].some(option=>option.value===requestedSymbol))symbol.value=requestedSymbol;
+    if(requestedStrategy&&[...strategy.options].some(option=>option.value===requestedStrategy))strategy.value=requestedStrategy;
+    selectTab(params.get('view')||'calendar',false);
+    apply(false);
     window.setTimeout(()=>window.location.reload(),{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS * 1000});
   }})();</script>
 </main></body></html>"""

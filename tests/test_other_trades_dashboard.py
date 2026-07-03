@@ -104,6 +104,10 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "Fill Reconciled" in rendered
     assert '<meta http-equiv="refresh"' not in rendered
     assert "window.setTimeout(()=>window.location.reload(),30000)" in rendered
+    assert "url.searchParams.set('symbol',symbol.value)" in rendered
+    assert "url.searchParams.set('strategy',strategy.value)" in rendered
+    assert "requestedSymbol=params.get('symbol')" in rendered
+    assert "requestedStrategy=params.get('strategy')" in rendered
 
 
 def test_other_history_backfill_reconstructs_non_index_spread_metrics():
