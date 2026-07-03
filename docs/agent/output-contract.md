@@ -78,6 +78,7 @@ Do not describe planned or desired behavior as current behavior.
 - The all-other-trades `12-month view` shows January through December for the selected year with one realised net P/L figure per month, coloured by profit/loss/flat. Previous/next year links preserve the annual view, and selecting a month opens its detailed calendar.
 - The all-other-trades 30-second refresh reloads the browser's current URL, so Calendar, 12-month, and Trade History tab selections persist across refreshes.
 - Trade History writes its symbol and strategy selections into the current URL and restores them on load, so both filters persist across the 30-second refresh.
+- The all-other-trades summary reports `Exact Duplicates Excluded`. Duplicate display rows require an exact account/structure/close-time/realised-P/L signature; the richer history-backed row is retained for calendar and history totals.
 
 ## Do Not
 

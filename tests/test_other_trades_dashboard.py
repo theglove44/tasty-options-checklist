@@ -1,4 +1,5 @@
 from argparse import Namespace
+from dataclasses import replace
 from datetime import date
 
 from journal.models import JournalTrade
@@ -6,6 +7,7 @@ import tasty_checklist as checklist_module
 from tasty_checklist import (
     build_other_trades_calendar,
     build_parser,
+    equivalent_history_trade_exists,
     other_history_trades_from_records,
     other_trades_monthly_net,
     other_trades_rows,
@@ -60,6 +62,46 @@ def test_other_dashboard_excludes_all_requested_index_families():
     rows = other_trades_rows([trade("SPY"), trade("SPX"), trade("SPXW"), trade("XSP"), trade("RUTW")])
 
     assert [row.symbol for row in rows] == ["SPY"]
+
+
+def test_other_dashboard_collapses_exact_close_duplicates_and_prefers_history_row():
+    history = replace(
+        trade("PLTR", 75.0, "2026-06-08T15:47:31+00:00"),
+        trade_id="history-pltr",
+        closed_at="2026-06-18T13:58:35+00:00",
+        expiration="2026-07-17",
+        strikes="150/155C",
+        strategy_type="call-credit-spread",
+        net_opening_cashflow=107.0,
+        net_closing_cashflow=-32.0,
+        premium_capture=0.7009,
+        tags="[OTHER-TRADES] [HISTORY-BACKFILL]",
+    )
+    synced = replace(
+        history,
+        trade_id="synced-pltr",
+        opened_at="2026-06-18",
+        tags="",
+        premium_capture=None,
+    )
+
+    rows = other_trades_rows([synced, history])
+    rendered = render_other_trades_dashboard_html([synced, history], date(2026, 6, 1))
+
+    assert rows == [history]
+    assert equivalent_history_trade_exists(history, [synced]) is True
+    assert "Exact Duplicates Excluded" in rendered
+    assert "<strong>1</strong>" in rendered
+
+
+def test_other_dashboard_keeps_repeat_trades_with_different_close_times():
+    first = replace(trade("F", 72.0), closed_at="2026-05-14T13:41:22+00:00")
+    second = replace(first, trade_id="second-f", closed_at="2026-05-14T13:42:22+00:00")
+
+    rows = other_trades_rows([first, second])
+
+    assert len(rows) == 2
+    assert {row.trade_id for row in rows} == {first.trade_id, second.trade_id}
 
 
 def test_other_dashboard_calendar_includes_non_zero_dte_trades():

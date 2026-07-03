@@ -5710,18 +5710,50 @@ def history_other_trade_id(source_account: str | None, open_order_id: str, strat
     return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)[:160]
 
 
+def same_history_trade_structure(left: JournalTrade, right: JournalTrade) -> bool:
+    return (
+        left.expiration == right.expiration
+        and left.strategy_type == right.strategy_type
+        and left.strikes == right.strikes
+        and abs(left.quantity) == abs(right.quantity)
+        and right.symbol.upper() in zero_dte_symbol_aliases(left.symbol)
+        and (
+            left.source_account is None
+            or right.source_account is None
+            or left.source_account == right.source_account
+        )
+    )
+
+
+def exact_closed_trade_signature(trade: JournalTrade) -> tuple[str, str, str, int, str, str | None, str, float] | None:
+    closed_at = parse_opened_at(trade.closed_at or "")
+    if closed_at is None or trade.realised_pnl is None:
+        return None
+    if closed_at.tzinfo is not None:
+        closed_at = closed_at.astimezone(timezone.utc)
+    return (
+        zero_dte_display_symbol(trade.symbol),
+        trade.strategy_type,
+        trade.expiration,
+        abs(trade.quantity),
+        trade.strikes,
+        trade.source_account,
+        closed_at.isoformat(timespec="seconds"),
+        round(float(trade.realised_pnl), 2),
+    )
+
+
 def equivalent_history_trade_exists(trade: JournalTrade, existing: list[JournalTrade]) -> bool:
     opened_on = journal_date(trade.opened_at)
+    close_signature = exact_closed_trade_signature(trade)
     for row in existing:
         if row.trade_id == trade.trade_id:
             return True
+        if not same_history_trade_structure(trade, row):
+            continue
+        if close_signature is not None and exact_closed_trade_signature(row) == close_signature:
+            return True
         if journal_date(row.opened_at) != opened_on:
-            continue
-        if row.expiration != trade.expiration or row.strategy_type != trade.strategy_type:
-            continue
-        if row.strikes != trade.strikes or abs(row.quantity) != abs(trade.quantity):
-            continue
-        if row.symbol.upper() not in zero_dte_symbol_aliases(trade.symbol):
             continue
         if row.realised_pnl is not None and trade.realised_pnl is not None and round(row.realised_pnl, 2) != round(trade.realised_pnl, 2):
             continue
@@ -7879,6 +7911,40 @@ def render_zero_dte_dashboard_html(
 """
 
 
+def history_trade_quality(trade: JournalTrade) -> tuple[int, int, int]:
+    return (
+        int("[HISTORY-BACKFILL]" in trade.tags),
+        int("T" in trade.opened_at),
+        sum(
+            value is not None
+            for value in (
+                trade.net_opening_cashflow,
+                trade.net_closing_cashflow,
+                trade.max_risk,
+                trade.premium_capture,
+            )
+        ),
+    )
+
+
+def deduplicate_closed_other_trades(trades: list[JournalTrade]) -> list[JournalTrade]:
+    selected: list[JournalTrade] = []
+    positions_by_signature: dict[tuple[str, str, str, int, str, str | None, str, float], int] = {}
+    for trade in trades:
+        signature = exact_closed_trade_signature(trade)
+        if signature is None:
+            selected.append(trade)
+            continue
+        existing_position = positions_by_signature.get(signature)
+        if existing_position is None:
+            positions_by_signature[signature] = len(selected)
+            selected.append(trade)
+            continue
+        if history_trade_quality(trade) > history_trade_quality(selected[existing_position]):
+            selected[existing_position] = trade
+    return selected
+
+
 def other_trades_rows(trades: list[JournalTrade], account: str | None = None) -> list[JournalTrade]:
     rows = [
         trade
@@ -7886,6 +7952,7 @@ def other_trades_rows(trades: list[JournalTrade], account: str | None = None) ->
         if trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS
         and (account is None or trade.source_account == account)
     ]
+    rows = deduplicate_closed_other_trades(rows)
     return sorted(rows, key=lambda trade: (trade.opened_at, trade.trade_id))
 
 
@@ -7966,7 +8033,9 @@ def render_other_trades_dashboard_html(
     trades: list[JournalTrade],
     month_start: date,
 ) -> str:
+    eligible_count = sum(trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS for trade in trades)
     rows = other_trades_rows(trades)
+    duplicate_count = eligible_count - len(rows)
     dashboard = build_other_trades_calendar(rows, month_start)
     stats = stat_block(rows)
     month_label = month_start.strftime("%B %Y")
@@ -8054,6 +8123,7 @@ def render_other_trades_dashboard_html(
       <div class="metric"><span>Avg Premium Capture</span><strong>{html.escape(format_percent(stats.average_premium_capture))}</strong></div>
       <div class="metric"><span>Avg Debit Return</span><strong>{html.escape(format_percent(stats.average_return_on_debit))}</strong></div>
       <div class="metric"><span>Open / Adjusted</span><strong>{stats.open_trades} / {stats.adjusted_trades}</strong></div>
+      <div class="metric"><span>Exact Duplicates Excluded</span><strong>{duplicate_count}</strong></div>
     </div>
     <nav class="nav"><a href="?month={previous_month:%Y-%m}&amp;view=calendar">← {previous_month:%b %Y}</a><h2>{month_label}</h2><a href="?month={next_month:%Y-%m}&amp;view=calendar">{next_month:%b %Y} →</a></nav>
     <div class="calendar-wrap"><div class="calendar"><div class="weekday-row">{week_headers}</div>{''.join(week_rows)}</div></div>
@@ -8087,7 +8157,9 @@ def render_other_trades_dashboard_html(
 
 def write_other_trades_dashboard(output: Path, account: str | None = None, month: str | None = None) -> Path:
     month_start = parse_dashboard_month(month)
-    trades = other_trades_rows(journal_db.list_trades({"limit": 100000}, DB_PATH), account)
+    trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    if account is not None:
+        trades = [trade for trade in trades if trade.source_account == account]
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_other_trades_dashboard_html(trades, month_start), encoding="utf-8")
     return output
