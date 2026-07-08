@@ -33,23 +33,23 @@ Live CLI smoke checks (require credentials/network):
 .venv/bin/python tasty_checklist.py monitor
 ```
 
+`scripts/validate_stage_commit_push.sh` exists to run pytest, then stage/commit/push in one step (`-m "message"` to commit, `--check-only` to just validate, `--no-push` to skip the push). It matches AGENTS.md's "commit the validated change before handing off" rule, but treat it as optional tooling — it's a convenience wrapper, not a substitute for confirming tests actually passed.
+
 ## Architecture
 
-Everything lives in `tasty_checklist.py` (~5600 lines). There are no separate modules for scan logic, risk, or output — they are functions within this single file. The structure is top-to-bottom:
+Everything core lives in `tasty_checklist.py` (10,000+ lines and growing — do not trust remembered line numbers, including any older ones cached in your own context). There are no separate modules for scan logic, risk, or output within the CLI itself — they are functions within this single file, laid out top-to-bottom in roughly this order: models, risk & liquidity, market data / session, monitor logic, machine output, scan commands, journal CRUD, history/lifecycle import, then CLI dispatch at the bottom.
 
-1. **Models** (lines ~65–550) — Pydantic dataclasses: `Settings`, `StrategyCandidate`, `PortfolioState`, `RiskDecision`, `EntryQuality`, `OpenStrategy`, `MonitorRow`, etc.
-2. **Risk & liquidity** (~550–700) — `check_risk`, `entry_quality`, `liquidity_quality`, `fill_efficiency`.
-3. **Market data / session** (~715–1200) — `make_session`, DXLink helpers, quote/greek resolution, `MarketDataSnapshotCache`.
-4. **Monitor logic** (~1200–1430) — `monitor_status_and_action`, `monitor_row`, `bucket_open_strategies`, `classify_portfolio_health`.
-5. **Machine output** (~3748–3950) — `monitor_machine_response`, `scan_machine_response`, `emit_response`. Produces both a JSON payload and a plain-text Telegram-safe string. **OpenClaw output is completely separate from Rich terminal output.**
-6. **Scan commands** (~3960–4258) — `scan_watchlist`, `scan` (async).
-7. **Journal** (~4258–5200) — all journal CRUD, sync, reconcile-close, stats.
-8. **CLI / dispatch** (~5437–5634) — `build_parser`, `dispatch_command`, `main`.
+Line numbers drift constantly as this file grows — **navigate by symbol, not by line number.** Use:
+```bash
+grep -n "^class \|^def \|^async def " tasty_checklist.py
+grep -n "class StrategyCandidate\|def check_risk\|def monitor_row" tasty_checklist.py
+```
+Key symbols to search for: `Settings`, `StrategyCandidate`, `PortfolioState`, `RiskDecision`, `EntryQuality`, `OpenStrategy`, `MonitorRow`, `check_risk`, `entry_quality`, `liquidity_quality`, `fill_efficiency`, `make_session`, `MarketDataSnapshotCache`, `monitor_status_and_action`, `monitor_row`, `bucket_open_strategies`, `classify_portfolio_health`, `monitor_machine_response`, `scan_machine_response`, `emit_response` (machine output produces both a JSON payload and a plain-text Telegram-safe string — **this output path is completely separate from Rich terminal output**), `scan_watchlist`, `scan`, `build_parser`, `dispatch_command`, `main`.
 
 Supporting packages:
-- `tasty/` — watchlist resolution via the `tastytrade` SDK.
-- `journal/` — SQLite CRUD (`db.py`), `JournalTrade` model (`models.py`), stats aggregation (`stats.py`).
-- `tests/test_risk.py` — ~139 deterministic tests covering risk, scan, monitor, journal, and output helpers.
+- `tasty/` — `watchlists.py` (watchlist resolution via the `tastytrade` SDK), `history.py` and `history_normalization.py` (transaction history import and fill normalization), `dashboard_server.py` and `dashboard_transactions.py` (local dashboard server and transaction views).
+- `journal/` — SQLite CRUD (`db.py`), `JournalTrade` model (`models.py`), stats aggregation (`stats.py`), and the history import lifecycle pipeline: `history_lifecycle_preview.py`, `history_lifecycle_matches_preview.py`, `history_journal_audit.py`, `history_journal_repair_preview.py`, `history_journal_apply.py`. This pipeline is documented stage-by-stage in `docs/history_import_stage1_findings.md` through `docs/history_import_stage8_manual_apply.md` — read the relevant stage doc before touching import/lifecycle/audit/repair code.
+- `tests/test_risk.py` — deterministic tests covering risk, scan, monitor, journal, and output helpers (run `pytest -q --collect-only -q | tail -1` for the current count rather than trusting a remembered number).
 
 ## Supplemental Docs
 
