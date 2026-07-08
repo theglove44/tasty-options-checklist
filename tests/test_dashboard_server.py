@@ -12,14 +12,18 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
     dashboard = tmp_path / "dashboard.html"
     screenshot_dir = tmp_path / "screenshots"
     dashboard.write_text(
-        f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}"></html>',
+        f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">'
+        '<head><meta http-equiv="refresh" content="30"></head></html>',
         encoding="utf-8",
     )
     rendered_months = []
 
     def render_month(value):
         rendered_months.append(value)
-        return f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">{value}</html>'
+        return (
+            f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">'
+            f'<head><meta http-equiv="refresh" content="30"></head>{value}</html>'
+        )
 
     server = create_dashboard_server(dashboard, screenshot_dir, 0, render_month)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -32,10 +36,12 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
             page = response.read().decode("utf-8")
         assert server.upload_token in page
         assert DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER not in page
+        assert 'http-equiv="refresh"' not in page
 
         with urllib.request.urlopen(f"{base_url}/?month=2026-07") as response:
             month_page = response.read().decode("utf-8")
         assert "2026-07" in month_page
+        assert 'http-equiv="refresh"' not in month_page
         assert rendered_months == ["2026-07"]
 
         lookup_request = urllib.request.Request(

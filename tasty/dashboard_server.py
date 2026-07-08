@@ -14,6 +14,7 @@ DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
 MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
 SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
+META_REFRESH_PATTERN = re.compile(r"\s*<meta\b[^>]*http-equiv=[\"']refresh[\"'][^>]*>", re.IGNORECASE)
 
 
 def screenshot_extension(payload: bytes) -> str | None:
@@ -66,6 +67,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
+            content = META_REFRESH_PATTERN.sub("", content)
             content = content.replace(DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER, self.server.upload_token)
             self.send_bytes(content.encode("utf-8"), "text/html; charset=utf-8")
             return
