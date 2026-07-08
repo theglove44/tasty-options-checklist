@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
 MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
+MAX_NOTE_BYTES = 16 * 1024
 SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
 META_REFRESH_PATTERN = re.compile(r"\s*<meta\b[^>]*http-equiv=[\"']refresh[\"'][^>]*>", re.IGNORECASE)
@@ -88,6 +89,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             url = f"/trade-images/{screenshot.name}?v={screenshot.stat().st_mtime_ns}" if screenshot else None
             self.send_json({"url": url})
             return
+        note_match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/note", path)
+        if note_match:
+            if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+                self.send_json({"error": "Invalid dashboard upload token."}, HTTPStatus.FORBIDDEN)
+                return
+            note_path = self.server.screenshot_dir / f"{note_match.group(1)}.txt"
+            try:
+                note = note_path.read_text(encoding="utf-8") if note_path.is_file() else ""
+            except (OSError, UnicodeError):
+                self.send_json({"error": "Trade note could not be read."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self.send_json({"note": note})
+            return
         match = re.fullmatch(r"/(?:[^/]+/)*([^/]+)", path)
         if match and IMAGE_NAME_PATTERN.fullmatch(match.group(1)):
             image_path = self.server.screenshot_dir / match.group(1)
@@ -106,7 +120,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/screenshot", urlparse(self.path).path)
+        path = urlparse(self.path).path
+        note_match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/note", path)
+        if note_match:
+            self.save_note(note_match.group(1))
+            return
+        match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/screenshot", path)
         if not match:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
@@ -135,6 +154,38 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         destination = self.server.screenshot_dir / f"{card_id}{extension}"
         destination.write_bytes(payload)
         self.send_json({"url": f"/trade-images/{destination.name}?v={destination.stat().st_mtime_ns}"})
+
+    def save_note(self, card_id: str) -> None:
+        if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+            self.send_json({"error": "Invalid dashboard upload token."}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_length = 0
+        if content_length < 0 or content_length > MAX_NOTE_BYTES:
+            self.send_json({"error": "Trade note is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        try:
+            payload = json.loads(self.rfile.read(content_length))
+            note = payload.get("note") if isinstance(payload, dict) else None
+            if not isinstance(note, str):
+                raise ValueError
+            if len(note.encode("utf-8")) > MAX_NOTE_BYTES:
+                raise OverflowError
+        except (UnicodeError, json.JSONDecodeError, ValueError):
+            self.send_json({"error": "Trade note must be JSON containing text."}, HTTPStatus.BAD_REQUEST)
+            return
+        except OverflowError:
+            self.send_json({"error": "Trade note is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        self.server.screenshot_dir.mkdir(parents=True, exist_ok=True)
+        note_path = self.server.screenshot_dir / f"{card_id}.txt"
+        if note:
+            note_path.write_text(note, encoding="utf-8")
+        elif note_path.exists():
+            note_path.unlink()
+        self.send_json({"note": note})
 
     def log_message(self, format: str, *args: object) -> None:
         return

@@ -7149,6 +7149,9 @@ def render_dashboard_trade_card(detail: DashboardTradeDetail, screenshot_url: st
         f'<div><span>Credit collected</span><strong class="profit">{html.escape(dashboard_detail_price(detail.entry_credit, quantity, signed=True))}</strong></div>'
         f'<div><span>Cost to close</span><strong>{html.escape(close_value)}</strong></div>'
         f'<div class="trade-card-result-metric"><span>Trade result</span><strong class="{pnl_class(detail.dashboard_pnl)}">{html.escape(result)}</strong></div>'
+        f'<div class="trade-card-note"><label for="trade-note-{html.escape(card_id)}">Trade notes</label>'
+        f'<textarea id="trade-note-{html.escape(card_id)}" data-trade-note data-card-id="{html.escape(card_id)}" maxlength="16000" placeholder="Add a quick comment about this trade…"></textarea>'
+        '<span data-note-status>Saved automatically</span></div>'
         '</section><section class="trade-screenshot-panel">'
         '<div class="trade-screenshot-frame">'
         f'{image}<div data-screenshot-placeholder{placeholder_hidden}><strong>No screenshot attached</strong><span>Add the chart or order screenshot for this trade.</span></div>'
@@ -7591,6 +7594,15 @@ def render_zero_dte_dashboard_html(
     .trade-card-metrics strong {{ display: block; margin-top: 7px; font-size: 1.15rem; }}
     .trade-card-metrics .trade-card-result-metric {{ grid-column: 1 / -1; }}
     .trade-card-metrics .trade-card-result-metric strong {{ font-size: 1.7rem; }}
+    .trade-card-metrics .trade-card-note {{ grid-column: 1 / -1; }}
+    .trade-card-note label {{ display: block; margin-bottom: 8px; color: var(--text); font-size: .82rem; font-weight: 750; }}
+    .trade-card-note textarea {{
+      width: 100%; min-height: 120px; resize: vertical; box-sizing: border-box;
+      border: 1px solid var(--line); border-radius: 6px; padding: 11px 12px;
+      background: #fff; color: var(--text); font: inherit; line-height: 1.45;
+    }}
+    .trade-card-note textarea:focus {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+    .trade-card-note [data-note-status] {{ margin-top: 7px; color: var(--muted); font-size: .75rem; }}
     .trade-screenshot-panel {{
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -7848,9 +7860,38 @@ def render_zero_dte_dashboard_html(
           card.hidden = card.dataset.tradeCardId !== cardId;
           if (!card.hidden) selectedCard = card;
         }});
-        if (selectedCard) refreshScreenshot(selectedCard);
+        if (selectedCard) {{ refreshScreenshot(selectedCard); refreshTradeNote(selectedCard); }}
         applyDashboardTab("trade-card", false);
         window.scrollTo({{ top: 0, behavior: "smooth" }});
+      }};
+
+      const refreshTradeNote = async (card) => {{
+        const input = card.querySelector("[data-trade-note]");
+        if (!input || !uploadEnabled) return;
+        try {{
+          const response = await fetch(`/api/trades/${{input.dataset.cardId}}/note`, {{
+            headers: {{ "X-Dashboard-Token": uploadToken }}, cache: "no-store",
+          }});
+          if (!response.ok) return;
+          const result = await response.json();
+          input.value = result.note || "";
+        }} catch (error) {{ /* Keep the current note if the local server is unavailable. */ }}
+      }};
+
+      const saveTradeNote = async (input) => {{
+        const status = input.parentElement.querySelector("[data-note-status]");
+        if (!uploadEnabled) {{ status.textContent = "Start the dashboard with --serve to save notes."; return; }}
+        status.textContent = "Saving…";
+        try {{
+          const response = await fetch(`/api/trades/${{input.dataset.cardId}}/note`, {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Dashboard-Token": uploadToken }},
+            body: JSON.stringify({{ note: input.value }}),
+          }});
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "Trade note could not be saved.");
+          status.textContent = "Saved";
+        }} catch (error) {{ status.textContent = error.message || "Trade note could not be saved."; }}
       }};
 
       const closeTradeCard = () => {{
@@ -7899,6 +7940,15 @@ def render_zero_dte_dashboard_html(
       }});
       document.querySelectorAll("[data-screenshot-input]").forEach((input) => {{
         input.addEventListener("change", () => uploadScreenshot(input));
+      }});
+      document.querySelectorAll("[data-trade-note]").forEach((input) => {{
+        let saveTimer = null;
+        input.addEventListener("input", () => {{
+          input.parentElement.querySelector("[data-note-status]").textContent = "Unsaved changes";
+          window.clearTimeout(saveTimer);
+          saveTimer = window.setTimeout(() => saveTradeNote(input), 600);
+        }});
+        input.addEventListener("blur", () => {{ window.clearTimeout(saveTimer); saveTradeNote(input); }});
       }});
       applySymbolFilter(storedFilter() || "ALL", false);
       let storedTab = null;

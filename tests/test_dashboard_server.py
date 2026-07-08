@@ -69,6 +69,23 @@ def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
         with urllib.request.urlopen(f"{base_url}/trade-images/{card_id}.png") as response:
             assert response.headers["Content-Type"] == "image/png"
             assert response.read() == png
+
+        note_request = urllib.request.Request(
+            f"{base_url}/api/trades/{card_id}/note",
+            data=json.dumps({"note": "Waited for confirmation."}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "X-Dashboard-Token": server.upload_token},
+        )
+        with urllib.request.urlopen(note_request) as response:
+            assert json.loads(response.read()) == {"note": "Waited for confirmation."}
+        assert (screenshot_dir / f"{card_id}.txt").read_text() == "Waited for confirmation."
+
+        note_lookup = urllib.request.Request(
+            f"{base_url}/api/trades/{card_id}/note",
+            headers={"X-Dashboard-Token": server.upload_token},
+        )
+        with urllib.request.urlopen(note_lookup) as response:
+            assert json.loads(response.read()) == {"note": "Waited for confirmation."}
     finally:
         server.shutdown()
         server.server_close()
