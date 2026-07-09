@@ -22,23 +22,42 @@ Fill in `.env` with your tastytrade OAuth `client_secret` and personal grant
 
 ## CLI
 
+Most commands can be run directly through the project script:
+
 ```bash
 .venv/bin/python tasty_checklist.py auth-check
 .venv/bin/python tasty_checklist.py watchlists
 .venv/bin/python tasty_checklist.py scan SPY --dte-min 20 --dte-max 60 --width auto --target-delta 0.20
 .venv/bin/python tasty_checklist.py scan SPY --strategy put-credit-spread --explain
+.venv/bin/python tasty_checklist.py ticket SPY --width auto
 .venv/bin/python tasty_checklist.py scan-watchlist --watchlist "High Options Volume" --max-symbols 10
 .venv/bin/python tasty_checklist.py scan-watchlist SPY QQQ IWM NVDA
 .venv/bin/python tasty_checklist.py monitor
 .venv/bin/python tasty_checklist.py sync-journal
-toc dashboard
-toc other-dashboard
 .venv/bin/python tasty_checklist.py journal --open --debug-live-pnl
+.venv/bin/python tasty_checklist.py journal --show-ids
 .venv/bin/python tasty_checklist.py journal-set-exit TRADE_ID --exit-price 0.55
+.venv/bin/python tasty_checklist.py journal-add-adjustment TRADE_ID --realised-pnl -25.00 --notes "rolled short call"
+.venv/bin/python tasty_checklist.py journal-set-adjustment-pnl EVENT_ID --realised-pnl -25.00
 .venv/bin/python tasty_checklist.py stats
 .venv/bin/python tasty_checklist.py spx-0dte-add --date 2026-06-10 --strategy call-credit-spread --strikes 6000/6010C --pnl 125
 .venv/bin/python tasty_checklist.py sync-journal --dashboard-output index-0dte-dashboard.html
 .venv/bin/python tasty_checklist.py spx-0dte-dashboard --month 2026-06 --serve --open
+.venv/bin/python tasty_checklist.py other-trades-dashboard --month 2026-06 --serve --open
+```
+
+On this workstation, `/Users/office/bin/toc` is a convenience wrapper around
+`tasty_checklist.py`. It provides shortcuts such as:
+
+```bash
+toc dashboard
+toc d
+toc other-dashboard
+toc other
+toc sync
+toc m
+toc high
+toc chris
 ```
 
 ## Scanner Behavior
@@ -51,12 +70,18 @@ Useful scanner flags:
 
 - `--width auto` tests 1, 2, 3, and 5 point spreads.
 - `--strategy` limits candidate construction to one strategy.
+- `--expiration-cycle monthly|weekly|any` controls which expiration cycle is
+  eligible for the target DTE window.
 - `--ignore-thesis-filter` shows thesis-conflicting structures instead of
   filtering them out.
 - `--strict-liquidity` tightens bid/ask and fill-quality blocking.
 - `--require-live-data` prevents fallback/stale data from being actionable.
+- `--allow-fallback-actionable` permits fallback data to remain actionable when
+  you explicitly choose that degraded mode.
 - `--explain` / `--explain-all` prints market thesis and setup reasoning.
 - `--debug-dxlink` prints DXLink subscription diagnostics.
+- `--json` and `--telegram` switch scanner output away from the default rich
+  terminal panels.
 
 Watchlist scans pre-filter symbols by IVR unless `--include-no-ivr` is used.
 The `Next` panel includes scan context metadata: watchlist/manual-symbol name,
@@ -72,22 +97,34 @@ Use `--include-legs`, `--only-alerts`, or `--debug-live-pnl` when needed.
 `sync-journal` imports currently open grouped strategies into the local SQLite
 journal, reconciles missing/closed trades where possible, and backfills recent
 closed SPX/SPXW and RUT/RUTW 0DTE defined-risk spreads from filled account
-history. Use `--index-0dte-backfill-days` to adjust that lookback or set it to
-`0` to disable the index 0DTE history pass. The older
-`--spx-0dte-backfill-days` flag is still accepted as an alias. Each sync also
-updates the persistent browser dashboard at `index-0dte-dashboard.html` by
-default. Open that file once and leave it open; the page refreshes itself every
-30 seconds after future syncs rewrite it. Use `--dashboard-output PATH` to
-choose another file or `--no-dashboard` to skip the dashboard write. `journal`
-displays stored trades with filters such as `--open`, `--closed`, `--symbol`,
-`--strategy`, `--only-winners`, and `--only-losers`. Use `journal-set-exit` to
-manually set a closing fill for a stored trade.
+history. It can store credit spreads, iron condors, single-leg long and short
+options, and unknown complex option groups for review instead of inventing risk
+or P/L. Use `--index-0dte-backfill-days` to adjust the index 0DTE lookback or
+set it to `0` to disable that pass. The older `--spx-0dte-backfill-days` flag
+is still accepted as an alias.
+
+Each sync updates the persistent browser dashboard at
+`index-0dte-dashboard.html` by default. Open that file once and leave it open;
+the page refreshes itself every 30 seconds after future syncs rewrite it. Use
+`--dashboard-output PATH` to choose another file, `--no-dashboard` to skip the
+dashboard write, `--dashboard-transactions-start YYYY-MM-DD` to control the
+transaction-detail API start date, or `--no-dashboard-transactions-api` to
+regenerate from the existing local cache. Use `--other-history-backfill-days N`
+and `--other-dashboard-output PATH` when you also want `sync-journal` to update
+the all-other-trades dashboard.
+
+`journal` displays stored trades with filters such as `--open`, `--closed`,
+`--symbol`, `--strategy`, `--days`, `--account`, `--only-winners`, and
+`--only-losers`. Use `--show-ids` before manual repair commands. Use
+`journal-set-exit` to manually set a closing fill for a stored trade, and use
+`journal-add-adjustment` plus `journal-set-adjustment-pnl` when an adjusted
+lifecycle needs a manual realised-P/L repair.
 
 `toc dashboard` is the normal dashboard launcher. It runs `sync-journal` first,
 refreshes the tastytrade transaction-detail cache, regenerates the current
-index dashboard, and then opens the screenshot-enabled local server. Use
-`toc d` as the shortest alias. Optional overrides remain available, for example
-`toc dashboard --month 2026-06 --port 8766`.
+index dashboard, and then opens the screenshot-enabled local server. The local
+wrapper also accepts `toc d` as the shortest alias. Optional overrides remain
+available, for example `toc dashboard --month 2026-06 --port 8766`.
 
 `toc other-dashboard` (or `toc other`) syncs the journal, pulls up to one year of
 account history by default, safely reconstructs closed option trades whose fills
@@ -125,6 +162,30 @@ SPX-only 0DTE journal row with the trade date as expiration, so it appears on
 the dashboard immediately. For automatic capture, run `sync-journal`; the
 dashboard will include synced SPX/SPXW and RUT/RUTW rows once they have
 `dte_at_entry = 0` and known or unresolved realised P/L.
+
+## Historical Account Repair
+
+The history commands are a guarded, staged pipeline for importing account
+history without mutating journal rows until the final explicit apply step:
+
+```bash
+.venv/bin/python tasty_checklist.py history-import --start-date 2026-01-01 --end-date 2026-06-30
+.venv/bin/python tasty_checklist.py history-raw --limit 20
+.venv/bin/python tasty_checklist.py history-normalize --all
+.venv/bin/python tasty_checklist.py history-fills --limit 50
+.venv/bin/python tasty_checklist.py history-lifecycles-preview --underlying SPY
+.venv/bin/python tasty_checklist.py history-lifecycle-matches-preview --underlying SPY
+.venv/bin/python tasty_checklist.py history-journal-audit --underlying SPY
+.venv/bin/python tasty_checklist.py history-journal-repair-preview --underlying SPY
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6
+.venv/bin/python tasty_checklist.py history-journal-apply --suggestion-id SUG-A1B2C3D4E5F6 --confirm
+```
+
+`history-import` stores raw tastytrade account-history payloads only.
+`history-normalize`, `history-fills`, lifecycle previews, journal audit, and
+repair preview are read-only audit stages. `history-journal-apply` dry-runs by
+default and only creates one guarded high-confidence journal candidate when
+`--confirm` is supplied.
 
 ## Verification
 
