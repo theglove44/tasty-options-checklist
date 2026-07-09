@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">
+  <title id="title">Tasty Options Checklist workflow</title>
+  <desc id="desc">A visual workflow from tastytrade data through scanning, monitoring, journaling, dashboards, and review.</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.14"/>
+    </filter>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="9" refY="6" orient="auto">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="520" rx="28" fill="#f8fafc"/>
+  <rect x="44" y="42" width="1112" height="436" rx="24" fill="#ffffff" filter="url(#shadow)"/>
+  <text x="84" y="102" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="34" font-weight="800" fill="#0f172a">From market data to a review-ready trade journal</text>
+  <text x="84" y="138" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#475569">The CLI keeps the workflow practical: scan, check risk, monitor positions, sync the journal, then review results visually.</text>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <g transform="translate(84 200)">
+      <rect width="174" height="150" rx="18" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
+      <circle cx="52" cy="46" r="22" fill="#0284c7"/>
+      <path d="M39 46h26M52 33v26" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+      <text x="28" y="96" font-size="20" font-weight="800" fill="#0f172a">Connect</text>
+      <text x="28" y="122" font-size="15" fill="#475569">Auth and live</text>
+      <text x="28" y="142" font-size="15" fill="#475569">tastytrade data</text>
+    </g>
+    <line x1="270" y1="275" x2="340" y2="275" stroke="#64748b" stroke-width="4" marker-end="url(#arrow)"/>
+    <g transform="translate(350 200)">
+      <rect width="174" height="150" rx="18" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+      <circle cx="52" cy="46" r="22" fill="#16a34a"/>
+      <path d="M40 49l9 9 18-24" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="28" y="96" font-size="20" font-weight="800" fill="#0f172a">Scan</text>
+      <text x="28" y="122" font-size="15" fill="#475569">PASS/BLOCK</text>
+      <text x="28" y="142" font-size="15" fill="#475569">with reasons</text>
+    </g>
+    <line x1="536" y1="275" x2="606" y2="275" stroke="#64748b" stroke-width="4" marker-end="url(#arrow)"/>
+    <g transform="translate(616 200)">
+      <rect width="174" height="150" rx="18" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+      <circle cx="52" cy="46" r="22" fill="#d97706"/>
+      <path d="M52 30v19l13 10" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="28" y="96" font-size="20" font-weight="800" fill="#0f172a">Monitor</text>
+      <text x="28" y="122" font-size="15" fill="#475569">Open trades</text>
+      <text x="28" y="142" font-size="15" fill="#475569">and alerts</text>
+    </g>
+    <line x1="802" y1="275" x2="872" y2="275" stroke="#64748b" stroke-width="4" marker-end="url(#arrow)"/>
+    <g transform="translate(882 200)">
+      <rect width="174" height="150" rx="18" fill="#fce7f3" stroke="#db2777" stroke-width="2"/>
+      <circle cx="52" cy="46" r="22" fill="#db2777"/>
+      <path d="M39 38h26M39 49h26M39 60h16" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+      <text x="28" y="96" font-size="20" font-weight="800" fill="#0f172a">Review</text>
+      <text x="28" y="122" font-size="15" fill="#475569">Journal, stats,</text>
+      <text x="28" y="142" font-size="15" fill="#475569">dashboards</text>
+    </g>
+  </g>
+
+  <rect x="84" y="390" width="972" height="42" rx="21" fill="#0f172a"/>
+  <text x="112" y="417" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" fill="#e2e8f0">No order submission. No invented market data. Clear degraded-data status when quotes or greeks are missing.</text>
+</svg>

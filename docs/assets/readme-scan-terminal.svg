@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
+  <title id="title">Example scanner terminal output</title>
+  <desc id="desc">A sanitized terminal screenshot showing scan output with PASS and BLOCK reasoning.</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="16" stdDeviation="16" flood-color="#020617" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="760" rx="28" fill="#eef2f7"/>
+  <rect x="70" y="56" width="1060" height="648" rx="18" fill="#0b1220" filter="url(#shadow)"/>
+  <rect x="70" y="56" width="1060" height="48" rx="18" fill="#111827"/>
+  <circle cx="102" cy="80" r="8" fill="#ef4444"/>
+  <circle cx="130" cy="80" r="8" fill="#f59e0b"/>
+  <circle cx="158" cy="80" r="8" fill="#22c55e"/>
+  <text x="196" y="86" font-family="Menlo, Consolas, monospace" font-size="16" fill="#cbd5e1">toc scan SPY --width auto --explain</text>
+
+  <g font-family="Menlo, Consolas, monospace" font-size="18">
+    <text x="104" y="150" fill="#93c5fd">╭─ Checklist Scan · SPY · 45 DTE ─────────────────────────────────────╮</text>
+    <text x="104" y="185" fill="#e2e8f0">Portfolio Health    risk used 12.4%   theta OK   positions 5 / 8</text>
+    <text x="104" y="220" fill="#94a3b8">Market thesis       neutral-to-bullish · IVR 31 · no earnings block</text>
+    <text x="104" y="255" fill="#93c5fd">╰─────────────────────────────────────────────────────────────────────╯</text>
+
+    <rect x="104" y="294" width="992" height="150" rx="12" fill="#10231b" stroke="#22c55e" stroke-width="2"/>
+    <text x="132" y="334" fill="#86efac">PASS</text>
+    <text x="208" y="334" fill="#f8fafc">put-credit-spread  430/425P  width 5.00</text>
+    <text x="132" y="372" fill="#e2e8f0">Credit 0.87   Max risk 413   Short delta -0.21   DTE 45</text>
+    <text x="132" y="410" fill="#cbd5e1">Fill quality GOOD · Bid/ask tight · Quote source fresh DXLink</text>
+
+    <rect x="104" y="474" width="992" height="150" rx="12" fill="#2a170d" stroke="#f97316" stroke-width="2"/>
+    <text x="132" y="514" fill="#fdba74">SETUP-BLOCK</text>
+    <text x="300" y="514" fill="#f8fafc">call-credit-spread  470/475C  width 5.00</text>
+    <text x="132" y="552" fill="#e2e8f0">Credit 0.42   Max risk 458   Short delta 0.18   DTE 45</text>
+    <text x="132" y="590" fill="#cbd5e1">Blocked: credit below preferred entry; call side conflicts with thesis</text>
+
+    <text x="104" y="665" fill="#93c5fd">Next:</text>
+    <text x="178" y="665" fill="#cbd5e1">Review PASS setup manually; validate liquidity, news, and order price.</text>
+  </g>
+</svg>
