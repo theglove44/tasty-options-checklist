@@ -208,9 +208,10 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
 
     captured = {}
 
-    def fake_create(path, screenshot_dir, port, render_month):
+    def fake_create(path, screenshot_dir, port, render_month, host="127.0.0.1"):
         captured["path"] = path
         captured["port"] = port
+        captured["host"] = host
         captured["server"] = FakeServer(render_month)
         return captured["server"]
 
@@ -232,4 +233,5 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
     assert rendered_months == ["2026-07", "2026-06"]
     assert captured["path"] == output.resolve()
     assert captured["port"] == 8766
+    assert captured["host"] == "127.0.0.1"
     assert captured["server"].closed is True

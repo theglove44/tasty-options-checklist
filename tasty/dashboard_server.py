@@ -196,8 +196,9 @@ def create_dashboard_server(
     screenshot_dir: Path,
     port: int = 8765,
     render_month: Callable[[str], str] | None = None,
+    host: str = "127.0.0.1",
 ) -> DashboardServer:
-    server = DashboardServer(("127.0.0.1", port), DashboardRequestHandler)
+    server = DashboardServer((host, port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
     server.screenshot_dir = screenshot_dir.resolve()
     server.upload_token = secrets.token_urlsafe(32)
@@ -205,8 +206,13 @@ def create_dashboard_server(
     return server
 
 
-def serve_dashboard(dashboard_path: Path, screenshot_dir: Path, port: int = 8765) -> None:
-    server = create_dashboard_server(dashboard_path, screenshot_dir, port)
+def serve_dashboard(
+    dashboard_path: Path,
+    screenshot_dir: Path,
+    port: int = 8765,
+    host: str = "127.0.0.1",
+) -> None:
+    server = create_dashboard_server(dashboard_path, screenshot_dir, port, host=host)
     try:
         server.serve_forever()
     finally:

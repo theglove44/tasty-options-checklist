@@ -172,8 +172,9 @@ Manual repair helpers:
 ```
 
 `dashboard` syncs first, refreshes the transaction-detail cache, regenerates the
-index 0DTE dashboard, and opens a localhost view that can attach screenshots to
-trade cards.
+index 0DTE dashboard, and opens a view that can attach screenshots to trade
+cards. When Tailscale is running, the one-command dashboards bind to this
+device's Tailnet IP so they are available on your other Tailnet devices.
 
 `other-dashboard` syncs first, backfills up to one year of safely matched
 non-index option history by default, and opens the all-other-trades dashboard.
@@ -183,6 +184,10 @@ Dashboard tips:
 
 - Use `--month YYYY-MM` to open a specific month.
 - Use `--port N` if another dashboard is already running.
+- Open the printed `http://100.x.y.z:PORT/` address on another Tailnet device,
+  such as an iPhone with Tailscale connected.
+- Use `--host 127.0.0.1` to restrict a one-command dashboard to localhost, or
+  `--host ADDRESS` to choose a specific interface.
 - Use `--no-serve` on `other-dashboard` when you only want to write the HTML.
 - Attached screenshots are stored in ignored local image directories and are
   not committed to the repo.

@@ -2714,6 +2714,30 @@ def test_quick_dashboard_parser_syncs_and_serves_with_one_command():
     assert args.serve is True
     assert args.open is True
     assert args.port == 8765
+    assert args.host == "tailscale"
+
+
+def test_dashboard_host_uses_tailscale_ipv4(monkeypatch):
+    monkeypatch.setattr(checklist_module.shutil, "which", lambda command: "/usr/local/bin/tailscale")
+    monkeypatch.setattr(
+        checklist_module.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="100.99.188.80\n"),
+    )
+
+    assert checklist_module.resolve_dashboard_host("tailscale") == (
+        "100.99.188.80",
+        "Network scope: Tailnet devices only.",
+    )
+
+
+def test_dashboard_host_falls_back_to_localhost_without_tailscale(monkeypatch):
+    monkeypatch.setattr(checklist_module.shutil, "which", lambda command: None)
+
+    assert checklist_module.resolve_dashboard_host("tailscale") == (
+        "127.0.0.1",
+        "Tailscale address unavailable; using localhost only.",
+    )
 
 
 def test_quick_dashboard_dispatch_syncs_before_opening(monkeypatch):

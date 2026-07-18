@@ -9,7 +9,9 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import traceback
@@ -8227,7 +8229,8 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
         return
     if getattr(args, "serve", False):
         port = int(getattr(args, "port", 8766))
-        url = f"http://127.0.0.1:{port}/"
+        host, host_status = resolve_dashboard_host(getattr(args, "host", "127.0.0.1"))
+        url = f"http://{host}:{port}/"
 
         def render_requested_month(month_value: str) -> str:
             parse_dashboard_month(month_value)
@@ -8244,6 +8247,7 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
                 Path(getattr(args, "screenshot_dir", DEFAULT_OTHER_TRADES_SCREENSHOT_DIR)),
                 port,
                 render_requested_month,
+                host,
             )
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
@@ -8259,7 +8263,7 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
             webbrowser.open(url)
         console.print(
             Panel(
-                f"Dashboard available at {url}\nMonth navigation is enabled.\nPress Ctrl+C to stop.",
+                f"Dashboard available at {url}\n{host_status}\nMonth navigation is enabled.\nPress Ctrl+C to stop.",
                 title=OTHER_TRADES_DASHBOARD_TITLE,
                 border_style="cyan",
                 box=box.ROUNDED,
@@ -8366,6 +8370,28 @@ def write_index_zero_dte_dashboard(
     return output
 
 
+def resolve_dashboard_host(requested_host: str) -> tuple[str, str]:
+    if requested_host != "tailscale":
+        scope = "localhost only" if requested_host in {"127.0.0.1", "localhost"} else f"bound to {requested_host}"
+        return requested_host, f"Network scope: {scope}."
+    tailscale = shutil.which("tailscale")
+    if tailscale:
+        try:
+            result = subprocess.run(
+                [tailscale, "ip", "-4"],
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=3,
+            )
+            address = next((line.strip() for line in result.stdout.splitlines() if line.strip()), "")
+            if address:
+                return address, "Network scope: Tailnet devices only."
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "127.0.0.1", "Tailscale address unavailable; using localhost only."
+
+
 def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
     try:
         output = write_zero_dte_dashboard(args)
@@ -8376,7 +8402,8 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
     if getattr(args, "serve", False):
         screenshot_dir = Path(getattr(args, "screenshot_dir", DEFAULT_INDEX_0DTE_SCREENSHOT_DIR)).resolve()
         port = int(getattr(args, "port", 8765))
-        url = f"http://127.0.0.1:{port}/"
+        host, host_status = resolve_dashboard_host(getattr(args, "host", "127.0.0.1"))
+        url = f"http://{host}:{port}/"
 
         def render_requested_month(month_value: str) -> str:
             parse_dashboard_month(month_value)
@@ -8386,7 +8413,7 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
             return month_output.read_text(encoding="utf-8")
 
         try:
-            server = create_dashboard_server(path, screenshot_dir, port, render_requested_month)
+            server = create_dashboard_server(path, screenshot_dir, port, render_requested_month, host)
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 message = (
@@ -8401,7 +8428,7 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
             webbrowser.open(url)
         console.print(
             Panel(
-                f"Dashboard available at {url}\nScreenshots saved to {screenshot_dir}\nPress Ctrl+C to stop.",
+                f"Dashboard available at {url}\n{host_status}\nScreenshots saved to {screenshot_dir}\nPress Ctrl+C to stop.",
                 title=INDEX_0DTE_DASHBOARD_TITLE,
                 border_style="cyan",
                 box=box.ROUNDED,
@@ -10199,7 +10226,12 @@ More detail:
     )
     quick_dashboard_p.add_argument("--month", help="Month to open as YYYY-MM. Defaults to the current month.")
     quick_dashboard_p.add_argument("--account", help="Tastytrade account number when an explicit account is required.")
-    quick_dashboard_p.add_argument("--port", type=int, default=8765, help="Local dashboard server port. Defaults to 8765.")
+    quick_dashboard_p.add_argument("--port", type=int, default=8765, help="Dashboard server port. Defaults to 8765.")
+    quick_dashboard_p.add_argument(
+        "--host",
+        default="tailscale",
+        help="Address to serve on. Defaults to the active Tailscale IPv4 address; use 127.0.0.1 for localhost only.",
+    )
     quick_dashboard_p.set_defaults(
         quote_timeout=6,
         debug=False,
@@ -10241,8 +10273,13 @@ More detail:
         default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
         help="All-other-trades dashboard HTML path.",
     )
-    other_quick_dashboard_p.add_argument("--port", type=int, default=8766, help="Local dashboard server port. Defaults to 8766.")
-    other_quick_dashboard_p.add_argument("--no-serve", dest="serve", action="store_false", help="Write the dashboard without starting localhost month navigation.")
+    other_quick_dashboard_p.add_argument("--port", type=int, default=8766, help="Dashboard server port. Defaults to 8766.")
+    other_quick_dashboard_p.add_argument(
+        "--host",
+        default="tailscale",
+        help="Address to serve on. Defaults to the active Tailscale IPv4 address; use 127.0.0.1 for localhost only.",
+    )
+    other_quick_dashboard_p.add_argument("--no-serve", dest="serve", action="store_false", help="Write the dashboard without starting the dashboard server.")
     other_quick_dashboard_p.add_argument("--no-open", dest="open", action="store_false", help="Do not open the browser automatically.")
     other_quick_dashboard_p.set_defaults(
         quote_timeout=6,
@@ -10271,6 +10308,7 @@ More detail:
     other_dashboard_p.add_argument("--output", default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH))
     other_dashboard_p.add_argument("--serve", action="store_true", help="Serve on localhost so month navigation can regenerate the calendar.")
     other_dashboard_p.add_argument("--port", type=int, default=8766, help="Local dashboard server port. Defaults to 8766.")
+    other_dashboard_p.add_argument("--host", default="127.0.0.1", help="Address to serve on. Defaults to localhost.")
     other_dashboard_p.add_argument("--screenshot-dir", default=str(DEFAULT_OTHER_TRADES_SCREENSHOT_DIR), help=argparse.SUPPRESS)
     other_dashboard_p.add_argument("--open", action="store_true", help="Open the generated dashboard.")
 
@@ -10301,6 +10339,7 @@ More detail:
         help="Serve the dashboard securely on localhost so screenshots can be attached.",
     )
     dashboard_p.add_argument("--port", type=int, default=8765, help="Local dashboard server port. Defaults to 8765.")
+    dashboard_p.add_argument("--host", default="127.0.0.1", help="Address to serve on. Defaults to localhost.")
     dashboard_p.add_argument("--open", action="store_true", help="Open the generated dashboard in the default browser.")
     return parser
 
