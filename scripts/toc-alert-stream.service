@@ -6,6 +6,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+WorkingDirectory=%h/Projects/tasty-options-checklist
 ExecStart=%h/Projects/tasty-options-checklist/.venv/bin/python \
     %h/Projects/tasty-options-checklist/tasty_checklist.py alert-stream \
     --eval-interval 2.0

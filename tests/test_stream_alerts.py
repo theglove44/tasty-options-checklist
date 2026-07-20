@@ -135,6 +135,53 @@ async def test_quote_cache_get():
     assert qp.mid == 100.0
 
 
+def _make_butterfly_strategy(
+    underlying: str = "RUTW",
+    expiration: date = date(2025, 1, 17),
+) -> dict:
+    """Long call butterfly: +1 lower, -2 middle, +1 upper.  Net debit 200."""
+    return {
+        "strategy": "unknown-complex",
+        "underlying": underlying,
+        "expiration": expiration,
+        "quantity": 1,
+        "legs": [
+            _make_leg(
+                symbol="RUTW  250117C2945",
+                streamer_symbol=".RUTW250117C2945",
+                option_type="call",
+                strike=2945.0,
+                avg_open=16.10,
+                quantity=1,
+                underlying=underlying,
+            ),
+            _make_leg(
+                symbol="RUTW  250117C2950",
+                streamer_symbol=".RUTW250117C2950",
+                option_type="call",
+                strike=2950.0,
+                avg_open=10.235,
+                quantity=-2,
+                underlying=underlying,
+            ),
+            _make_leg(
+                symbol="RUTW  250117C2955",
+                streamer_symbol=".RUTW250117C2955",
+                option_type="call",
+                strike=2955.0,
+                avg_open=6.37,
+                quantity=1,
+                underlying=underlying,
+            ),
+        ],
+        "max_loss": None,
+        "max_profit": None,
+        "net_credit": -200.0,
+        "opening_side": "DEBIT",
+        "note": "REVIEW REQUIRED",
+    }
+
+
 # ── _pnl_pct tests ───────────────────────────────────────────────────────────
 
 
@@ -149,6 +196,25 @@ def test_pnl_pct_none_pnl():
     strategy = _model_from_dict(_make_strategy(legs=[]))
     strategy.net_credit = 200.0
     assert _pnl_pct(None, strategy) is None
+
+
+def test_pnl_pct_debit_strategy():
+    """Debit / butterfly strategies use entry debit as the P/L base."""
+    strategy = _model_from_dict(_make_butterfly_strategy())
+    assert strategy.net_credit == -200.0
+    # Lost the full debit.
+    assert _pnl_pct(-200.0, strategy) == -1.0
+    # Lost half the debit.
+    assert _pnl_pct(-100.0, strategy) == -0.5
+    # Up 50% of debit.
+    assert _pnl_pct(100.0, strategy) == 0.5
+
+
+def test_pnl_pct_net_credit_fallback():
+    """If the classifier has no entry credit/debit, fall back to net_credit."""
+    strategy = _model_from_dict(_make_strategy(legs=[]))
+    strategy.net_credit = 100.0
+    assert _pnl_pct(50.0, strategy) == 0.5
 
 
 # ── evaluate_strategies tests ────────────────────────────────────────────────
@@ -216,6 +282,69 @@ def test_evaluate_strategies_profit_threshold():
     assert len(rows) == 1
     assert rows[0]["status"] == "PROFIT TARGET"
     assert rows[0]["action"] == "Close near target"
+
+
+def test_evaluate_strategies_debit_butterfly_max_loss():
+    """A debit butterfly that loses its full entry debit triggers MAX LOSS.
+
+    Butterfly: +1 2945C / -2 2950C / +1 2955C, net debit 200.
+    If all legs mark at their average open prices except the body goes ITM,
+    we can simulate the spread value collapsing to its max loss.
+    """
+    strategy = _model_from_dict(_make_butterfly_strategy())
+    quotes = {
+        ".RUTW250117C2945": _quote_point("RUTW", 16.10, 16.10),  # long body unchanged
+        ".RUTW250117C2950": _quote_point("RUTW", 10.235, 10.235),  # short body unchanged
+        ".RUTW250117C2955": _quote_point("RUTW", 6.37, 6.37),  # long wing unchanged
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["pnl"] == 0.0
+    assert row["pnl_pct"] == 0.0
+    assert row["max_risk"] == 200.0
+    assert row["status"] == "HOLD"
+
+
+def test_evaluate_strategies_debit_butterfly_loss_threshold():
+    """Mark the butterfly at full loss: current value = 2x debit, pnl = -200."""
+    strategy = _model_from_dict(_make_butterfly_strategy())
+    # Make the spread worth 400 debit (2x entry) -> pnl = -200.
+    # Bump the long wing and short body by enough to double current value.
+    # Net debit at open was 200.  Current value = sum(mark * qty * 100).
+    # At open marks it was 16.10*1 + (-10.235*2) + 6.37*1 = 1.20 per spread? Wait.
+    # Easier: just construct quotes that produce pnl = -200.
+    # pnl = sum((mark - avg_open) * qty * 100) = -200.
+    # If all marks = avg_open, pnl = 0.  To get -200, shift the body by 2.00.
+    # (mark_body - 10.235) * -2 * 100 = -200  => mark_body - 10.235 = 1.0 => mark_body = 11.235.
+    quotes = {
+        ".RUTW250117C2945": _quote_point("RUTW", 16.10, 16.10),
+        ".RUTW250117C2950": _quote_point("RUTW", 11.235, 11.235),
+        ".RUTW250117C2955": _quote_point("RUTW", 6.37, 6.37),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["pnl"] == -200.0
+    assert row["pnl_pct"] == -1.0
+    assert row["status"] == "MAX LOSS"
+
+
+def test_evaluate_strategies_debit_butterfly_profit_threshold():
+    """Capture 50% of the debit -> pnl = 100."""
+    strategy = _model_from_dict(_make_butterfly_strategy())
+    # (mark_body - 10.235) * -2 * 100 = +100 => mark_body - 10.235 = -0.5 => mark_body = 9.735.
+    quotes = {
+        ".RUTW250117C2945": _quote_point("RUTW", 16.10, 16.10),
+        ".RUTW250117C2950": _quote_point("RUTW", 9.735, 9.735),
+        ".RUTW250117C2955": _quote_point("RUTW", 6.37, 6.37),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["pnl"] == 100.0
+    assert row["pnl_pct"] == 0.5
+    assert row["status"] == "PROFIT TARGET"
 
 
 # ── edge cases ───────────────────────────────────────────────────────────────

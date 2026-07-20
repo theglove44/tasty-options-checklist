@@ -21,6 +21,7 @@ import sys
 import time
 from contextlib import suppress
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from tastytrade import DXLinkStreamer
@@ -42,6 +43,7 @@ from tasty_checklist import (
     position_to_leg,
     resolve_position_streamers,
     strategy_entry_credit,
+    strategy_entry_debit,
     strategy_live_pnl,
     unwrap_sdk,
 )
@@ -134,15 +136,48 @@ class QuoteCache:
 
 
 def _pnl_pct(pnl: float | None, strategy: OpenStrategy) -> float | None:
-    """Compute P/L percentage relative to the strategy's entry credit/debit."""
+    """Compute P/L percentage relative to the strategy's entry credit or debit.
+
+    Handles defined-risk credit spreads, debit spreads, long options, and
+    complex multi-leg strategies (e.g. butterflies) that the main classifier
+    marks as ``unknown-complex``.
+    """
     if pnl is None:
         return None
-    entry = strategy_entry_credit(strategy)
-    if entry is not None and entry > 0:
-        return round(pnl / entry, 4)
-    # Fallback: try to use net credit as the base.
-    if strategy.net_credit > 0:
-        return round(pnl / strategy.net_credit, 4)
+
+    # 1) Known credit-spread entry credit.
+    credit = strategy_entry_credit(strategy)
+    if credit is not None and credit > 0:
+        return round(pnl / credit, 4)
+
+    # 2) Known debit-spread / butterfly entry debit.
+    debit = strategy_entry_debit(strategy)
+    if debit is not None and debit > 0:
+        return round(pnl / debit, 4)
+
+    # 3) Fallback to the strategy's stored net credit (positive = credit,
+    #    negative = debit; use absolute value for the denominator).
+    net_credit = getattr(strategy, "net_credit", None)
+    if isinstance(net_credit, (int, float)) and net_credit != 0:
+        return round(pnl / abs(net_credit), 4)
+
+    return None
+
+
+def _max_risk(strategy: OpenStrategy) -> float | None:
+    """Best-effort max risk for alert context.
+
+    For credit spreads ``strategy.max_loss`` is populated by the classifier.
+    For debit spreads / butterflies the max risk is the entry debit.
+    """
+    if strategy.max_loss is not None:
+        return strategy.max_loss
+    debit = strategy_entry_debit(strategy)
+    if debit is not None and debit > 0:
+        return debit
+    net_credit = getattr(strategy, "net_credit", None)
+    if isinstance(net_credit, (int, float)) and net_credit < 0:
+        return abs(net_credit)
     return None
 
 
@@ -176,25 +211,36 @@ def evaluate_strategies(
             }
             for leg in strategy.legs
         ]
+        net_credit_value = strategy_net_credit_value(strategy, quotes)
         rows.append(
             {
                 "symbol": strategy.underlying.upper(),
                 "strategy": strategy.strategy,
                 "expiration": strategy.expiration.isoformat(),
+                "dte": (strategy.expiration - date.today()).days,
                 "quantity": strategy.quantity,
-                "strikes": "/".join(
-                    sorted({str(leg.strike) for leg in strategy.legs})
-                ),
                 "entry_credit": strategy_entry_credit(strategy),
+                "current_mark": round(net_credit_value, 2) if net_credit_value is not None else None,
                 "pnl": pnl,
                 "pnl_pct": pnl_pct_val,
-                "max_risk": strategy.max_loss,
+                "max_risk": _max_risk(strategy),
                 "status": status,
                 "action": action,
                 "legs": legs_data,
             }
         )
     return rows
+
+
+def strategy_net_credit_value(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    """Current mark value of the whole strategy (positive = credit, negative = debit)."""
+    total = 0.0
+    for leg in strategy.legs:
+        quote = quotes.get(leg.streamer_symbol)
+        if quote is None or quote.mid is None:
+            return None
+        total += quote.mid * leg.quantity * CONTRACT_MULTIPLIER
+    return round(total, 2)
 
 
 # ── main streaming loop ──────────────────────────────────────────────────────
@@ -249,11 +295,14 @@ async def _evaluation_loop(
             continue
 
         rows = evaluate_strategies(strategies, quotes)
+        state_path = Path(os.getenv("TELEGRAM_ALERT_STATE_PATH", ".telegram-alert-state.json"))
+        if not state_path.is_absolute():
+            state_path = Path.cwd() / state_path
         try:
             sent = send_trade_alerts(
                 rows,
                 config=telegram_config,
-                state_path=None,  # uses default env path
+                state_path=state_path,
             )
         except TelegramConfigError as exc:
             logger.error("Telegram config error: %s", exc)
@@ -267,6 +316,16 @@ async def _evaluation_loop(
                 "Sent %d alert(s): %s",
                 len(sent),
                 [f"{a[1]}: {a[0].get('symbol')}" for a in sent],
+            )
+        elif rows and any(r.get("pnl_pct") is not None for r in rows):
+            worst = min(
+                (r for r in rows if r.get("pnl_pct") is not None),
+                key=lambda r: float(r["pnl_pct"]),
+            )
+            logger.debug(
+                "No alerts sent; worst position %s at %.0f%% P/L.",
+                worst.get("symbol"),
+                float(worst["pnl_pct"]) * 100,
             )
 
 
@@ -387,7 +446,13 @@ async def run_stream_alert_monitor(
     Call this from the CLI or a systemd service.
     """
     level = logging.DEBUG if debug else logging.INFO
-    logging.basicConfig(level=level, format=_LOG_FMT, stream=sys.stderr)
+
+    # Ensure our logger always has a handler; calling basicConfig is a no-op if
+    # another library (e.g. tastytrade) already configured the root logger.
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter(_LOG_FMT))
+        logger.addHandler(handler)
     logger.setLevel(level)
 
     settings = Settings.from_env()
