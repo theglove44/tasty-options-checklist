@@ -90,6 +90,10 @@ from tasty.dashboard_server import (
 )
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
+from tasty.telegram_alerts import (
+    TelegramConfigError,
+    send_trade_alerts,
+)
 
 
 DB_PATH = Path("trades.sqlite3")
@@ -8598,6 +8602,26 @@ async def monitor(args: argparse.Namespace) -> None:
         for row in rows
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
+    if getattr(args, "alert_telegram", False):
+        try:
+            sent = send_trade_alerts([row.model_dump() for row in rows])
+            if args.debug and sent:
+                if args.no_rich:
+                    print(f"Telegram alerts sent: {len(sent)}")
+                else:
+                    console.print(f"[green]Telegram alerts sent: {len(sent)}[/green]")
+        except TelegramConfigError as exc:
+            message = f"Telegram alerting not configured: {exc}"
+            if args.no_rich:
+                print(message)
+            else:
+                console.print(Panel(message, border_style="yellow", box=box.ROUNDED))
+        except Exception as exc:
+            message = f"Telegram alert failed: {type(exc).__name__}: {exc}" if args.debug else f"Telegram alert failed: {type(exc).__name__}"
+            if args.no_rich:
+                print(message)
+            else:
+                console.print(Panel(message, border_style="red", box=box.ROUNDED))
     if machine_output(args):
         payload, text = monitor_machine_response(rows, state, settings, int(getattr(args, "max_candidates", 3) or 3))
         emit_response(args, payload, text)
@@ -8624,6 +8648,60 @@ async def monitor(args: argparse.Namespace) -> None:
             print(debug)
         else:
             console.print(Panel(debug or "No open option strategies.", title="Live P/L Debug", border_style="blue", box=box.ROUNDED))
+
+
+async def alert_monitor(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    source_account = args.account or settings.account_number
+    try:
+        state, strategies, quotes, greeks, underlying_prices = await live_open_strategy_context(
+            session, settings, args.account, args.quote_timeout
+        )
+    except Exception as exc:
+        message = f"Position lookup failed: {type(exc).__name__}: {exc}" if args.debug else f"Position lookup failed: {type(exc).__name__}"
+        emit_response(args, {"error": message}, message)
+        return
+    rows = [
+        monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
+        for strategy in strategies
+    ]
+    rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
+    try:
+        sent = send_trade_alerts([row.model_dump() for row in rows])
+    except TelegramConfigError as exc:
+        message = f"Telegram alerting not configured: {exc}"
+        emit_response(args, {"error": message}, message)
+        return
+    except Exception as exc:
+        message = f"Telegram alert failed: {type(exc).__name__}: {exc}" if args.debug else f"Telegram alert failed: {type(exc).__name__}"
+        emit_response(args, {"error": message}, message)
+        return
+
+    payload = {
+        "account": source_account,
+        "positions_checked": len(rows),
+        "alerts_sent": len(sent),
+        "alerts": [
+            {
+                "symbol": row.get("symbol"),
+                "strategy": row.get("strategy"),
+                "expiration": row.get("expiration"),
+                "pnl": row.get("pnl"),
+                "pnl_pct": row.get("pnl_pct"),
+                "type": alert_type,
+            }
+            for row, alert_type in sent
+        ],
+    }
+    text_lines = [f"Alert check complete for {source_account or 'account'}", f"Positions checked: {len(rows)}", f"Alerts sent: {len(sent)}"]
+    if sent:
+        text_lines.append("Triggered alerts:")
+        for row, alert_type in sent:
+            pct = row.get("pnl_pct")
+            pct_text = f"{pct * 100:.0f}%" if isinstance(pct, (int, float)) else "n/a"
+            text_lines.append(f"  {alert_type}: {row.get('symbol')} {row.get('strategy')} ({pct_text})")
+    emit_response(args, payload, "\n".join(text_lines))
 
 
 async def auth_check() -> None:
@@ -9975,6 +10053,22 @@ More detail:
     monitor_p.add_argument("--debug-live-pnl", action="store_true")
     monitor_p.add_argument("--json", action="store_true")
     monitor_p.add_argument("--telegram", action="store_true")
+    monitor_p.add_argument(
+        "--alert-telegram",
+        action="store_true",
+        help="Send Telegram alerts for open trades at -100%% or +50%% P/L.",
+    )
+
+    alert_monitor_p = sub.add_parser(
+        "alert-monitor",
+        help="One-shot Telegram alert check for open-trade P/L thresholds.",
+    )
+    alert_monitor_p.add_argument("--quote-timeout", type=float, default=6)
+    alert_monitor_p.add_argument("--proximity-pct", type=float, default=0.02)
+    alert_monitor_p.add_argument("--account")
+    alert_monitor_p.add_argument("--debug", action="store_true")
+    alert_monitor_p.add_argument("--json", action="store_true")
+    alert_monitor_p.add_argument("--telegram", action="store_true")
 
     sync_p = sub.add_parser("sync-journal", help="Sync account activity into the local journal.")
     sync_p.add_argument("--account")
@@ -10319,6 +10413,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await scan_watchlist(args)
     elif args.command == "monitor":
         await monitor(args)
+    elif args.command == "alert-monitor":
+        await alert_monitor(args)
     elif args.command == "sync-journal":
         await sync_journal(args)
     elif args.command == "dashboard":
