@@ -95,22 +95,55 @@ def _format_message(row: dict[str, Any], alert_type: str) -> str:
     symbol = row.get("symbol", "unknown")
     strategy = row.get("strategy", "unknown")
     expiration = row.get("expiration", "unknown")
+    dte = row.get("dte")
+    strikes = row.get("strikes", "")
+    quantity = row.get("quantity")
+    entry_credit = row.get("entry_credit")
+    current_mark = row.get("current_mark")
     pnl = row.get("pnl")
     pnl_pct = row.get("pnl_pct")
+    max_risk = row.get("max_risk")
+    underlying_price = row.get("underlying_price")
+    threat = row.get("threat", "n/a")
+    threat_detail = row.get("threat_detail", "")
     status = row.get("status", "unknown")
     action = row.get("action", "unknown")
 
     emoji = "🔴" if alert_type == "MAX LOSS" else "🟢"
     pct_text = f"{pnl_pct * 100:.0f}%" if isinstance(pnl_pct, (int, float)) else "n/a"
     pnl_text = f"${pnl:,.2f}" if isinstance(pnl, (int, float)) else "n/a"
+    dte_text = f"{dte}DTE" if isinstance(dte, int) else "n/a"
 
-    return (
-        f"{emoji} <b>{alert_type} Alert</b>\n"
-        f"<b>{symbol}</b> {strategy}\n"
-        f"Expiration: {expiration}\n"
-        f"P/L: {pnl_text} ({pct_text})\n"
-        f"Status: {status} | Action: {action}"
-    )
+    lines = [
+        f"{emoji} <b>{alert_type}</b>  |  {dte_text}",
+        "",
+        f"<b>{symbol}</b> {strategy}",
+    ]
+    if strikes:
+        lines.append(f"Strikes: {strikes}")
+    if isinstance(quantity, int):
+        lines.append(f"Qty: {quantity}x  |  Exp: {expiration}")
+    else:
+        lines.append(f"Exp: {expiration}")
+
+    lines.append("")
+    lines.append(f"💰 Entry: ${_money(entry_credit)}  →  Mark: ${_money(current_mark)}")
+    lines.append(f"📈 P/L: {pnl_text} ({pct_text})")
+    lines.append(f"🛡 Max Risk: ${_money(max_risk)}")
+
+    if isinstance(underlying_price, (int, float)):
+        lines.append(f"📊 Underlying: ${_money(underlying_price)}")
+    if threat and threat != "n/a" and threat_detail:
+        lines.append(f"⚠️ Threat: {threat} — {threat_detail}")
+
+    lines.extend(["", f"🏷 Status: {status}", f"🎯 Action: {action}"])
+    return "\n".join(lines)
+
+
+def _money(value: Any) -> str:
+    if isinstance(value, (int, float)):
+        return f"${value:,.2f}"
+    return "n/a"
 
 
 def send_telegram_message(config: TelegramConfig, message: str) -> dict[str, Any]:
