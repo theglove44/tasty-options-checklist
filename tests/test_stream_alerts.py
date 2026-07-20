@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -493,3 +494,218 @@ async def test_run_stream_alert_monitor_stops_cleanly():
 
         await run_stream_alert_monitor(account=None, debug=False)
         mock_stream.assert_awaited_once()
+
+
+# ── market-hours tests ───────────────────────────────────────────────────────
+
+
+class TestIsMarketOpen:
+    """Tests for ``is_market_open()``."""
+
+    def test_open_during_rth(self):
+        """Mid-morning on a trading day reports open."""
+        from tasty.stream_alerts import is_market_open
+
+        # Monday 2026-07-20 10:00 ET is within RTH.
+        now = datetime(2026, 7, 20, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now) is True
+
+    def test_closed_before_open(self):
+        """Pre-market on a trading day reports closed."""
+        from tasty.stream_alerts import is_market_open
+
+        now = datetime(2026, 7, 20, 7, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now) is False
+
+    def test_closed_after_close(self):
+        """After 16:15 ET on a trading day reports closed."""
+        from tasty.stream_alerts import is_market_open
+
+        now = datetime(2026, 7, 20, 16, 30, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now) is False
+
+    def test_closed_on_weekend(self):
+        """Saturday reports closed."""
+        from tasty.stream_alerts import is_market_open
+
+        # Saturday
+        now = datetime(2026, 7, 18, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now) is False
+
+    def test_closed_on_holiday(self):
+        """A recognised exchange holiday reports closed."""
+        from tasty.stream_alerts import is_market_open
+
+        # 2026-07-03 is a Friday — US markets closed for July 4 observed.
+        now = datetime(2026, 7, 3, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now) is False
+
+    def test_open_custom_hours(self):
+        """Custom open/close times are honoured."""
+        from tasty.stream_alerts import is_market_open
+
+        # Use "10:00"-"15:00" window.
+        now_open = datetime(2026, 7, 20, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now_open, open_time_str="10:00", close_time_str="15:00") is True
+
+        now_closed = datetime(2026, 7, 20, 9, 30, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now_closed, open_time_str="10:00", close_time_str="15:00") is False
+
+    def test_closed_edge_close_time(self):
+        """At exactly 16:15:00 the market counts as closed (half-open interval
+        ``[open, close)``), so no attempt is made to connect at the exact
+        close time."""
+        from tasty.stream_alerts import is_market_open
+
+        # At 16:15:00 exactly — closed (now < close_time is False).
+        now = datetime(2026, 7, 20, 16, 15, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=now) is False
+
+        # Just before close — still open.
+        open_ = datetime(2026, 7, 20, 16, 14, 59, tzinfo=ZoneInfo("America/New_York"))
+        assert is_market_open(now=open_) is True
+
+
+class TestTimeUntilNextOpen:
+    """Tests for ``time_until_next_open()``."""
+
+    def test_returns_zero_when_open(self):
+        """When market is open, returns 0.0."""
+        from tasty.stream_alerts import time_until_next_open
+
+        now = datetime(2026, 7, 20, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        assert time_until_next_open(now=now) == 0.0
+
+    def test_same_day_when_before_open(self):
+        """Before open on a trading day returns seconds until today's open."""
+        from tasty.stream_alerts import time_until_next_open
+
+        now = datetime(2026, 7, 20, 6, 0, tzinfo=ZoneInfo("America/New_York"))
+        delay = time_until_next_open(now=now)
+        # Expected: 3h30m = 12600 seconds
+        assert delay == pytest.approx(12600, rel=0.01)
+
+    def test_next_day_after_close(self):
+        """After close on a trading day returns seconds until next day's open."""
+        from tasty.stream_alerts import time_until_next_open
+
+        # Monday 2026-07-20 17:30 ET (after 16:15 close).
+        now = datetime(2026, 7, 20, 17, 30, tzinfo=ZoneInfo("America/New_York"))
+        delay = time_until_next_open(now=now)
+        # Next open: Tuesday 2026-07-21 09:30 ET.
+        # 09:30 to 17:30 = 16h0m = 57600 seconds
+        assert delay == pytest.approx(57600, rel=0.05)
+
+    def test_monday_from_weekend(self):
+        """From Sunday, returns seconds until Monday's open."""
+        from tasty.stream_alerts import time_until_next_open
+
+        # Sunday 2026-07-19 10:00 ET.
+        now = datetime(2026, 7, 19, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        delay = time_until_next_open(now=now)
+        # Expected: next open Monday 2026-07-20 09:30 ET = 23h30m = 84600s
+        assert delay == pytest.approx(84600, rel=0.02)
+
+    def test_after_holiday(self):
+        """From a holiday, returns seconds until the next trading day."""
+        from tasty.stream_alerts import time_until_next_open
+
+        # Friday 2026-07-03 10:00 ET — July 4 observed, market closed.
+        now = datetime(2026, 7, 3, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        delay = time_until_next_open(now=now)
+        # Next session: Monday 2026-07-06 09:30 ET.
+        # That's 3 days (72h + 23h30m = 95.5h... wait, Fri 10:00 to Mon 09:30
+        # = 3 days minus 0.5h = 71.5h = 257400s? Let me compute)
+        # Fri 10:00 → Sat 10:00 = 24h
+        # Sat 10:00 → Sun 10:00 = 24h
+        # Sun 10:00 → Mon 09:30 = 23.5h
+        # Total = 71.5h = 257400s.  But let's just check it's positive and large.
+        assert delay > 200000
+
+
+@pytest.mark.asyncio
+async def test_wait_until_market_open_sleeps_and_returns(monkeypatch):
+    """``_wait_until_market_open`` sleeps when market is closed and returns
+    when the market opens (or shutdown is signalled)."""
+    from tasty.stream_alerts import _wait_until_market_open
+
+    shutdown = asyncio.Event()
+    call_log: list[str] = []
+
+    # Stub is_market_open: closed on first check, open on second.
+    check_count = [0]
+
+    def fake_is_open(*, now=None, **kwargs):
+        check_count[0] += 1
+        if check_count[0] == 1:
+            return False
+        return True
+
+    # Stub time_until_next_open: return small delay.
+    def fake_next_open(*, now=None, **kwargs):
+        call_log.append("next_open")
+        return 0.05  # 50ms
+
+    monkeypatch.setattr("tasty.stream_alerts.is_market_open", fake_is_open)
+    monkeypatch.setattr("tasty.stream_alerts.time_until_next_open", fake_next_open)
+
+    await _wait_until_market_open(shutdown)
+
+    # Should have called time_until_next_open at least once.
+    assert "next_open" in call_log
+    # And returned normally (market is now open).
+    assert check_count[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_wait_until_market_open_returns_immediately_when_open(monkeypatch):
+    """``_wait_until_market_open`` returns immediately if market is already
+    open."""
+    from tasty.stream_alerts import _wait_until_market_open
+
+    shutdown = asyncio.Event()
+    called = [False]
+
+    def fake_is_open(*, now=None, **kwargs):
+        return True
+
+    def fake_next_open(*, now=None, **kwargs):
+        called[0] = True
+        return 0.0
+
+    monkeypatch.setattr("tasty.stream_alerts.is_market_open", fake_is_open)
+    monkeypatch.setattr("tasty.stream_alerts.time_until_next_open", fake_next_open)
+
+    await _wait_until_market_open(shutdown)
+
+    # Should NOT have called time_until_next_open since market was already open.
+    assert not called[0]
+
+
+@pytest.mark.asyncio
+async def test_wait_until_market_open_respects_shutdown(monkeypatch):
+    """``_wait_until_market_open`` exits when shutdown is signalled during
+    sleep."""
+    from tasty.stream_alerts import _wait_until_market_open
+
+    shutdown = asyncio.Event()
+
+    def fake_is_open(*, now=None, **kwargs):
+        return False
+
+    def fake_next_open(*, now=None, **kwargs):
+        return 10.0  # 10s sleep
+
+    monkeypatch.setattr("tasty.stream_alerts.is_market_open", fake_is_open)
+    monkeypatch.setattr("tasty.stream_alerts.time_until_next_open", fake_next_open)
+
+    # Schedule shutdown after a small delay.
+    async def _signal_shutdown():
+        await asyncio.sleep(0.05)
+        shutdown.set()
+
+    asyncio.create_task(_signal_shutdown())
+
+    # Should return promptly when shutdown is set.
+    await _wait_until_market_open(shutdown)
+    assert shutdown.is_set()

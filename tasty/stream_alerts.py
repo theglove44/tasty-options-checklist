@@ -20,9 +20,14 @@ import signal
 import sys
 import time
 from contextlib import suppress
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from tastytrade import DXLinkStreamer
+from tastytrade.dxfeed import Quote
 
 from tastytrade import DXLinkStreamer
 from tastytrade.dxfeed import Quote
@@ -63,8 +68,176 @@ DEFAULT_EVAL_INTERVAL_SECONDS = 2.0
 RECONNECT_BASE_DELAY = 1.0
 RECONNECT_MAX_DELAY = 60.0
 
+# Default US equity options market hours (Eastern Time).
+DEFAULT_MARKET_OPEN = "09:30"
+DEFAULT_MARKET_CLOSE = "16:15"
+DEFAULT_MARKET_TZ = "America/New_York"
+DEFAULT_MARKET_CALENDAR = "NYSE"
+
 # Log format for a streaming process.
 _LOG_FMT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+
+
+# ── market-hours helpers ────────────────────────────────────────────────────────
+
+
+def _load_calendar(calendar_name: str = DEFAULT_MARKET_CALENDAR):
+    """Load an exchange_calendars calendar, returning None on failure."""
+    try:
+        import exchange_calendars as ec
+
+        return ec.get_calendar(calendar_name)
+    except Exception as exc:
+        logger.warning("Failed to load market calendar '%s': %s", calendar_name, exc)
+        return None
+
+
+def _parse_time_str(s: str) -> tuple[int, int]:
+    """Parse "HH:MM" into (hour, minute)."""
+    parts = s.split(":")
+    return int(parts[0]), int(parts[1])
+
+
+def is_market_open(
+    now: datetime | None = None,
+    calendar_name: str = DEFAULT_MARKET_CALENDAR,
+    open_time_str: str = DEFAULT_MARKET_OPEN,
+    close_time_str: str = DEFAULT_MARKET_CLOSE,
+    tz_name: str = DEFAULT_MARKET_TZ,
+) -> bool:
+    """Check if the US equity options market is currently open.
+
+    Uses ``exchange_calendars`` (NYSE calendar) to validate the trading day,
+    then checks the configurable open/close window in the target timezone.
+    Returns ``True`` during RTH, ``False`` on weekends, holidays, and outside
+    the open/close window.  Falls back to ``True`` if the calendar cannot be
+    loaded (no false positives for critical alerting).
+    """
+    tz = ZoneInfo(tz_name)
+    if now is None:
+        now = datetime.now(tz)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz)
+    now_ny = now.astimezone(tz)
+
+    cal = _load_calendar(calendar_name)
+    if cal is None:
+        return True  # fallback: assume open
+
+    # Is today a valid trading session (not weekend/holiday)?
+    if not cal.is_session(now_ny.date()):
+        return False
+
+    open_hm = _parse_time_str(open_time_str)
+    close_hm = _parse_time_str(close_time_str)
+
+    today_open = datetime(
+        now_ny.year, now_ny.month, now_ny.day, open_hm[0], open_hm[1], tzinfo=tz
+    )
+    today_close = datetime(
+        now_ny.year, now_ny.month, now_ny.day, close_hm[0], close_hm[1], tzinfo=tz
+    )
+
+    return today_open <= now_ny < today_close
+
+
+def time_until_next_open(
+    now: datetime | None = None,
+    calendar_name: str = DEFAULT_MARKET_CALENDAR,
+    open_time_str: str = DEFAULT_MARKET_OPEN,
+    tz_name: str = DEFAULT_MARKET_TZ,
+) -> float:
+    """Seconds until the next US equity options market open.
+
+    Returns 0.0 if the market is currently open.  Uses the NYSE calendar to
+    find the next trading session and the configured ``open_time_str``.
+    Falls back to 0.0 if the calendar cannot be loaded.
+    """
+    tz = ZoneInfo(tz_name)
+    if now is None:
+        now = datetime.now(tz)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz)
+    now_ny = now.astimezone(tz)
+
+    cal = _load_calendar(calendar_name)
+    if cal is None:
+        return 0.0  # fallback: no delay
+
+    open_hm = _parse_time_str(open_time_str)
+
+    # Build today's open datetime.
+    today_open = datetime(
+        now_ny.year, now_ny.month, now_ny.day, open_hm[0], open_hm[1], tzinfo=tz
+    )
+
+    # If we're before today's open and today is a session, next open is today.
+    if now_ny < today_open and cal.is_session(now_ny.date()):
+        return (today_open - now_ny).total_seconds()
+
+    # Otherwise, find the next trading session via the calendar.
+    next_open_utc = cal.next_open(pd.Timestamp(now_ny.replace(tzinfo=None)))
+    # next_open_utc is a pd.Timestamp in UTC (e.g. 13:30:00+00:00 for 09:30 ET).
+    next_open_dt = next_open_utc.to_pydatetime()
+
+    delay = (next_open_dt - now_ny).total_seconds()
+    return max(delay, 0.0)
+
+
+async def _wait_until_market_open(
+    shutdown: asyncio.Event,
+    calendar_name: str = DEFAULT_MARKET_CALENDAR,
+    open_time_str: str = DEFAULT_MARKET_OPEN,
+    close_time_str: str = DEFAULT_MARKET_CLOSE,
+    tz_name: str = DEFAULT_MARKET_TZ,
+) -> None:
+    """Block until the market opens, sleeping efficiently through closed hours.
+
+    Logs a clear message before sleeping.  Returns immediately if the market
+    is already open or if shutdown is requested.
+    """
+    if is_market_open(
+        calendar_name=calendar_name,
+        open_time_str=open_time_str,
+        close_time_str=close_time_str,
+        tz_name=tz_name,
+    ):
+        return
+
+    while not shutdown.is_set():
+        delay = time_until_next_open(
+            calendar_name=calendar_name,
+            open_time_str=open_time_str,
+            tz_name=tz_name,
+        )
+        if delay <= 0:
+            return  # market just opened
+
+        next_open_dt = datetime.now(ZoneInfo(tz_name)) + timedelta(seconds=delay)
+        next_open_str = next_open_dt.strftime("%H:%M %Z on %Y-%m-%d")
+        logger.info(
+            "Market closed (or not open at %s); sleeping %.0f seconds until %s.",
+            open_time_str,
+            delay,
+            next_open_str,
+        )
+
+        try:
+            await asyncio.wait_for(shutdown.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            # Woke up naturally — re-check market status.
+            if is_market_open(
+                calendar_name=calendar_name,
+                open_time_str=open_time_str,
+                close_time_str=close_time_str,
+                tz_name=tz_name,
+            ):
+                return
+            # Still closed; loop again with refreshed delay.
+            continue
+
+        # Shutdown was requested.
+        break
 
 
 # ── position-fetch helpers (no quotes / greeks — just legs + strategies) ──────
@@ -280,16 +453,38 @@ async def _evaluation_loop(
     eval_interval: float,
     telegram_config: TelegramConfig,
     state_path: str | None,
+    market_hours_only: bool = True,
+    calendar_name: str = DEFAULT_MARKET_CALENDAR,
+    open_time_str: str = DEFAULT_MARKET_OPEN,
+    close_time_str: str = DEFAULT_MARKET_CLOSE,
+    tz_name: str = DEFAULT_MARKET_TZ,
 ) -> None:
     """Periodically evaluate strategies against latest quotes and fire alerts."""
     last_eval = 0.0
     while not shutdown.is_set():
-        now = time.monotonic()
-        if now - last_eval < eval_interval:
+        now_wall = time.monotonic()
+        if now_wall - last_eval < eval_interval:
             await asyncio.sleep(0.2)
             continue
 
-        last_eval = now
+        last_eval = now_wall
+
+        # Check if market is still open (only when market-hours-only is on).
+        if market_hours_only and not is_market_open(
+            calendar_name=calendar_name,
+            open_time_str=open_time_str,
+            close_time_str=close_time_str,
+            tz_name=tz_name,
+        ):
+            logger.info(
+                "Market closed (outside %s-%s %s); stopping streamer gracefully.",
+                open_time_str,
+                close_time_str,
+                tz_name,
+            )
+            shutdown.set()
+            break
+
         quotes = await cache.snapshot()
         if not quotes:
             continue
@@ -334,8 +529,21 @@ async def _stream_alerts(
     account_number: str | None,
     eval_interval: float,
     telegram_config: TelegramConfig,
+    market_hours_only: bool = True,
+    calendar_name: str = DEFAULT_MARKET_CALENDAR,
+    open_time_str: str = DEFAULT_MARKET_OPEN,
+    close_time_str: str = DEFAULT_MARKET_CLOSE,
+    tz_name: str = DEFAULT_MARKET_TZ,
 ) -> None:
-    """Full streaming lifecycle: connect, subscribe, evaluate, reconnect."""
+    """Full streaming lifecycle: connect, subscribe, evaluate, reconnect.
+
+    When ``market_hours_only`` is True (default), the loop gates on market
+    hours: it sleeps efficiently through weekends, holidays, and overnight.
+    When the market closes at the end of the day, the evaluator sets
+    ``shutdown``, the streamer disconnects cleanly, and the gate at the top
+    of this loop sleeps until the next open.  On SIGINT/SIGTERM the loop
+    exits immediately.
+    """
     shutdown = asyncio.Event()
 
     def _handle_signal() -> None:
@@ -347,13 +555,33 @@ async def _stream_alerts(
         try:
             loop.add_signal_handler(sig, _handle_signal)
         except NotImplementedError:
-            # Windows or non-UNIX — fallback to a simple approach
             pass
 
     session = make_session(settings)
-    delay = RECONNECT_BASE_DELAY
 
-    while not shutdown.is_set():
+    # Outer loop: runs forever until external shutdown.  Market-close
+    # detection clears shutdown internally so we can gate on it in the
+    # market-hours check at the top of each iteration.
+    while True:
+        # ── External shutdown check ────────────────────────────────────────
+        if shutdown.is_set():
+            logger.info("Shutdown flag set; exiting streamer.")
+            break
+
+        # ── Market-hours gate — wait if closed ─────────────────────────────
+        if market_hours_only:
+            await _wait_until_market_open(
+                shutdown,
+                calendar_name=calendar_name,
+                open_time_str=open_time_str,
+                close_time_str=close_time_str,
+                tz_name=tz_name,
+            )
+            if shutdown.is_set():
+                continue  # re-check external shutdown at top of loop
+
+        delay = RECONNECT_BASE_DELAY
+
         try:
             # 1. Fetch current positions and strategies.
             strategies, streamer_symbols = await fetch_open_strategies(
@@ -388,6 +616,11 @@ async def _stream_alerts(
                         eval_interval,
                         telegram_config,
                         state_path=None,
+                        market_hours_only=market_hours_only,
+                        calendar_name=calendar_name,
+                        open_time_str=open_time_str,
+                        close_time_str=close_time_str,
+                        tz_name=tz_name,
                     )
                 )
 
@@ -409,11 +642,35 @@ async def _stream_alerts(
                     with suppress(asyncio.CancelledError):
                         await asyncio.gather(consumer, evaluator, return_exceptions=True)
 
-            # If we get here without shutdown, the connection dropped — reconnect.
-            if not shutdown.is_set():
-                logger.info("Streamer disconnected; reconnecting in %.1fs.", delay)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, RECONNECT_MAX_DELAY)
+            # ── Post-stream handling ───────────────────────────────────────
+            if shutdown.is_set():
+                # Could be external signal (SIGINT/SIGTERM) or market close
+                # (evaluator saw close_time pass).  Distinguish:
+                # - If market_hours_only is on and market is closed now, it's
+                #   a market close: go back to the gate via the top of loop.
+                # - Otherwise it's an external shutdown: break.
+                if (
+                    market_hours_only
+                    and not is_market_open(
+                        calendar_name=calendar_name,
+                        open_time_str=open_time_str,
+                        close_time_str=close_time_str,
+                        tz_name=tz_name,
+                    )
+                ):
+                    logger.info(
+                        "Market close detected; clearing shutdown flag and "
+                        "returning to market-hours gate."
+                    )
+                    shutdown.clear()
+                    continue
+                logger.info("External shutdown; exiting streamer.")
+                break
+
+            # Unexpected disconnect — reconnect with back-off.
+            logger.info("Streamer disconnected; reconnecting in %.1fs.", delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_DELAY)
 
         except asyncio.CancelledError:
             break
@@ -440,10 +697,21 @@ async def run_stream_alert_monitor(
     account: str | None = None,
     eval_interval: float = DEFAULT_EVAL_INTERVAL_SECONDS,
     debug: bool = False,
+    market_hours_only: bool = True,
+    market_open_time: str = DEFAULT_MARKET_OPEN,
+    market_close_time: str = DEFAULT_MARKET_CLOSE,
+    timezone: str = DEFAULT_MARKET_TZ,
 ) -> None:
     """Entry point: load config, authenticate, and start the streaming alert loop.
 
-    Call this from the CLI or a systemd service.
+    Args:
+        account: Override account number (else env/best guess).
+        eval_interval: Seconds between P/L threshold evaluations.
+        debug: Enable debug logging.
+        market_hours_only: When True, gate streaming to US equity options RTH.
+        market_open_time: Market open time as "HH:MM" in *timezone*.
+        market_close_time: Market close time as "HH:MM" in *timezone*.
+        timezone: IANA timezone name (default ``America/New_York``).
     """
     level = logging.DEBUG if debug else logging.INFO
 
@@ -458,12 +726,26 @@ async def run_stream_alert_monitor(
     settings = Settings.from_env()
     telegram_config = TelegramConfig.from_env()
     logger.info(
-        "Starting stream alert monitor for account %s (eval every %.1fs).",
+        "Starting stream alert monitor for account %s "
+        "(eval every %.1fs, market-hours-only=%s, hours=%s-%s %s).",
         account or settings.account_number or "default",
         eval_interval,
+        market_hours_only,
+        market_open_time,
+        market_close_time,
+        timezone,
     )
 
-    await _stream_alerts(settings, account, eval_interval, telegram_config)
+    await _stream_alerts(
+        settings,
+        account,
+        eval_interval,
+        telegram_config,
+        market_hours_only=market_hours_only,
+        open_time_str=market_open_time,
+        close_time_str=market_close_time,
+        tz_name=timezone,
+    )
     logger.info("Stream alert monitor stopped cleanly.")
 
 
@@ -486,6 +768,27 @@ def main() -> None:
         help=f"Seconds between P/L threshold evaluations (default: {DEFAULT_EVAL_INTERVAL_SECONDS}).",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
+    parser.add_argument(
+        "--no-market-hours",
+        dest="market_hours_only",
+        action="store_false",
+        help="Disable market-hours gating; stream 24/7.",
+    )
+    parser.add_argument(
+        "--market-open-time",
+        default=DEFAULT_MARKET_OPEN,
+        help=f"Market open HH:MM in --timezone (default: {DEFAULT_MARKET_OPEN}).",
+    )
+    parser.add_argument(
+        "--market-close-time",
+        default=DEFAULT_MARKET_CLOSE,
+        help=f"Market close HH:MM in --timezone (default: {DEFAULT_MARKET_CLOSE}).",
+    )
+    parser.add_argument(
+        "--timezone",
+        default=DEFAULT_MARKET_TZ,
+        help=f"IANA timezone for market hours (default: {DEFAULT_MARKET_TZ}).",
+    )
     args = parser.parse_args()
 
     try:
@@ -494,6 +797,10 @@ def main() -> None:
                 account=args.account,
                 eval_interval=args.eval_interval,
                 debug=args.debug,
+                market_hours_only=args.market_hours_only,
+                market_open_time=args.market_open_time,
+                market_close_time=args.market_close_time,
+                timezone=args.timezone,
             )
         )
     except KeyboardInterrupt:

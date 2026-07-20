@@ -10082,6 +10082,27 @@ More detail:
         help="Seconds between P/L threshold evaluations (default: 2.0).",
     )
     alert_stream_p.add_argument("--debug", action="store_true")
+    alert_stream_p.add_argument(
+        "--no-market-hours",
+        dest="market_hours_only",
+        action="store_false",
+        help="Disable market-hours gating; stream 24/7.",
+    )
+    alert_stream_p.add_argument(
+        "--market-open-time",
+        default="09:30",
+        help="Market open HH:MM in --timezone (default: 09:30).",
+    )
+    alert_stream_p.add_argument(
+        "--market-close-time",
+        default="16:15",
+        help="Market close HH:MM in --timezone (default: 16:15).",
+    )
+    alert_stream_p.add_argument(
+        "--timezone",
+        default="America/New_York",
+        help="IANA timezone for market hours (default: America/New_York).",
+    )
 
     sync_p = sub.add_parser("sync-journal", help="Sync account activity into the local journal.")
     sync_p.add_argument("--account")
@@ -10435,6 +10456,10 @@ async def dispatch_command(args: argparse.Namespace) -> None:
             account=args.account,
             eval_interval=args.eval_interval,
             debug=args.debug,
+            market_hours_only=args.market_hours_only,
+            market_open_time=args.market_open_time,
+            market_close_time=args.market_close_time,
+            timezone=args.timezone,
         )
     elif args.command == "sync-journal":
         await sync_journal(args)
