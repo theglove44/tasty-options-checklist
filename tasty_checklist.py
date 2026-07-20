@@ -10070,6 +10070,19 @@ More detail:
     alert_monitor_p.add_argument("--json", action="store_true")
     alert_monitor_p.add_argument("--telegram", action="store_true")
 
+    alert_stream_p = sub.add_parser(
+        "alert-stream",
+        help="Real-time streaming Telegram alert monitor (WebSocket).",
+    )
+    alert_stream_p.add_argument("--account")
+    alert_stream_p.add_argument(
+        "--eval-interval",
+        type=float,
+        default=2.0,
+        help="Seconds between P/L threshold evaluations (default: 2.0).",
+    )
+    alert_stream_p.add_argument("--debug", action="store_true")
+
     sync_p = sub.add_parser("sync-journal", help="Sync account activity into the local journal.")
     sync_p.add_argument("--account")
     sync_p.add_argument("--quote-timeout", type=float, default=6)
@@ -10415,6 +10428,14 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await monitor(args)
     elif args.command == "alert-monitor":
         await alert_monitor(args)
+    elif args.command == "alert-stream":
+        from tasty.stream_alerts import run_stream_alert_monitor
+
+        await run_stream_alert_monitor(
+            account=args.account,
+            eval_interval=args.eval_interval,
+            debug=args.debug,
+        )
     elif args.command == "sync-journal":
         await sync_journal(args)
     elif args.command == "dashboard":

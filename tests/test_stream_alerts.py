@@ -1,0 +1,366 @@
+"""Tests for the streaming alert monitor (tasty/stream_alerts.py).
+
+These tests mock the DXLink streamer layer and focus on:
+- Quote cache updates
+- P/L evaluation per strategy
+- Alert threshold cross detection
+- Deduplication (alerts not re-fired within cooldown)
+- Re-fire after cooldown expiry
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from tasty.stream_alerts import (
+    QuoteCache,
+    _pnl_pct,
+    evaluate_strategies,
+    fetch_open_strategies,
+)
+from tasty.telegram_alerts import (
+    TelegramConfig,
+    _load_state,
+    send_trade_alerts,
+)
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+
+def _make_leg(
+    symbol: str = "SPX  250117P6000",
+    streamer_symbol: str = ".SPXW2517P6000",
+    option_type: str = "put",
+    strike: float = 6000.0,
+    expiration: date = date(2025, 1, 17),
+    quantity: int = -1,
+    avg_open: float = 2.50,
+    underlying: str = "SPX",
+) -> dict:
+    return {
+        "symbol": symbol,
+        "streamer_symbol": streamer_symbol,
+        "underlying": underlying,
+        "expiration": expiration,
+        "option_type": option_type,
+        "strike": strike,
+        "quantity": quantity,
+        "average_open_price": avg_open,
+        "current_mark": None,
+        "multiplier": 100,
+    }
+
+
+def _make_strategy(
+    strategy: str = "put-credit-spread",
+    underlying: str = "SPX",
+    legs: list | None = None,
+    expiration: date = date(2025, 1, 17),
+    quantity: int = 1,
+) -> dict:
+    if legs is None:
+        legs = [
+            _make_leg(
+                symbol="SPX  250117P6000",
+                streamer_symbol=".SPXW2517P6000",
+                strike=6000.0,
+                avg_open=2.50,
+                quantity=-1,
+            ),
+            _make_leg(
+                symbol="SPX  250117P5900",
+                streamer_symbol=".SPXW2517P5900",
+                strike=5900.0,
+                avg_open=0.50,
+                quantity=1,
+            ),
+        ]
+    return {
+        "strategy": strategy,
+        "underlying": underlying,
+        "expiration": expiration,
+        "quantity": quantity,
+        "legs": legs,
+        "max_loss": 5000.0,
+        "max_profit": None,
+        "net_credit": 200.0,
+        "opening_side": "CREDIT",
+        "note": "",
+    }
+
+
+def _model_from_dict(d: dict):
+    """Build an OpenStrategy from a plain dict."""
+    from pydantic import TypeAdapter
+
+    from tasty_checklist import OpenStrategy
+
+    return TypeAdapter(OpenStrategy).validate_python(d)
+
+
+def _quote_point(symbol: str, bid: float | None, ask: float | None):
+    from tasty_checklist import QuotePoint
+
+    return QuotePoint(symbol=symbol, bid=bid, ask=ask, last=None)
+
+
+# ── QuoteCache tests ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_quote_cache_update_and_snapshot():
+    cache = QuoteCache()
+    qp = await cache.update("SPX", 100.5, 101.5, None)
+    assert qp.bid == 100.5
+    assert qp.ask == 101.5
+
+    snap = await cache.snapshot()
+    assert "SPX" in snap
+    assert snap["SPX"].bid == 100.5
+
+
+@pytest.mark.asyncio
+async def test_quote_cache_get():
+    cache = QuoteCache()
+    assert await cache.get("NONEXIST") is None
+    await cache.update("SPX", 99.0, 101.0, None)
+    qp = await cache.get("SPX")
+    assert qp is not None
+    assert qp.mid == 100.0
+
+
+# ── _pnl_pct tests ───────────────────────────────────────────────────────────
+
+
+def test_pnl_pct_with_entry_credit():
+    strategy = _model_from_dict(_make_strategy(legs=[]))
+    strategy.net_credit = 200.0
+    pct = _pnl_pct(100.0, strategy)
+    assert pct == 0.5  # 100 / 200
+
+
+def test_pnl_pct_none_pnl():
+    strategy = _model_from_dict(_make_strategy(legs=[]))
+    strategy.net_credit = 200.0
+    assert _pnl_pct(None, strategy) is None
+
+
+# ── evaluate_strategies tests ────────────────────────────────────────────────
+# The test strategy is a put-credit-spread:
+#   short put at 6000, sold at 2.50 (qty=-1)
+#   long  put at 5900, bought at 0.50 (qty=+1)
+#   net_credit = 200.0  (2.00 * 100)
+#   leg_live_pnl formula: (mark - avg_open) * qty * 100
+
+
+def test_evaluate_strategies_no_alerts():
+    """P/L within normal range produces HOLD status.
+
+    Short put mid ~1.525 -> (1.525 - 2.50) * -1 * 100 = +97.50
+    Long put mid ~0.015  -> (0.015 - 0.50) *  1 * 100 = -48.50
+    Total PnL = +49.00 / $200 entry = 0.245 -> HOLD
+    """
+    strategy = _model_from_dict(_make_strategy())
+    quotes = {
+        ".SPXW2517P6000": _quote_point("SPX", 1.50, 1.55),
+        ".SPXW2517P5900": _quote_point("SPX", 0.01, 0.02),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["symbol"] == "SPX"
+    assert row["strategy"] == "put-credit-spread"
+    assert row["status"] == "HOLD"
+    assert row["action"] == "Hold - no action"
+
+
+def test_evaluate_strategies_loss_threshold():
+    """P/L <= -1.0 triggers MAX LOSS.
+
+    Short put mid ~5.05 -> (5.05 - 2.50) * -1 * 100 = -255.00
+    Long put mid ~0.015 -> (0.015 - 0.50) *  1 * 100 = -48.50
+    Total PnL = -303.50 / $200 = -1.52 -> MAX LOSS
+    """
+    strategy = _model_from_dict(_make_strategy())
+    strategy.net_credit = 200.0
+    quotes = {
+        ".SPXW2517P6000": _quote_point("SPX", 5.0, 5.10),
+        ".SPXW2517P5900": _quote_point("SPX", 0.01, 0.02),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "MAX LOSS"
+    assert rows[0]["action"] == "Review loss / close"
+
+
+def test_evaluate_strategies_profit_threshold():
+    """P/L >= 0.5 triggers PROFIT TARGET.
+
+    Short put mid ~0.075 -> (0.075 - 2.50) * -1 * 100 = +242.50
+    Long put mid ~0.005  -> (0.005 - 0.50) *  1 * 100 = -49.50
+    Total PnL = +193.00 / $200 = 0.965 -> PROFIT TARGET
+    """
+    strategy = _model_from_dict(_make_strategy())
+    strategy.net_credit = 200.0
+    quotes = {
+        ".SPXW2517P6000": _quote_point("SPX", 0.05, 0.10),
+        ".SPXW2517P5900": _quote_point("SPX", 0.00, 0.01),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "PROFIT TARGET"
+    assert rows[0]["action"] == "Close near target"
+
+
+# ── edge cases ───────────────────────────────────────────────────────────────
+
+
+def test_evaluate_strategies_empty():
+    assert evaluate_strategies([], {}) == []
+
+
+def test_evaluate_strategies_no_quotes():
+    """Missing quotes for all legs should not crash."""
+    strategy = _model_from_dict(_make_strategy())
+    rows = evaluate_strategies([strategy], {})
+    assert len(rows) == 1
+    assert rows[0]["pnl"] is None
+    assert rows[0]["status"] == "HOLD"
+
+
+def test_evaluate_strategies_mixed_quotes():
+    """Partial quotes — one leg missing — should still produce None PnL."""
+    strategy = _model_from_dict(_make_strategy())
+    quotes = {
+        ".SPXW2517P6000": _quote_point("SPX", 1.50, 1.55),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    assert rows[0]["pnl"] is None  # missing long put quote
+
+
+# ── end-to-end dedup via send_trade_alerts ────────────────────────────────────
+
+
+def test_send_trade_alerts_dedup_stream(tmp_path, monkeypatch):
+    """Same threshold cross is not re-sent within cooldown."""
+    state_path = tmp_path / "stream-state.json"
+    config = TelegramConfig(bot_token="fake", chat_id="123", cooldown_hours=4.0)
+    calls: list[str] = []
+
+    def fake_send(cfg, message):
+        calls.append(message)
+        return {"ok": True}
+
+    monkeypatch.setattr("tasty.telegram_alerts.send_telegram_message", fake_send)
+
+    rows = [
+        {
+            "symbol": "SPX",
+            "strategy": "put-credit-spread",
+            "expiration": "2025-01-17",
+            "pnl": -200.0,
+            "pnl_pct": -1.0,
+            "status": "MAX LOSS",
+            "action": "Review loss / close",
+            "quantity": 1,
+            "strikes": "6000/5900",
+            "entry_credit": 200.0,
+            "max_risk": 5000.0,
+            "legs": [],
+        }
+    ]
+
+    # First call: should send alert.
+    sent = send_trade_alerts(rows, config=config, state_path=state_path)
+    assert len(sent) == 1
+    assert len(calls) == 1
+
+    # Second call within cooldown: should NOT re-send.
+    sent = send_trade_alerts(rows, config=config, state_path=state_path)
+    assert len(sent) == 0
+    assert len(calls) == 1
+
+
+def test_send_trade_alerts_refire_after_cooldown(tmp_path, monkeypatch):
+    """After cooldown expires, the same threshold cross fires again."""
+    state_path = tmp_path / "stream-state-refire.json"
+    config = TelegramConfig(bot_token="fake", chat_id="123", cooldown_hours=0.0)
+    calls: list[str] = []
+
+    def fake_send(cfg, message):
+        calls.append(message)
+        return {"ok": True}
+
+    monkeypatch.setattr("tasty.telegram_alerts.send_telegram_message", fake_send)
+
+    rows = [
+        {
+            "symbol": "SPX",
+            "strategy": "put-credit-spread",
+            "expiration": "2025-01-17",
+            "pnl": -200.0,
+            "pnl_pct": -1.0,
+            "status": "MAX LOSS",
+            "action": "Review loss / close",
+            "quantity": 1,
+            "strikes": "6000/5900",
+            "entry_credit": 200.0,
+            "max_risk": 5000.0,
+            "legs": [],
+        }
+    ]
+
+    sent = send_trade_alerts(rows, config=config, state_path=state_path)
+    assert len(sent) == 1
+
+    # Second call with 0 cooldown: should fire again.
+    sent = send_trade_alerts(rows, config=config, state_path=state_path)
+    assert len(sent) == 1
+    assert len(calls) == 2
+
+
+# ── fetch_open_strategies (mocked) ────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_fetch_open_strategies_empty():
+    """Empty positions yield empty strategies."""
+    session = AsyncMock()
+    session.get_positions = AsyncMock(return_value=[])
+
+    settings = MagicMock()
+    settings.account_number = None
+
+    with patch("tasty.stream_alerts.get_account", return_value=session):
+        strategies, symbols = await fetch_open_strategies(session, settings, None)
+    assert strategies == []
+    assert symbols == []
+
+
+# ── graceful shutdown (integration-lite) ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_run_stream_alert_monitor_stops_cleanly():
+    """run_stream_alert_monitor exits cleanly when _stream_alerts completes."""
+    from tasty.stream_alerts import run_stream_alert_monitor
+
+    with (
+        patch("tasty.stream_alerts.Settings.from_env") as mock_settings,
+        patch("tasty.stream_alerts.TelegramConfig.from_env") as mock_telegram,
+        patch("tasty.stream_alerts.make_session") as mock_make_session,
+        patch("tasty.stream_alerts._stream_alerts", new_callable=AsyncMock) as mock_stream,
+    ):
+        mock_settings.return_value = MagicMock()
+        mock_telegram.return_value = MagicMock()
+        mock_make_session.return_value = MagicMock()
+
+        await run_stream_alert_monitor(account=None, debug=False)
+        mock_stream.assert_awaited_once()
