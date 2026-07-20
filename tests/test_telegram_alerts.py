@@ -19,6 +19,7 @@ from tasty.telegram_alerts import (
 
 
 def test_config_from_env_missing_token(monkeypatch):
+    monkeypatch.setattr("tasty.telegram_alerts.load_dotenv", lambda: None)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     with pytest.raises(TelegramConfigError):
@@ -26,6 +27,7 @@ def test_config_from_env_missing_token(monkeypatch):
 
 
 def test_config_from_env_missing_chat_id(monkeypatch):
+    monkeypatch.setattr("tasty.telegram_alerts.load_dotenv", lambda: None)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     with pytest.raises(TelegramConfigError):
@@ -33,6 +35,7 @@ def test_config_from_env_missing_chat_id(monkeypatch):
 
 
 def test_config_from_env_defaults(monkeypatch):
+    monkeypatch.setattr("tasty.telegram_alerts.load_dotenv", lambda: None)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
     cfg = TelegramConfig.from_env()
@@ -42,6 +45,7 @@ def test_config_from_env_defaults(monkeypatch):
 
 
 def test_config_cooldown_override(monkeypatch):
+    monkeypatch.setattr("tasty.telegram_alerts.load_dotenv", lambda: None)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
     monkeypatch.setenv("TELEGRAM_ALERT_COOLDOWN_HOURS", "1.5")

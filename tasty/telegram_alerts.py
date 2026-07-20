@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from dotenv import load_dotenv
 
 
 ALERT_LOSS_THRESHOLD = -1.0
@@ -39,6 +40,7 @@ class TelegramConfig:
 
     @classmethod
     def from_env(cls) -> "TelegramConfig":
+        load_dotenv()
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
         cooldown = float(os.getenv("TELEGRAM_ALERT_COOLDOWN_HOURS", str(DEFAULT_COOLDOWN_HOURS)))
