@@ -93,19 +93,13 @@ def _is_already_alerted(state: dict[str, Any], key: str, alert_type: str, cooldo
 
 def _format_message(row: dict[str, Any], alert_type: str) -> str:
     symbol = row.get("symbol", "unknown")
-    strategy = row.get("strategy", "unknown")
-    expiration = row.get("expiration", "unknown")
     dte = row.get("dte")
-    strikes = row.get("strikes", "")
-    quantity = row.get("quantity")
     entry_credit = row.get("entry_credit")
     current_mark = row.get("current_mark")
     pnl = row.get("pnl")
     pnl_pct = row.get("pnl_pct")
     max_risk = row.get("max_risk")
     underlying_price = row.get("underlying_price")
-    threat = row.get("threat", "n/a")
-    threat_detail = row.get("threat_detail", "")
     status = row.get("status", "unknown")
     action = row.get("action", "unknown")
 
@@ -117,24 +111,15 @@ def _format_message(row: dict[str, Any], alert_type: str) -> str:
     lines = [
         f"{emoji} <b>{alert_type}</b>  |  {dte_text}",
         "",
-        f"<b>{symbol}</b> {strategy}",
+        f"<b>{symbol}</b>",
+        "",
+        f"💰 Entry: {_money(entry_credit)}  →  Mark: {_money(current_mark)}",
+        f"📈 P/L: {pnl_text} ({pct_text})",
+        f"🛡 Max Risk: {_money(max_risk)}",
     ]
-    if strikes:
-        lines.append(f"Strikes: {strikes}")
-    if isinstance(quantity, int):
-        lines.append(f"Qty: {quantity}x  |  Exp: {expiration}")
-    else:
-        lines.append(f"Exp: {expiration}")
-
-    lines.append("")
-    lines.append(f"💰 Entry: ${_money(entry_credit)}  →  Mark: ${_money(current_mark)}")
-    lines.append(f"📈 P/L: {pnl_text} ({pct_text})")
-    lines.append(f"🛡 Max Risk: ${_money(max_risk)}")
 
     if isinstance(underlying_price, (int, float)):
-        lines.append(f"📊 Underlying: ${_money(underlying_price)}")
-    if threat and threat != "n/a" and threat_detail:
-        lines.append(f"⚠️ Threat: {threat} — {threat_detail}")
+        lines.append(f"📊 Underlying: {_money(underlying_price)}")
 
     lines.extend(["", f"🏷 Status: {status}", f"🎯 Action: {action}"])
     return "\n".join(lines)
