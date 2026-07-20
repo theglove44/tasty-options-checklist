@@ -17,3 +17,4 @@ other-trades-trade-images/
 .Codex/
 *.egg-info/
 .DS_Store
+.telegram-alert-state.json
