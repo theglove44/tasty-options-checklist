@@ -71,9 +71,9 @@ def test_evaluate_alerts_thresholds():
     types = {alert_type for _, alert_type in alerts}
     assert "MAX LOSS" in types
     assert any(t.startswith("PROFIT +") for t in types)
-    # 0.6 crosses +10/+25/+40, 0.3 crosses +10, -1.0 is max loss.
+    # 0.6 crosses +10/+25/+40/+50, 0.3 crosses +10, -1.0 is max loss.
     profit_alerts = {t for _, t in alerts if t.startswith("PROFIT +")}
-    assert profit_alerts == {"PROFIT +10%", "PROFIT +25%", "PROFIT +40%"}
+    assert profit_alerts == {"PROFIT +10%", "PROFIT +25%", "PROFIT +40%", "PROFIT +50%"}
 
 
 def test_evaluate_alerts_new_position():
