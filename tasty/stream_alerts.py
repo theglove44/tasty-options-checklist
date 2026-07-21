@@ -1,9 +1,10 @@
-"""Real-time streaming alert monitor for open-trade P/L thresholds.
+"""Real-time streaming alert monitor for open-trade P/L thresholds and new positions.
 
 Uses the tastytrade DXLink WebSocket streamer to receive live quote ticks
 for all open option positions, recomputes P/L per strategy on each tick,
 and fires Telegram alerts via `send_trade_alerts()` when P/L breaches the
-configured thresholds (default: -1.0 MAX LOSS, +0.5 PROFIT TARGET).
+configured thresholds (default: -1.0 MAX LOSS, +0.10/+0.25/+0.40 profit tiers)
+or when a position is opened during the current US equity options session.
 
 Deduplication is handled by the existing cooldown/state logic in
 `tasty/telegram_alerts.py`.  The streamer runs as a long-lived background
@@ -385,6 +386,7 @@ def evaluate_strategies(
             for leg in strategy.legs
         ]
         net_credit_value = strategy_net_credit_value(strategy, quotes)
+        created_at = strategy.created_at
         rows.append(
             {
                 "symbol": strategy.underlying.upper(),
@@ -400,6 +402,7 @@ def evaluate_strategies(
                 "status": status,
                 "action": action,
                 "legs": legs_data,
+                "created_at": created_at.isoformat() if created_at is not None else None,
             }
         )
     return rows

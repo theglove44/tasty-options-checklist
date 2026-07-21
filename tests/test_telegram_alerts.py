@@ -6,7 +6,8 @@ import pytest
 
 from tasty.telegram_alerts import (
     ALERT_LOSS_THRESHOLD,
-    ALERT_PROFIT_THRESHOLD,
+    NEW_POSITION_ALERT,
+    PROFIT_TIERS,
     TelegramConfig,
     TelegramConfigError,
     _is_already_alerted,
@@ -66,9 +67,32 @@ def test_evaluate_alerts_thresholds():
     ]
     alerts = evaluate_alerts(rows)
     symbols = {row["symbol"] for row, _ in alerts}
-    assert symbols == {"A", "B"}
+    assert symbols == {"A", "B", "C"}
     types = {alert_type for _, alert_type in alerts}
-    assert types == {"MAX LOSS", "PROFIT TARGET"}
+    assert "MAX LOSS" in types
+    assert any(t.startswith("PROFIT +") for t in types)
+    # 0.6 crosses +10/+25/+40, 0.3 crosses +10, -1.0 is max loss.
+    profit_alerts = {t for _, t in alerts if t.startswith("PROFIT +")}
+    assert profit_alerts == {"PROFIT +10%", "PROFIT +25%", "PROFIT +40%"}
+
+
+def test_evaluate_alerts_new_position():
+    from datetime import datetime, timezone
+
+    new_row = {
+        "symbol": "SPY",
+        "pnl_pct": 0.05,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    old_row = {
+        "symbol": "QQQ",
+        "pnl_pct": 0.05,
+        "created_at": "2026-07-20T14:30:00+00:00",
+    }
+    alerts = evaluate_alerts([new_row, old_row])
+    types_by_symbol = {row["symbol"]: t for row, t in alerts}
+    assert types_by_symbol.get("SPY") == NEW_POSITION_ALERT
+    assert "QQQ" not in types_by_symbol
 
 
 def test_is_already_alerted_respects_cooldown():
@@ -114,6 +138,8 @@ def test_send_trade_alerts_dedup_and_state(tmp_path, monkeypatch):
     state = _load_state(state_path)
     assert "SPY::PUT-CREDIT-SPREAD::2025-01-17" in state
     assert "QQQ::CALL-CREDIT-SPREAD::2025-01-17" in state
+    # 0.5 only crosses +10 tier.
+    assert "PROFIT +10%" in state["QQQ::CALL-CREDIT-SPREAD::2025-01-17"]
 
 
 def test_reset_alert_state(tmp_path, monkeypatch):

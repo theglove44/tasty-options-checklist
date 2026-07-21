@@ -494,6 +494,7 @@ class PositionLeg(BaseModel):
     average_open_price: float | None = None
     current_mark: float | None = None
     multiplier: int = CONTRACT_MULTIPLIER
+    created_at: datetime | None = None
 
 
 class OpenStrategy(BaseModel):
@@ -507,6 +508,7 @@ class OpenStrategy(BaseModel):
     net_credit: float = 0.0
     opening_side: str = "UNKNOWN"
     note: str = ""
+    created_at: datetime | None = None
 
 
 class MonitorRow(BaseModel):
@@ -903,6 +905,12 @@ def position_to_leg(position: Any, streamer_symbol: str | None = None) -> Positi
     if not details:
         return None
     multiplier = first_float_attr(position, ["multiplier", "contract_multiplier", "option_multiplier"])
+    created_at = getattr(position, "created_at", None)
+    if isinstance(created_at, str):
+        try:
+            created_at = datetime.fromisoformat(created_at)
+        except ValueError:
+            created_at = None
     return PositionLeg(
         symbol=str(getattr(position, "symbol")),
         streamer_symbol=streamer_symbol,
@@ -914,6 +922,7 @@ def position_to_leg(position: Any, streamer_symbol: str | None = None) -> Positi
         average_open_price=_float_or_none(getattr(position, "average_open_price", None)),
         current_mark=first_float_attr(position, ["mark", "mark_price", "current_mark", "current_price"]),
         multiplier=int(multiplier) if multiplier else CONTRACT_MULTIPLIER,
+        created_at=created_at,
     )
 
 
@@ -999,6 +1008,7 @@ def vertical_strategy(group_legs: list[PositionLeg], option_type: str) -> OpenSt
         max_loss=round(max_loss, 2),
         net_credit=net_credit,
         opening_side="CREDIT",
+        created_at=_earliest_created_at(group_legs),
     )
 
 
@@ -1026,6 +1036,7 @@ def single_leg_strategy(leg: PositionLeg) -> OpenStrategy:
         net_credit=net_credit,
         opening_side=opening_side,
         note=note,
+        created_at=leg.created_at,
     )
 
 
@@ -1078,6 +1089,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     max_loss=round(max(max_loss, 0), 2),
                     net_credit=net_credit,
                     opening_side="CREDIT" if net_credit > 0 else "DEBIT" if net_credit < 0 else "UNKNOWN",
+                    created_at=_earliest_created_at(group_legs),
                 )
             )
             continue
@@ -1100,6 +1112,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     net_credit=strategy_net_credit(group_legs),
                     opening_side="CREDIT",
                     note="UNDEFINED RISK",
+                    created_at=_earliest_created_at(group_legs),
                 )
             )
             continue
@@ -1115,9 +1128,18 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                 net_credit=strategy_net_credit(group_legs),
                 opening_side="CREDIT" if strategy_net_credit(group_legs) > 0 else "DEBIT" if strategy_net_credit(group_legs) < 0 else "UNKNOWN",
                 note="REVIEW REQUIRED",
+                created_at=_earliest_created_at(group_legs),
             )
         )
     return strategies
+
+
+def _earliest_created_at(legs: list[PositionLeg]) -> datetime | None:
+    """Return the earliest position created_at timestamp among a strategy's legs."""
+    timestamps = [leg.created_at for leg in legs if leg.created_at is not None]
+    if not timestamps:
+        return None
+    return min(timestamps)
 
 
 def strategy_entry_credit(strategy: OpenStrategy) -> float | None:
@@ -1486,6 +1508,22 @@ def monitor_row(
 
 
 def dte_bucket_label(expiration: date, today: date) -> str:
+    dte = (expiration - today).days
+    if dte <= 0:
+        return "0DTE"
+    if dte <= 7:
+        return "1-7 DTE"
+    if dte <= 30:
+        return "8-30 DTE"
+    return "31+ DTE"
+
+
+def _alert_row_dict(strategy: OpenStrategy, row: MonitorRow) -> dict[str, Any]:
+    """Build a plain dict for Telegram alert evaluation, preserving created_at."""
+    data = row.model_dump()
+    created_at = strategy.created_at
+    data["created_at"] = created_at.isoformat() if created_at is not None else None
+    return data
     dte = (expiration - today).days
     if dte <= 0:
         return "0DTE"
@@ -8604,7 +8642,7 @@ async def monitor(args: argparse.Namespace) -> None:
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
     if getattr(args, "alert_telegram", False):
         try:
-            sent = send_trade_alerts([row.model_dump() for row in rows])
+            sent = send_trade_alerts([_alert_row_dict(strategy, row) for strategy, row in zip(strategies, rows)])
             if args.debug and sent:
                 if args.no_rich:
                     print(f"Telegram alerts sent: {len(sent)}")
@@ -8668,7 +8706,7 @@ async def alert_monitor(args: argparse.Namespace) -> None:
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
     try:
-        sent = send_trade_alerts([row.model_dump() for row in rows])
+        sent = send_trade_alerts([_alert_row_dict(strategy, row) for strategy, row in zip(strategies, rows)])
     except TelegramConfigError as exc:
         message = f"Telegram alerting not configured: {exc}"
         emit_response(args, {"error": message}, message)
@@ -10056,12 +10094,12 @@ More detail:
     monitor_p.add_argument(
         "--alert-telegram",
         action="store_true",
-        help="Send Telegram alerts for open trades at -100%% or +50%% P/L.",
+        help="Send Telegram alerts for open trades: new positions, -100%% max loss, and profit tiers 10%%, 25%%, 40%%.",
     )
 
     alert_monitor_p = sub.add_parser(
         "alert-monitor",
-        help="One-shot Telegram alert check for open-trade P/L thresholds.",
+        help="One-shot Telegram alert check for open-trade P/L thresholds and new positions.",
     )
     alert_monitor_p.add_argument("--quote-timeout", type=float, default=6)
     alert_monitor_p.add_argument("--proximity-pct", type=float, default=0.02)
@@ -10072,7 +10110,7 @@ More detail:
 
     alert_stream_p = sub.add_parser(
         "alert-stream",
-        help="Real-time streaming Telegram alert monitor (WebSocket).",
+        help="Real-time streaming Telegram alert monitor (WebSocket): new positions, -100%%, 10%%, 25%%, 40%% profit tiers.",
     )
     alert_stream_p.add_argument("--account")
     alert_stream_p.add_argument(
