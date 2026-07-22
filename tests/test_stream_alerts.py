@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,13 +21,16 @@ import pytest
 
 from tasty.stream_alerts import (
     QuoteCache,
+    _gate_rows_by_consecutive_ticks,
     _pnl_pct,
     evaluate_strategies,
     fetch_open_strategies,
 )
 from tasty.telegram_alerts import (
+    NEW_POSITION_ALERT,
     TelegramConfig,
     _load_state,
+    evaluate_alerts,
     send_trade_alerts,
 )
 
@@ -223,15 +227,16 @@ def test_pnl_pct_net_credit_fallback():
 #   short put at 6000, sold at 2.50 (qty=-1)
 #   long  put at 5900, bought at 0.50 (qty=+1)
 #   net_credit = 200.0  (2.00 * 100)
-#   leg_live_pnl formula: (mark - avg_open) * qty * 100
+#   evaluate_strategies now uses NATURAL close prices:
+#     short leg P/L uses ask, long leg P/L uses bid.
 
 
 def test_evaluate_strategies_no_alerts():
     """P/L within normal range produces HOLD status.
 
-    Short put mid ~1.525 -> (1.525 - 2.50) * -1 * 100 = +97.50
-    Long put mid ~0.015  -> (0.015 - 0.50) *  1 * 100 = -48.50
-    Total PnL = +49.00 / $200 entry = 0.245 -> HOLD
+    Short put natural uses ask=1.55 -> (1.55 - 2.50) * -1 * 100 = +95.00
+    Long put natural uses bid=0.01  -> (0.01 - 0.50) *  1 * 100 = -49.00
+    Total PnL = +46.00 / $200 entry = 0.23 -> HOLD
     """
     strategy = _model_from_dict(_make_strategy())
     quotes = {
@@ -250,9 +255,9 @@ def test_evaluate_strategies_no_alerts():
 def test_evaluate_strategies_loss_threshold():
     """P/L <= -1.0 triggers MAX LOSS.
 
-    Short put mid ~5.05 -> (5.05 - 2.50) * -1 * 100 = -255.00
-    Long put mid ~0.015 -> (0.015 - 0.50) *  1 * 100 = -48.50
-    Total PnL = -303.50 / $200 = -1.52 -> MAX LOSS
+    Short put natural uses ask=5.10 -> (5.10 - 2.50) * -1 * 100 = -260.00
+    Long put natural uses bid=0.01  -> (0.01 - 0.50) *  1 * 100 = -49.00
+    Total PnL = -309.00 / $200 = -1.545 -> MAX LOSS
     """
     strategy = _model_from_dict(_make_strategy())
     strategy.net_credit = 200.0
@@ -269,9 +274,9 @@ def test_evaluate_strategies_loss_threshold():
 def test_evaluate_strategies_profit_threshold():
     """P/L >= 0.5 triggers PROFIT TARGET.
 
-    Short put mid ~0.075 -> (0.075 - 2.50) * -1 * 100 = +242.50
-    Long put mid ~0.005  -> (0.005 - 0.50) *  1 * 100 = -49.50
-    Total PnL = +193.00 / $200 = 0.965 -> PROFIT TARGET
+    Short put natural uses ask=0.10 -> (0.10 - 2.50) * -1 * 100 = +240.00
+    Long put natural uses bid=0.00  -> (0.00 - 0.50) *  1 * 100 = -50.00
+    Total PnL = +190.00 / $200 = 0.95 -> PROFIT TARGET
     """
     strategy = _model_from_dict(_make_strategy())
     strategy.net_credit = 200.0
@@ -373,6 +378,108 @@ def test_evaluate_strategies_mixed_quotes():
     rows = evaluate_strategies([strategy], quotes)
     assert len(rows) == 1
     assert rows[0]["pnl"] is None  # missing long put quote
+
+
+def test_evaluate_strategies_uses_natural_not_mid():
+    """Natural close P/L is conservative vs mid; a mid-based +50% spike can be
+    only +25% when measured with bid/ask.
+
+    short 6000P avg=2.50, long 5900P avg=0.50, entry credit=200.
+    quotes: short bid=0.90 ask=1.50, long bid=0.00 ask=0.20.
+    Mid short=1.20 -> +130; mid long=0.10 -> -40; mid PnL=90 / 200 = 0.45.
+    Natural short ask=1.50 -> +100; natural long bid=0.00 -> -50; natural PnL=50 / 200 = 0.25.
+    """
+    strategy = _model_from_dict(_make_strategy())
+    strategy.net_credit = 200.0
+    quotes = {
+        ".SPXW2517P6000": _quote_point("SPX", 0.90, 1.50),
+        ".SPXW2517P5900": _quote_point("SPX", 0.00, 0.20),
+    }
+    rows = evaluate_strategies([strategy], quotes)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["pnl"] == 50.0
+    assert row["pnl_pct"] == 0.25
+    assert row["status"] == "HOLD"
+
+
+# ── consecutive-tick gating tests ─────────────────────────────────────────────
+
+
+def _row(symbol: str = "SPX", pnl_pct: float | None = 0.5, created_at: str | None = None) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "strategy": "put-credit-spread",
+        "expiration": "2025-01-17",
+        "pnl": 100.0 if pnl_pct is not None else None,
+        "pnl_pct": pnl_pct,
+        "entry_credit": 200.0,
+        "current_mark": 100.0,
+        "max_risk": 5000.0,
+        "status": "PROFIT TARGET",
+        "action": "Close near target",
+        "quantity": 1,
+        "created_at": created_at,
+    }
+
+
+def test_gate_rows_by_consecutive_ticks_single_tick_suppresses():
+    """A single +50% tick does not fire because it hasn't held for 3 ticks."""
+    rows = [_row(pnl_pct=0.5)]
+    candidates = evaluate_alerts(rows)
+    counts: dict[tuple[str, str], int] = {}
+    gated, counts = _gate_rows_by_consecutive_ticks(rows, candidates, counts, required_consecutive_ticks=3)
+    assert len(gated) == 1
+    assert gated[0]["pnl_pct"] is None
+    assert gated[0]["pnl"] is None
+    key = "SPX::PUT-CREDIT-SPREAD::2025-01-17"
+    assert counts[(key, "PROFIT +50%")] == 1
+
+
+def test_gate_rows_by_consecutive_ticks_reaches_threshold():
+    """After 3 consecutive +50% ticks the row is ripe and passes through."""
+    rows = [_row(pnl_pct=0.5)]
+    candidates = evaluate_alerts(rows)
+    counts: dict[tuple[str, str], int] = {}
+    for _ in range(3):
+        gated, counts = _gate_rows_by_consecutive_ticks(rows, candidates, counts, required_consecutive_ticks=3)
+    assert gated[0]["pnl_pct"] == 0.5
+    assert gated[0]["pnl"] == 100.0
+
+
+def test_gate_rows_by_consecutive_ticks_resets_on_drop():
+    """If the tier drops before reaching the threshold, the count resets."""
+    ripe_rows = [_row(pnl_pct=0.5)]
+    low_rows = [_row(pnl_pct=0.05)]
+    counts: dict[tuple[str, str], int] = {}
+
+    # Two ticks at +50%.
+    for _ in range(2):
+        candidates = evaluate_alerts(ripe_rows)
+        _, counts = _gate_rows_by_consecutive_ticks(ripe_rows, candidates, counts, required_consecutive_ticks=3)
+
+    # Third tick drops below all profit tiers.
+    candidates = evaluate_alerts(low_rows)
+    gated, counts = _gate_rows_by_consecutive_ticks(low_rows, candidates, counts, required_consecutive_ticks=3)
+
+    assert gated[0]["pnl_pct"] is None
+    key = "SPX::PUT-CREDIT-SPREAD::2025-01-17"
+    assert (key, "PROFIT +50%") not in counts
+    assert (key, "PROFIT +10%") not in counts
+
+
+def test_gate_rows_by_consecutive_ticks_new_position_unaffected():
+    """New-position alerts are never gated, even when profit tiers are."""
+    created = datetime.now(timezone.utc).isoformat()
+    rows = [_row(pnl_pct=0.05, created_at=created)]
+    candidates = evaluate_alerts(rows)
+    counts: dict[tuple[str, str], int] = {}
+    gated, counts = _gate_rows_by_consecutive_ticks(rows, candidates, counts, required_consecutive_ticks=3)
+    # New position alert row should still have its profit data suppressed (the
+    # new-position alert itself flows through send_trade_alerts).
+    assert gated[0]["pnl_pct"] is None
+    key = "SPX::PUT-CREDIT-SPREAD::2025-01-17"
+    assert NEW_POSITION_ALERT in {t for _, t in candidates}
 
 
 # ── end-to-end dedup via send_trade_alerts ────────────────────────────────────

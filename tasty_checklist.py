@@ -1276,6 +1276,55 @@ def strategy_live_pnl(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> 
     return round(total, 2)
 
 
+def leg_live_pnl_natural(leg: PositionLeg, quotes: dict[str, QuotePoint]) -> float | None:
+    """Leg P/L using natural close prices: bid for longs, ask for shorts.
+
+    This reflects the realistic cash flow if the leg were closed at the
+    current inside market, unlike ``leg_live_pnl`` which uses the mid price.
+    """
+    if leg.average_open_price is None:
+        return None
+    quote = quotes.get(leg.streamer_symbol or "")
+    if not quote:
+        return None
+    price = quote.bid if leg.quantity > 0 else quote.ask
+    if price is None:
+        return None
+    return round((price - leg.average_open_price) * leg.quantity * leg.multiplier, 2)
+
+
+def strategy_live_pnl_natural(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    """Strategy P/L using natural close prices for every leg."""
+    total = 0.0
+    for leg in strategy.legs:
+        pnl = leg_live_pnl_natural(leg, quotes)
+        if pnl is None:
+            return None
+        total += pnl
+    return round(total, 2)
+
+
+def strategy_pnl_pct_natural(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    """P/L percentage based on natural close prices.
+
+    Uses the same base as the monitor (entry credit for credit strategies,
+    entry debit for long options) but the numerator is the natural P/L.
+    """
+    pnl = strategy_live_pnl_natural(strategy, quotes)
+    if pnl is None:
+        return None
+    credit = strategy_entry_credit(strategy)
+    if credit is not None and credit > 0:
+        return round(pnl / credit, 4)
+    debit = strategy_entry_debit(strategy)
+    if debit is not None and debit > 0:
+        return round(pnl / debit, 4)
+    net_credit = getattr(strategy, "net_credit", None)
+    if isinstance(net_credit, (int, float)) and net_credit != 0:
+        return round(pnl / abs(net_credit), 4)
+    return None
+
+
 def quote_debug(leg: PositionLeg, quote: QuotePoint | None) -> str:
     side = "short" if leg.quantity < 0 else "long"
     suffix = "P" if leg.option_type == "put" else "C"
@@ -8705,8 +8754,18 @@ async def alert_monitor(args: argparse.Namespace) -> None:
         for strategy in strategies
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
+    alert_rows: list[dict[str, Any]] = []
+    for strategy, row in zip(strategies, rows):
+        data = _alert_row_dict(strategy, row)
+        natural_pnl = strategy_live_pnl_natural(strategy, quotes)
+        natural_pnl_pct = strategy_pnl_pct_natural(strategy, quotes)
+        if natural_pnl is not None:
+            data["pnl"] = natural_pnl
+        if natural_pnl_pct is not None:
+            data["pnl_pct"] = natural_pnl_pct
+        alert_rows.append(data)
     try:
-        sent = send_trade_alerts([_alert_row_dict(strategy, row) for strategy, row in zip(strategies, rows)])
+        sent = send_trade_alerts(alert_rows)
     except TelegramConfigError as exc:
         message = f"Telegram alerting not configured: {exc}"
         emit_response(args, {"error": message}, message)
@@ -10094,7 +10153,7 @@ More detail:
     monitor_p.add_argument(
         "--alert-telegram",
         action="store_true",
-        help="Send Telegram alerts for open trades: new positions, -100%% max loss, and profit tiers 10%%, 25%%, 40%%.",
+        help="Send Telegram alerts for open trades: new positions, -100%% max loss, and profit tiers 10%%, 25%%, 40%%, 50%%.",
     )
 
     alert_monitor_p = sub.add_parser(
@@ -10110,7 +10169,7 @@ More detail:
 
     alert_stream_p = sub.add_parser(
         "alert-stream",
-        help="Real-time streaming Telegram alert monitor (WebSocket): new positions, -100%%, 10%%, 25%%, 40%% profit tiers.",
+        help="Real-time streaming Telegram alert monitor (WebSocket): new positions, -100%%, 10%%, 25%%, 40%%, 50%% profit tiers.",
     )
     alert_stream_p.add_argument("--account")
     alert_stream_p.add_argument(
