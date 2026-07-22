@@ -74,6 +74,7 @@ class DashboardTradeDetail:
     dashboard_pnl: float | None
     exit_source: str
     match_status: str
+    adjustment_legs: tuple[DashboardTransactionLeg, ...] = ()
 
 
 def dashboard_trade_card_id(detail: DashboardTradeDetail) -> str:
@@ -160,6 +161,9 @@ def transaction_leg_from_csv_row(row: dict[str, str]) -> DashboardTransactionLeg
     executed_at = csv_datetime(str(row.get("Date") or ""))
     expiration = csv_date(str(row.get("Expiration Date") or ""))
     action = normalized_action(row)
+    subtype = str(row.get("Sub Type") or "").strip().upper().replace(" ", "_").replace("-", "_")
+    if subtype == "EXPIRATION":
+        action = "EXPIRATION"
     underlying = str(row.get("Underlying Symbol") or row.get("Root Symbol") or "").strip().upper()
     option_type = str(row.get("Call or Put") or "").strip().lower()
     quantity = int(abs(csv_number(row.get("Quantity"))))
@@ -308,28 +312,72 @@ def matching_close_group(
     return None
 
 
+def opening_position_quantities(
+    opening_legs: list[DashboardTransactionLeg],
+) -> dict[tuple[str, str, str, float], int]:
+    quantities: dict[tuple[str, str, str, float], int] = {}
+    for leg in opening_legs:
+        key = (leg.underlying, leg.expiration, leg.option_type, leg.strike)
+        direction = -1 if leg.action == "SELL_TO_OPEN" else 1
+        quantities[key] = quantities.get(key, 0) + direction * leg.quantity
+    return {key: quantity for key, quantity in quantities.items() if quantity}
+
+
+def butterfly_adjustment_legs(
+    opening_legs: list[DashboardTransactionLeg],
+    opening_groups: list[list[DashboardTransactionLeg]],
+) -> list[DashboardTransactionLeg]:
+    opened_at = min(datetime.fromisoformat(leg.executed_at) for leg in opening_legs)
+    for group in opening_groups:
+        if group == opening_legs or not group or group[0].order_id == opening_legs[0].order_id:
+            continue
+        if min(datetime.fromisoformat(leg.executed_at) for leg in group) < opened_at:
+            continue
+        combined = opening_position_quantities(opening_legs + group)
+        keys = sorted(combined, key=lambda item: item[3])
+        if len(keys) != 3:
+            continue
+        first, middle, last = keys
+        if (
+            first[:3] != middle[:3]
+            or middle[:3] != last[:3]
+            or first[3] >= middle[3]
+            or middle[3] >= last[3]
+            or abs((middle[3] - first[3]) - (last[3] - middle[3])) >= 0.001
+        ):
+            continue
+        quantity = combined[first]
+        if quantity > 0 and combined[middle] == -2 * quantity and combined[last] == quantity:
+            return group
+    return []
+
+
 def matching_settlement_legs(
     opening_legs: list[DashboardTransactionLeg],
     settlements: list[DashboardTransactionLeg],
     used_settlements: set[tuple[str, str, str]],
 ) -> list[DashboardTransactionLeg] | None:
     matched: list[DashboardTransactionLeg] = []
-    for opening_leg in opening_legs:
+    for (underlying, expiration, option_type, strike), position_quantity in opening_position_quantities(opening_legs).items():
         expected = {"EXPIRATION"}
-        expected.add("CASH_SETTLED_ASSIGNMENT" if opening_leg.action == "SELL_TO_OPEN" else "CASH_SETTLED_EXERCISE")
-        settlement = next(
-            (
-                leg
-                for leg in settlements
-                if leg_identity(leg) == leg_identity(opening_leg)
-                and leg.action in expected
-                and (leg.executed_at, leg.symbol, leg.action) not in used_settlements
-            ),
-            None,
-        )
-        if settlement is None:
+        expected.add("CASH_SETTLED_ASSIGNMENT" if position_quantity < 0 else "CASH_SETTLED_EXERCISE")
+        remaining = abs(position_quantity)
+        for settlement in settlements:
+            if (
+                settlement.underlying != underlying
+                or settlement.expiration != expiration
+                or settlement.option_type != option_type
+                or abs(settlement.strike - strike) >= 0.001
+                or settlement.action not in expected
+                or (settlement.executed_at, settlement.symbol, settlement.action) in used_settlements
+            ):
+                continue
+            matched.append(settlement)
+            remaining -= settlement.quantity
+            if remaining <= 0:
+                break
+        if remaining > 0:
             return None
-        matched.append(settlement)
     return matched
 
 
@@ -405,13 +453,15 @@ def dashboard_trade_details_from_legs(
             continue
         journal_trade = journal_matches.pop(0)
 
+        adjustment_legs = butterfly_adjustment_legs(opening_legs, opening_groups)
+        lifecycle_opening_legs = opening_legs + adjustment_legs
         exit_legs = matching_close_group(opening_legs, close_groups, used_close_order_ids)
         exit_source = "CLOSING_ORDER"
         exit_order_id: str | None = exit_legs[0].order_id if exit_legs else None
         if exit_legs:
             used_close_order_ids.add(exit_legs[0].order_id)
         if exit_legs is None:
-            exit_legs = matching_settlement_legs(opening_legs, settlements, used_settlements)
+            exit_legs = matching_settlement_legs(lifecycle_opening_legs, settlements, used_settlements)
             if exit_legs:
                 exit_source = (
                     "CASH_SETTLEMENT"
@@ -425,18 +475,20 @@ def dashboard_trade_details_from_legs(
                 exit_order_id = None
 
         entry_credit = round(sum(leg.cashflow for leg in opening_legs), 2)
+        adjustment_cashflow = round(sum(leg.cashflow for leg in adjustment_legs), 2)
+        lifecycle_opening_cashflow = round(entry_credit + adjustment_cashflow, 2)
         closing_cashflow = round(sum(leg.cashflow for leg in exit_legs), 2) if exit_legs else None
         exit_cost = round(abs(closing_cashflow), 2) if closing_cashflow is not None and closing_cashflow < 0 else None
         exit_credit = round(closing_cashflow, 2) if closing_cashflow is not None and closing_cashflow > 0 else None
-        gross_pnl = round(entry_credit + closing_cashflow, 2) if closing_cashflow is not None else None
-        all_legs = opening_legs + (exit_legs or [])
+        gross_pnl = round(lifecycle_opening_cashflow + closing_cashflow, 2) if closing_cashflow is not None else None
+        all_legs = lifecycle_opening_legs + (exit_legs or [])
         net_pnl = round(sum(leg.total for leg in all_legs), 2) if exit_legs else None
         transaction_costs = round((gross_pnl or 0.0) - (net_pnl or 0.0), 2) if exit_legs else 0.0
         if closing_cashflow is None:
             dashboard_basis_pnl = None
             dashboard_basis = "UNRESOLVED"
         elif exit_source == "CASH_SETTLEMENT":
-            dashboard_basis_pnl = round(entry_credit + sum(leg.total for leg in exit_legs), 2)
+            dashboard_basis_pnl = round(lifecycle_opening_cashflow + sum(leg.total for leg in exit_legs), 2)
             dashboard_basis = "ENTRY_GROSS_PLUS_SETTLEMENT_NET"
         else:
             dashboard_basis_pnl = gross_pnl
@@ -470,6 +522,7 @@ def dashboard_trade_details_from_legs(
                 dashboard_pnl=dashboard_pnl,
                 exit_source=exit_source,
                 match_status=match_status,
+                adjustment_legs=tuple(adjustment_legs),
             )
         )
     return sorted(details, key=lambda detail: (detail.opened_at, detail.symbol, detail.strikes))
@@ -522,6 +575,9 @@ def load_dashboard_trade_detail_cache(path: Path) -> tuple[date | None, list[Das
                         **raw,
                         "entry_legs": tuple(DashboardTransactionLeg(**leg) for leg in raw.get("entry_legs", [])),
                         "exit_legs": tuple(DashboardTransactionLeg(**leg) for leg in raw.get("exit_legs", [])),
+                        "adjustment_legs": tuple(
+                            DashboardTransactionLeg(**leg) for leg in raw.get("adjustment_legs", [])
+                        ),
                     }
                 )
             )

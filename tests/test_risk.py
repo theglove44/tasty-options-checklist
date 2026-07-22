@@ -16,6 +16,7 @@ from tasty.dashboard_transactions import (
     dashboard_trade_details_from_api_records,
     dashboard_trade_details_from_csv,
     load_dashboard_trade_detail_cache,
+    write_dashboard_trade_detail_cache,
 )
 from tasty.watchlists import resolve_symbols
 import tasty_checklist as checklist_module
@@ -2350,6 +2351,24 @@ def sample_dashboard_api_cash_settlement_records():
     return records
 
 
+def sample_dashboard_api_butterfly_expiration_records():
+    common = {"underlying": "RUT", "option_code": "C", "expiration_code": "260720"}
+    records = [
+        sample_dashboard_api_record("2026-07-20T14:45:11+00:00", "Sell to Open", 2950, 9.07, 907, 905.7, "OPEN-RUT", **common),
+        sample_dashboard_api_record("2026-07-20T14:45:11+00:00", "Buy to Open", 2955, 6.37, -637, -638.3, "OPEN-RUT", **common),
+        sample_dashboard_api_record("2026-07-20T18:13:53+00:00", "Buy to Open", 2945, 16.10, -1610, -1611.3, "ADJUST-RUT", **common),
+        sample_dashboard_api_record("2026-07-20T18:13:53+00:00", "Sell to Open", 2950, 11.40, 1140, 1138.7, "ADJUST-RUT", **common),
+    ]
+    for strike, quantity in ((2945, 1), (2950, 2), (2955, 1)):
+        record = sample_dashboard_api_record(
+            "2026-07-20T20:00:00+00:00", "Sell to Close", strike, 0, 0, 0, None,
+            subtype="Expiration", **common,
+        )
+        record["raw"]["quantity"] = str(quantity)
+        records.append(record)
+    return records
+
+
 def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
     trades = [
         sample_spx_0dte_trade("T1", "2026-06-01T14:31:00+00:00", 120.0),
@@ -2519,6 +2538,47 @@ def test_dashboard_transaction_details_tally_cash_settlement_on_broker_net_basis
     assert detail.exit_source == "CASH_SETTLEMENT"
 
 
+def test_dashboard_transaction_csv_treats_expiration_subtype_as_settlement(tmp_path):
+    transactions_csv = tmp_path / "expiration.csv"
+    write_sample_dashboard_transactions_csv(transactions_csv)
+    with transactions_csv.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames
+        rows = list(reader)
+    expiration_rows = []
+    for row in rows[:2]:
+        settlement = dict(row)
+        settlement.update(
+            {
+                "Date": "2026-06-10T20:00:00+0100",
+                "Type": "Receive Deliver",
+                "Sub Type": "Expiration",
+                "Action": "BUY_TO_CLOSE" if row["Action"] == "SELL_TO_OPEN" else "SELL_TO_CLOSE",
+                "Value": "0",
+                "Total": "0",
+                "Commissions": "--",
+                "Fees": "0",
+                "Order #": "",
+            }
+        )
+        expiration_rows.append(settlement)
+    with transactions_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows([*rows[:2], *expiration_rows])
+
+    details = dashboard_trade_details_from_csv(
+        transactions_csv,
+        [sample_spx_0dte_trade("EXPIRED", "2026-06-10", 100.0)],
+        date(2026, 6, 9),
+    )
+
+    assert len(details) == 1
+    assert details[0].exit_source == "EXPIRATION"
+    assert details[0].gross_pnl == 100.0
+    assert details[0].match_status == "MATCH"
+
+
 def test_dashboard_transaction_details_build_from_api_history_records():
     trade = sample_spx_0dte_trade("API-MATCH", "2026-06-10", 50.0)
 
@@ -2586,6 +2646,41 @@ def test_dashboard_transaction_details_match_api_cash_assignment_with_expired_lo
     assert detail.dashboard_basis_pnl == -290.0
     assert detail.dashboard_pnl == -290.0
     assert detail.match_status == "MATCH"
+
+
+def test_dashboard_transaction_details_resolve_butterfly_adjusted_spread_at_expiration(tmp_path):
+    trade = replace(
+        sample_spx_0dte_trade(
+            "RUT-BUTTERFLY",
+            "2026-07-20",
+            -200.0,
+            symbol="RUT",
+            strategy="call-credit-spread",
+        ),
+        strikes="2950/2955C",
+    )
+
+    details = dashboard_trade_details_from_api_records(
+        sample_dashboard_api_butterfly_expiration_records(),
+        [trade],
+        date(2026, 7, 20),
+    )
+
+    assert len(details) == 1
+    detail = details[0]
+    assert detail.exit_source == "EXPIRATION"
+    assert len(detail.adjustment_legs) == 2
+    assert {(leg.strike, leg.quantity) for leg in detail.exit_legs} == {(2945.0, 1), (2950.0, 2), (2955.0, 1)}
+    assert detail.gross_pnl == -200.0
+    assert detail.net_pnl == -205.2
+    assert detail.dashboard_basis_pnl == -200.0
+    assert detail.dashboard_pnl == -200.0
+    assert detail.match_status == "MATCH"
+
+    cache = tmp_path / "butterfly-details.json"
+    write_dashboard_trade_detail_cache(cache, details, date(2026, 7, 20))
+    _, cached = load_dashboard_trade_detail_cache(cache)
+    assert len(cached[0].adjustment_legs) == 2
 
 
 def test_dashboard_api_refresh_preserves_larger_existing_cache(monkeypatch, tmp_path):
@@ -3491,6 +3586,56 @@ def test_index_0dte_history_backfill_reconstructs_expired_worthless_spread():
     assert trade.status == "CLOSED"
 
 
+def test_index_0dte_history_backfill_reconciles_butterfly_adjusted_spread_at_expiration():
+    records = [
+        spxw_history_record("RUTW  260720C02950000", "Sell to Open", 1, 9.07, "2026-07-20T14:45:11+00:00", "OPEN-RUT", "RUT"),
+        spxw_history_record("RUTW  260720C02955000", "Buy to Open", 1, 6.37, "2026-07-20T14:45:11+00:00", "OPEN-RUT", "RUT"),
+        spxw_history_record("RUTW  260720C02945000", "Buy to Open", 1, 16.10, "2026-07-20T18:13:53+00:00", "ADJUST-RUT", "RUT"),
+        spxw_history_record("RUTW  260720C02950000", "Sell to Open", 1, 11.40, "2026-07-20T18:13:53+00:00", "ADJUST-RUT", "RUT"),
+        spxw_settlement_record("RUTW  260720C02945000", "Expiration", 1, 0, "2026-07-20T20:00:00Z", "expired-2945", "RUT"),
+        spxw_settlement_record("RUTW  260720C02950000", "Expiration", 2, 0, "2026-07-20T20:00:00Z", "expired-2950", "RUT"),
+        spxw_settlement_record("RUTW  260720C02955000", "Expiration", 1, 0, "2026-07-20T20:00:00Z", "expired-2955", "RUT"),
+    ]
+
+    trades, skipped = index_0dte_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 1
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.strategy_type == "call-credit-spread"
+    assert trade.strikes == "2950/2955C"
+    assert trade.net_opening_cashflow == -200.0
+    assert trade.net_closing_cashflow == 0.0
+    assert trade.realised_pnl == -200.0
+    assert trade.max_risk == 200.0
+    assert trade.max_profit == 300.0
+    assert "[BUTTERFLY-ADJUSTED]" in trade.tags
+    assert "2945/2950/2955C butterfly" in trade.notes
+    assert trade.realised_pnl_source == "EXPIRED"
+
+    unknown_existing = replace(
+        trade,
+        trade_id="already-synced-rutw",
+        opened_at="2026-07-20",
+        symbol="RUTW",
+        closed_at="2026-07-21T17:01:28+00:00",
+        net_closing_cashflow=None,
+        realised_pnl=None,
+        realised_pnl_source="UNKNOWN",
+        status="CLOSED",
+        tags="",
+        notes="",
+    )
+    repaired, repaired_skipped = index_0dte_history_trades_from_records(records, "acct", [unknown_existing])
+
+    assert repaired_skipped == 1
+    assert len(repaired) == 1
+    assert repaired[0].trade_id == "already-synced-rutw"
+    assert repaired[0].symbol == "RUTW"
+    assert repaired[0].realised_pnl == -200.0
+    assert "[BUTTERFLY-ADJUSTED]" in repaired[0].tags
+
+
 def test_index_0dte_history_backfill_skips_existing_equivalent_trade():
     trades, _ = index_0dte_history_trades_from_records(june_10_spxw_history_records(), "acct", [])
     existing_call = next(trade for trade in trades if trade.strategy_type == "call-credit-spread")
@@ -3504,6 +3649,16 @@ def test_index_0dte_history_backfill_skips_existing_equivalent_trade():
     assert skipped == 1
     assert len(new_trades) == 1
     assert new_trades[0].strategy_type == "put-credit-spread"
+
+    repeated, repeated_skipped = index_0dte_history_trades_from_records(
+        june_10_spxw_history_records(),
+        "acct",
+        [existing_call],
+    )
+
+    assert repeated_skipped == 1
+    assert len(repeated) == 1
+    assert repeated[0].strategy_type == "put-credit-spread"
 
 
 def test_index_0dte_history_backfill_skips_existing_rutw_alias_trade():

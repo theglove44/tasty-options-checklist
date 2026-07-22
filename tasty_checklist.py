@@ -5570,11 +5570,67 @@ def position_leg_from_open_history_fill(fill: ClosingFill) -> PositionLeg:
     )
 
 
+def combined_history_opening_legs(groups: list[HistoryOrderFills]) -> list[PositionLeg]:
+    quantities: dict[tuple[str, date, str, float], int] = {}
+    representatives: dict[tuple[str, date, str, float], PositionLeg] = {}
+    for group in groups:
+        for fill in group.fills:
+            leg = position_leg_from_open_history_fill(fill)
+            key = (leg.underlying.upper(), leg.expiration, leg.option_type, leg.strike)
+            quantities[key] = quantities.get(key, 0) + leg.quantity
+            representatives.setdefault(key, leg)
+    return [
+        representatives[key].model_copy(update={"quantity": quantity})
+        for key, quantity in quantities.items()
+        if quantity
+    ]
+
+
+def history_butterfly_adjustment(
+    opening_group: HistoryOrderFills,
+    strategy: OpenStrategy,
+    opening_groups: list[HistoryOrderFills],
+) -> HistoryOrderFills | None:
+    if strategy.strategy not in {"put-credit-spread", "call-credit-spread"}:
+        return None
+    if opening_group.executed_at is None:
+        return None
+    for candidate in opening_groups:
+        if candidate.order_id == opening_group.order_id or candidate.executed_at is None:
+            continue
+        if candidate.executed_at < opening_group.executed_at:
+            continue
+        combined = combined_history_opening_legs([opening_group, candidate])
+        if len(combined) != 3:
+            continue
+        combined.sort(key=lambda leg: leg.strike)
+        first, middle, last = combined
+        if (
+            first.underlying.upper() not in zero_dte_symbol_aliases(strategy.underlying)
+            or first.expiration != strategy.expiration
+            or first.option_type != strategy.legs[0].option_type
+            or middle.underlying.upper() != first.underlying.upper()
+            or last.underlying.upper() != first.underlying.upper()
+            or middle.expiration != first.expiration
+            or last.expiration != first.expiration
+            or middle.option_type != first.option_type
+            or last.option_type != first.option_type
+            or not first.strike < middle.strike < last.strike
+            or abs((middle.strike - first.strike) - (last.strike - middle.strike)) >= 0.001
+        ):
+            continue
+        quantity = first.quantity
+        if quantity > 0 and middle.quantity == -2 * quantity and last.quantity == quantity:
+            return candidate
+    return None
+
+
 def history_close_group_for_strategy(
     strategy: OpenStrategy,
     close_groups: list[HistoryOrderFills],
     opened_at: datetime,
     used_close_order_ids: set[str],
+    opening_cashflow: float | None = None,
 ) -> tuple[str, ReconciledClose] | None:
     for group in close_groups:
         if group.order_id in used_close_order_ids:
@@ -5597,9 +5653,11 @@ def history_close_group_for_strategy(
             if closed_qty < needed:
                 break
         else:
-            opening_cashflow = strategy_net_credit(strategy.legs)
+            effective_opening_cashflow = (
+                strategy_net_credit(strategy.legs) if opening_cashflow is None else opening_cashflow
+            )
             closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
-            realised = round(opening_cashflow + closing_cashflow, 2)
+            realised = round(effective_opening_cashflow + closing_cashflow, 2)
             per_share = abs(closing_cashflow) / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER)
             return (
                 group.order_id,
@@ -5639,6 +5697,7 @@ def history_settlement_close_for_strategy(
     settlements: list[HistorySettlement],
     opened_at: datetime,
     used_settlement_ids: set[str],
+    opening_cashflow: float | None = None,
 ) -> tuple[str, ReconciledClose, set[str]] | None:
     used: set[str] = set()
     matched: list[HistorySettlement] = []
@@ -5657,9 +5716,11 @@ def history_settlement_close_for_strategy(
                 break
         if closed_qty < needed:
             return None
-    opening_cashflow = strategy_net_credit(strategy.legs)
+    effective_opening_cashflow = (
+        strategy_net_credit(strategy.legs) if opening_cashflow is None else opening_cashflow
+    )
     closing_cashflow = round(sum(settlement.net_value for settlement in matched), 2)
-    realised = round(opening_cashflow + closing_cashflow, 2)
+    realised = round(effective_opening_cashflow + closing_cashflow, 2)
     latest_time = max((settlement.executed_at for settlement in matched if settlement.executed_at), default=None)
     effective_closed_at = latest_time.isoformat(timespec="seconds") if latest_time else strategy.expiration.isoformat()
     per_share = abs(closing_cashflow) / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER)
@@ -5746,21 +5807,25 @@ def exact_closed_trade_signature(trade: JournalTrade) -> tuple[str, str, str, in
 
 
 def equivalent_history_trade_exists(trade: JournalTrade, existing: list[JournalTrade]) -> bool:
+    return equivalent_history_trade(trade, existing) is not None
+
+
+def equivalent_history_trade(trade: JournalTrade, existing: list[JournalTrade]) -> JournalTrade | None:
     opened_on = journal_date(trade.opened_at)
     close_signature = exact_closed_trade_signature(trade)
     for row in existing:
         if row.trade_id == trade.trade_id:
-            return True
+            return row
         if not same_history_trade_structure(trade, row):
             continue
         if close_signature is not None and exact_closed_trade_signature(row) == close_signature:
-            return True
+            return row
         if journal_date(row.opened_at) != opened_on:
             continue
         if row.realised_pnl is not None and trade.realised_pnl is not None and round(row.realised_pnl, 2) != round(trade.realised_pnl, 2):
             continue
-        return True
-    return False
+        return row
+    return None
 
 
 def journal_trade_from_index_0dte_history(
@@ -5770,6 +5835,8 @@ def journal_trade_from_index_0dte_history(
     close_order_id: str,
     opened_at: datetime,
     close: ReconciledClose,
+    lifecycle_opening_cashflow: float | None = None,
+    butterfly_adjustment: HistoryOrderFills | None = None,
 ) -> JournalTrade:
     entry_credit_dollars = strategy_entry_credit(strategy)
     entry_debit_dollars = strategy_entry_debit(strategy)
@@ -5783,7 +5850,35 @@ def journal_trade_from_index_0dte_history(
         if entry_debit_dollars is not None
         else None
     )
+    net_opening_cashflow = (
+        strategy_net_credit(strategy.legs)
+        if lifecycle_opening_cashflow is None
+        else lifecycle_opening_cashflow
+    )
     max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+    max_profit = entry_credit_dollars
+    notes = f"{strategy.underlying} 0DTE history backfill; open order {open_order_id}; close order {close_order_id}"
+    tags = f"[{strategy.underlying}-0DTE] [INDEX-0DTE] [HISTORY-BACKFILL]"
+    if butterfly_adjustment:
+        butterfly_legs = list(strategy.legs) + [
+            position_leg_from_open_history_fill(fill) for fill in butterfly_adjustment.fills
+        ]
+        collapsed: dict[tuple[str, date, str, float], int] = {}
+        for leg in butterfly_legs:
+            key = (leg.underlying, leg.expiration, leg.option_type, leg.strike)
+            collapsed[key] = collapsed.get(key, 0) + leg.quantity
+        strikes = sorted(key[3] for key, quantity in collapsed.items() if quantity)
+        if len(strikes) == 3 and net_opening_cashflow < 0:
+            width = min(strikes[1] - strikes[0], strikes[2] - strikes[1])
+            debit = abs(net_opening_cashflow)
+            max_risk = round(debit, 2)
+            max_profit = round(width * CONTRACT_MULTIPLIER * abs(strategy.quantity) - debit, 2)
+        butterfly_strikes = "/".join(format_strike(strike) for strike in strikes)
+        notes = append_note(
+            notes,
+            f"adjusted to {butterfly_strikes}{strategy.legs[0].option_type[:1].upper()} butterfly via order {butterfly_adjustment.order_id}; expired",
+        )
+        tags = append_tag(tags, "[BUTTERFLY-ADJUSTED]")
     premium_capture_value = (
         round(close.realised_pnl / entry_credit_dollars, 4)
         if entry_credit_dollars not in {None, 0}
@@ -5806,17 +5901,17 @@ def journal_trade_from_index_0dte_history(
         pnl_pct_of_max=round(close.realised_pnl / max_risk, 4) if max_risk not in {None, 0} else None,
         winner=close.realised_pnl > 0,
         status="CLOSED",
-        notes=f"{strategy.underlying} 0DTE history backfill; open order {open_order_id}; close order {close_order_id}",
-        tags=f"[{strategy.underlying}-0DTE] [INDEX-0DTE] [HISTORY-BACKFILL]",
+        notes=notes,
+        tags=tags,
         source_account=source_account,
         entry_debit=entry_debit,
         exit_credit=close.exit_credit,
-        net_opening_cashflow=strategy_net_credit(strategy.legs),
+        net_opening_cashflow=net_opening_cashflow,
         net_closing_cashflow=close.net_closing_cashflow,
         realised_pnl_source=close.source,
         legs_json=journal_leg_payload(strategy),
         opening_side=strategy.opening_side,
-        max_profit=entry_credit_dollars,
+        max_profit=max_profit,
         premium_capture=premium_capture_value,
     )
 
@@ -5906,24 +6001,70 @@ def index_0dte_history_trades_from_records(
             skipped += 1
             continue
         strategy = strategies[0]
-        matched_close = history_close_group_for_strategy(strategy, close_groups, opened_at, used_close_order_ids)
+        butterfly_adjustment = history_butterfly_adjustment(group, strategy, open_groups)
+        lifecycle_strategy = strategy
+        lifecycle_opening_cashflow = strategy_net_credit(strategy.legs)
+        if butterfly_adjustment:
+            lifecycle_legs = combined_history_opening_legs([group, butterfly_adjustment])
+            lifecycle_strategy = strategy.model_copy(update={"legs": lifecycle_legs})
+            lifecycle_opening_cashflow = round(
+                strategy_net_credit(strategy.legs)
+                + strategy_net_credit(
+                    [position_leg_from_open_history_fill(fill) for fill in butterfly_adjustment.fills]
+                ),
+                2,
+            )
+        matched_close = history_close_group_for_strategy(
+            lifecycle_strategy,
+            close_groups,
+            opened_at,
+            used_close_order_ids,
+            lifecycle_opening_cashflow,
+        )
         settlement_ids: set[str] = set()
         if matched_close is None:
-            matched_settlement = history_settlement_close_for_strategy(strategy, settlements, opened_at, used_settlement_ids)
+            matched_settlement = history_settlement_close_for_strategy(
+                lifecycle_strategy,
+                settlements,
+                opened_at,
+                used_settlement_ids,
+                lifecycle_opening_cashflow,
+            )
             if matched_settlement is None:
                 skipped += 1
                 continue
             close_order_id, close, settlement_ids = matched_settlement
         else:
             close_order_id, close = matched_close
-        trade = journal_trade_from_index_0dte_history(strategy, source_account, group.order_id, close_order_id, opened_at, close)
-        if equivalent_history_trade_exists(trade, existing + trades):
-            skipped += 1
-            if settlement_ids:
-                used_settlement_ids.update(settlement_ids)
+        trade = journal_trade_from_index_0dte_history(
+            strategy,
+            source_account,
+            group.order_id,
+            close_order_id,
+            opened_at,
+            close,
+            lifecycle_opening_cashflow,
+            butterfly_adjustment,
+        )
+        equivalent = equivalent_history_trade(trade, existing + trades)
+        if equivalent:
+            if equivalent.realised_pnl is None:
+                trade = replace(
+                    trade,
+                    trade_id=equivalent.trade_id,
+                    opened_at=equivalent.opened_at,
+                    symbol=equivalent.symbol,
+                    source_account=equivalent.source_account or source_account,
+                    notes=append_note(equivalent.notes, trade.notes),
+                    tags=" ".join([equivalent.tags, trade.tags]).strip(),
+                )
             else:
-                used_close_order_ids.add(close_order_id)
-            continue
+                skipped += 1
+                if settlement_ids:
+                    used_settlement_ids.update(settlement_ids)
+                else:
+                    used_close_order_ids.add(close_order_id)
+                continue
         trades.append(trade)
         if settlement_ids:
             used_settlement_ids.update(settlement_ids)
@@ -7052,6 +7193,8 @@ def render_dashboard_trade_detail(detail: DashboardTradeDetail, card_id: str) ->
         exit_value = dashboard_detail_price(detail.exit_cost, quantity)
     elif detail.exit_credit is not None:
         exit_value = f"Credit {dashboard_detail_price(detail.exit_credit, quantity, signed=True)}"
+    elif detail.exit_source == "EXPIRATION" and detail.exit_legs:
+        exit_value = "Expired ($0)"
     else:
         exit_value = "UNRESOLVED"
     gross_pnl = format_money(detail.gross_pnl)
@@ -7062,6 +7205,11 @@ def render_dashboard_trade_detail(detail: DashboardTradeDetail, card_id: str) ->
     entry_time = dashboard_detail_timestamp(opened_at)
     exit_time = dashboard_detail_timestamp(closed_at) if closed_at else "Unknown time"
     exit_order = detail.exit_order_id or "Not found"
+    adjustment_html = (
+        f"<span class=\"detail-order\">Butterfly adjustment</span>{render_dashboard_detail_legs(detail.adjustment_legs)}"
+        if detail.adjustment_legs
+        else ""
+    )
     return (
         f'<tr class="dashboard-detail" data-detail-symbol="{html.escape(detail.symbol)}">'
         "<td>"
@@ -7072,6 +7220,7 @@ def render_dashboard_trade_detail(detail: DashboardTradeDetail, card_id: str) ->
         "<td>"
         f"{render_dashboard_detail_legs(detail.entry_legs)}"
         f"<span class=\"detail-order\">Entry order {html.escape(detail.entry_order_id)}</span>"
+        f"{adjustment_html}"
         "</td>"
         f"<td class=\"money-cell profit\"><strong>{html.escape(dashboard_detail_price(detail.entry_credit, quantity, signed=True))}</strong></td>"
         "<td>"
@@ -7127,6 +7276,8 @@ def render_dashboard_trade_card(detail: DashboardTradeDetail, screenshot_url: st
         close_value = dashboard_detail_price(detail.exit_cost, quantity)
     elif detail.exit_credit is not None:
         close_value = f"Credit {dashboard_detail_price(detail.exit_credit, quantity, signed=True)}"
+    elif detail.exit_source == "EXPIRATION" and detail.exit_legs:
+        close_value = "Expired ($0)"
     else:
         close_value = "UNRESOLVED"
     result = format_money(detail.dashboard_pnl)
@@ -7137,6 +7288,11 @@ def render_dashboard_trade_card(detail: DashboardTradeDetail, screenshot_url: st
     )
     placeholder_hidden = " hidden" if screenshot_url else ""
     strategy_label = detail.strategy_type.replace("-", " ").title()
+    adjustment_metric = (
+        f'<div><span>Butterfly adjustment</span><strong>{html.escape(format_money(sum(leg.cashflow for leg in detail.adjustment_legs)))}</strong></div>'
+        if detail.adjustment_legs
+        else ""
+    )
     return (
         f'<article class="trade-card" data-trade-card-id="{html.escape(card_id)}" data-trade-card-symbol="{html.escape(detail.symbol)}" hidden>'
         '<button type="button" class="trade-card-back" data-close-trade-card>← Back to dashboard</button>'
@@ -7150,6 +7306,7 @@ def render_dashboard_trade_card(detail: DashboardTradeDetail, screenshot_url: st
         f'<div><span>Date</span><strong>{opened_at:%d %B %Y}</strong></div>'
         f'<div><span>Credit collected</span><strong class="profit">{html.escape(dashboard_detail_price(detail.entry_credit, quantity, signed=True))}</strong></div>'
         f'<div><span>Cost to close</span><strong>{html.escape(close_value)}</strong></div>'
+        f'{adjustment_metric}'
         f'<div class="trade-card-result-metric"><span>Trade result</span><strong class="{pnl_class(detail.dashboard_pnl)}">{html.escape(result)}</strong></div>'
         f'<div class="trade-card-note"><label for="trade-note-{html.escape(card_id)}">Trade notes</label>'
         f'<textarea id="trade-note-{html.escape(card_id)}" data-trade-note data-card-id="{html.escape(card_id)}" maxlength="16000" placeholder="Add a quick comment about this trade…"></textarea>'
