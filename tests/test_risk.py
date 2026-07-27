@@ -2511,6 +2511,9 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert 'data-dashboard-filter="ALL"' in html
     assert 'data-dashboard-filter="SPX"' in html
     assert 'data-dashboard-filter="RUT"' in html
+    assert 'data-sync-journal' in html
+    assert 'fetch("/api/sync-journal"' in html
+    assert 'fetch("/api/sync-journal/status"' in html
     assert 'data-symbol="SPX" data-pnl="75.00" data-known="true"' in html
     assert 'data-symbol="RUT" data-pnl="70.00" data-known="true"' in html
     assert "applySymbolFilter" in html
@@ -2898,8 +2901,19 @@ def test_quick_dashboard_parser_syncs_and_serves_with_one_command():
     assert args.index_0dte_backfill_days == 7
     assert args.serve is True
     assert args.open is True
+    assert args.initial_sync is True
+    assert args.dashboard_sync_enabled is True
     assert args.port == 8765
     assert args.host == "tailscale"
+
+
+def test_quick_dashboard_parser_supports_quiet_persistent_service():
+    args = build_parser().parse_args(["dashboard", "--no-open", "--no-initial-sync"])
+
+    assert args.open is False
+    assert args.initial_sync is False
+    assert args.serve is True
+    assert args.dashboard_sync_enabled is True
 
 
 def test_dashboard_host_uses_tailscale_ipv4(monkeypatch):
@@ -2943,6 +2957,24 @@ def test_quick_dashboard_dispatch_syncs_before_opening(monkeypatch):
     assert events == [("sync", "dashboard"), ("show", "dashboard")]
     assert args.month == "2026-06"
     assert args.port == 8766
+
+
+def test_quick_dashboard_dispatch_can_start_without_initial_sync(monkeypatch):
+    events = []
+
+    async def fake_sync(args):
+        events.append(("sync", args.command))
+
+    def fake_show(args):
+        events.append(("show", args.command))
+
+    monkeypatch.setattr(checklist_module, "sync_journal", fake_sync)
+    monkeypatch.setattr(checklist_module, "show_zero_dte_dashboard", fake_show)
+
+    args = build_parser().parse_args(["dashboard", "--no-initial-sync"])
+    asyncio.run(checklist_module.dispatch_command(args))
+
+    assert events == [("show", "dashboard")]
 
 
 def test_zero_dte_dashboard_reports_port_conflict_without_opening_browser(tmp_path, monkeypatch, capsys):

@@ -176,6 +176,32 @@ index 0DTE dashboard, and opens a view that can attach screenshots to trade
 cards. When Tailscale is running, the one-command dashboards bind to this
 device's Tailnet IP so they are available on your other Tailnet devices.
 
+For a dashboard that starts automatically at macOS login and needs no terminal:
+
+```bash
+./scripts/install_dashboard_service.sh
+```
+
+The installed service starts quietly from the local journal and keeps port
+`8765` available. Open `http://127.0.0.1:8765/` on this Mac, or
+`http://<this-mac-lan-or-tailscale-address>:8765/` from another trusted LAN or
+Tailnet device. Press **Sync journal** in the dashboard to contact tastytrade,
+update the journal and transaction cache, rebuild the page, and reload the
+current view. A failed sync leaves the previous dashboard available.
+
+The persistent service listens on all Mac network interfaces by default. This
+allows both LAN and Tailnet access, but it also means anyone who can reach that
+port can view the local dashboard and press its sync button. Use
+`./scripts/install_dashboard_service.sh --host tailscale` to bind only to the
+active Tailscale address, or `--host 127.0.0.1` for this Mac only.
+
+Maintenance commands:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/local.tasty-options-checklist.dashboard
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.tasty-options-checklist.dashboard.plist
+```
+
 `other-dashboard` syncs first, backfills up to one year of safely matched
 non-index option history by default, and opens the all-other-trades dashboard.
 That view excludes `SPX`/`SPXW`, `XSP`/`XSPW`, and `RUT`/`RUTW`.
@@ -242,6 +268,7 @@ Only `--confirm` can create a guarded high-confidence journal candidate.
 | Show journal IDs | `.venv/bin/python tasty_checklist.py journal --show-ids` |
 | Show stats | `.venv/bin/python tasty_checklist.py stats` |
 | Open index dashboard | `.venv/bin/python tasty_checklist.py dashboard` |
+| Install persistent dashboard | `./scripts/install_dashboard_service.sh` |
 | Open non-index dashboard | `.venv/bin/python tasty_checklist.py other-dashboard` |
 
 ## Safety Notes

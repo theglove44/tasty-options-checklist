@@ -88,6 +88,7 @@ from tasty.dashboard_transactions import (
 )
 from tasty.dashboard_server import (
     DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER,
+    DashboardSyncResult,
     SCREENSHOT_EXTENSIONS,
     create_dashboard_server,
 )
@@ -143,6 +144,12 @@ ETF_SYMBOLS = {
     "SMH", "SPY", "TLT", "UNG", "USO", "VTI", "XBI", "XLE", "XLF", "XLK", "XLU",
 }
 console = Console()
+
+
+@dataclass(frozen=True)
+class JournalSyncOutcome:
+    status: Literal["success", "warning", "error"]
+    message: str
 
 
 class StrategyType(str, Enum):
@@ -6539,7 +6546,7 @@ async def refresh_dashboard_transaction_cache_from_api(
     return len(details)
 
 
-async def sync_journal(args: argparse.Namespace) -> None:
+async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     debug_fills = bool(getattr(args, "debug", False) or getattr(args, "debug_fills", False))
     debug_adjustments = bool(getattr(args, "debug_adjustments", False))
     settings = Settings.from_env()
@@ -6551,7 +6558,7 @@ async def sync_journal(args: argparse.Namespace) -> None:
     except Exception as exc:
         message = f"Journal sync failed: {type(exc).__name__}: {exc}" if args.debug else f"Journal sync failed: {type(exc).__name__}"
         console.print(Panel(message, border_style="red", box=box.ROUNDED))
-        return
+        return JournalSyncOutcome("error", f"{message}. The previous dashboard is still available.")
     today = date.today()
     active_ids: set[str] = set()
     imported = 0
@@ -6703,6 +6710,15 @@ async def sync_journal(args: argparse.Namespace) -> None:
         console.print(Panel("\n\n".join(debug_adjustment_blocks), title="Adjustment Debug", border_style="blue", box=box.ROUNDED))
     if debug_adjustments and split_debug_blocks:
         console.print(Panel("\n\n".join(split_debug_blocks), title="Split Lifecycle Repair Debug", border_style="blue", box=box.ROUNDED))
+    warnings = [
+        status
+        for status in (dashboard_transaction_status, dashboard_status, other_dashboard_status)
+        if status and "failed" in status.lower()
+    ]
+    summary = f"Journal synced: {len(strategies)} open strategies, {imported} rows created or updated."
+    if warnings:
+        return JournalSyncOutcome("warning", f"{summary} {' '.join(warnings)}")
+    return JournalSyncOutcome("success", f"{summary} Dashboard rebuilt.")
 
 
 def manual_exit_cashflow(trade: JournalTrade, exit_price: float | None, exit_cashflow: float | None) -> float:
@@ -7665,6 +7681,41 @@ def render_zero_dte_dashboard_html(
       color: var(--muted);
       font-size: .95rem;
     }}
+    .topbar-actions {{
+      display: flex;
+      align-items: end;
+      gap: 10px;
+    }}
+    .sync-control {{
+      display: grid;
+      justify-items: end;
+      gap: 5px;
+    }}
+    .sync-control button {{
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      padding: 9px 13px;
+      font: inherit;
+      font-size: .85rem;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .sync-control button:disabled {{
+      cursor: wait;
+      opacity: .6;
+    }}
+    .sync-control span {{
+      max-width: 340px;
+      color: var(--muted);
+      font-size: .74rem;
+      text-align: right;
+    }}
+    .sync-control span[data-state="success"] {{ color: var(--profit); }}
+    .sync-control span[data-state="warning"] {{ color: var(--warn); }}
+    .sync-control span[data-state="error"] {{ color: var(--loss); }}
     .filter-bar {{
       display: flex;
       align-items: center;
@@ -8119,6 +8170,9 @@ def render_zero_dte_dashboard_html(
     @media (max-width: 720px) {{
       main {{ width: calc(100vw - 20px); padding-top: 14px; }}
       .topbar {{ display: block; }}
+      .topbar-actions {{ align-items: start; flex-direction: column; margin-top: 14px; }}
+      .sync-control {{ justify-items: start; }}
+      .sync-control span {{ text-align: left; }}
       .filter-bar {{ margin-top: 14px; width: fit-content; }}
       .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
       .performance-heading {{ display: block; }}
@@ -8141,10 +8195,16 @@ def render_zero_dte_dashboard_html(
         <h1>{html.escape(INDEX_0DTE_DASHBOARD_TITLE)}</h1>
         <div class="subtitle">{html.escape(month_label)} · two-leg vertical credit spreads · realised P/L by trade-open date · generated {html.escape(generated_at)}</div>
       </div>
-      <div class="filter-bar" role="group" aria-label="Filter trades by index">
-        <button type="button" data-dashboard-filter="ALL" aria-pressed="true">All qualifying</button>
-        <button type="button" data-dashboard-filter="SPX" aria-pressed="false">SPX</button>
-        <button type="button" data-dashboard-filter="RUT" aria-pressed="false">RUT</button>
+      <div class="topbar-actions">
+        <div class="sync-control">
+          <button type="button" data-sync-journal>Sync journal</button>
+          <span data-sync-status aria-live="polite">Checking sync service…</span>
+        </div>
+        <div class="filter-bar" role="group" aria-label="Filter trades by index">
+          <button type="button" data-dashboard-filter="ALL" aria-pressed="true">All qualifying</button>
+          <button type="button" data-dashboard-filter="SPX" aria-pressed="false">SPX</button>
+          <button type="button" data-dashboard-filter="RUT" aria-pressed="false">RUT</button>
+        </div>
       </div>
     </div>
     <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard views">
@@ -8231,7 +8291,10 @@ def render_zero_dte_dashboard_html(
       const uploadToken = document.documentElement.dataset.uploadToken || "";
       const uploadEnabled = uploadToken && !uploadToken.startsWith("__");
       const performanceData = JSON.parse(document.querySelector("#performance-data").textContent);
+      const syncButton = document.querySelector("[data-sync-journal]");
+      const syncStatus = document.querySelector("[data-sync-status]");
       let lastDashboardTab = "calendar";
+      let syncPollTimer = null;
 
       if (uploadEnabled) document.querySelector('meta[http-equiv="refresh"]')?.remove();
 
@@ -8247,6 +8310,64 @@ def render_zero_dte_dashboard_html(
       const realisedPnl = (trades) => knownTrades(trades).reduce((total, trade) => total + Number(trade.dataset.pnl), 0);
       const unresolvedCount = (trades) => trades.length - knownTrades(trades).length;
       const tradeCountLabel = (count) => count + " trade" + (count === 1 ? "" : "s");
+
+      const renderSyncStatus = (result) => {{
+        const state = result.state || "error";
+        syncStatus.dataset.state = state;
+        syncStatus.textContent = result.message || "Sync status unavailable.";
+        syncButton.disabled = !result.available || state === "running";
+        if (state === "running") {{
+          window.clearTimeout(syncPollTimer);
+          syncPollTimer = window.setTimeout(refreshSyncStatus, 1000);
+          return;
+        }}
+        let pendingReload = false;
+        try {{
+          pendingReload = window.sessionStorage.getItem("dashboard-sync-pending") === "1";
+          window.sessionStorage.removeItem("dashboard-sync-pending");
+        }} catch (error) {{ /* Session storage may be unavailable. */ }}
+        if (pendingReload && (state === "success" || state === "warning")) window.location.reload();
+      }};
+
+      const refreshSyncStatus = async () => {{
+        if (!uploadEnabled) {{
+          renderSyncStatus({{
+            available: false,
+            state: "unavailable",
+            message: "Open the served dashboard to sync.",
+          }});
+          return;
+        }}
+        try {{
+          const response = await fetch("/api/sync-journal/status", {{
+            headers: {{ "X-Dashboard-Token": uploadToken }},
+            cache: "no-store",
+          }});
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "Sync status unavailable.");
+          renderSyncStatus(result);
+        }} catch (error) {{
+          renderSyncStatus({{ available: false, state: "error", message: error.message || "Sync service unavailable." }});
+        }}
+      }};
+
+      const startJournalSync = async () => {{
+        syncButton.disabled = true;
+        syncStatus.dataset.state = "running";
+        syncStatus.textContent = "Starting journal sync…";
+        try {{
+          const response = await fetch("/api/sync-journal", {{
+            method: "POST",
+            headers: {{ "X-Dashboard-Token": uploadToken }},
+          }});
+          const result = await response.json();
+          if (!response.ok && response.status !== 409) throw new Error(result.error || result.message || "Sync could not start.");
+          try {{ window.sessionStorage.setItem("dashboard-sync-pending", "1"); }} catch (error) {{ /* optional */ }}
+          renderSyncStatus(result);
+        }} catch (error) {{
+          renderSyncStatus({{ available: true, state: "error", message: error.message || "Sync could not start." }});
+        }}
+      }};
 
       const updateDay = (day) => {{
         if (day.classList.contains("outside")) return;
@@ -8467,6 +8588,8 @@ def render_zero_dte_dashboard_html(
         }});
         input.addEventListener("blur", () => {{ window.clearTimeout(saveTimer); saveTradeNote(input); }});
       }});
+      syncButton.addEventListener("click", startJournalSync);
+      refreshSyncStatus();
       applySymbolFilter(storedFilter() || "ALL", false);
       let storedTab = null;
       try {{ storedTab = window.localStorage.getItem(tabStorageKey); }} catch (error) {{ /* local file storage may be unavailable */ }}
@@ -8941,8 +9064,25 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
             month_output = write_zero_dte_dashboard(month_args)
             return month_output.read_text(encoding="utf-8")
 
+        sync_dashboard = None
+        if bool(getattr(args, "dashboard_sync_enabled", False)):
+            sync_args = argparse.Namespace(**vars(args))
+
+            def run_dashboard_sync() -> DashboardSyncResult:
+                outcome = asyncio.run(sync_journal(sync_args))
+                return DashboardSyncResult(outcome.status, outcome.message)
+
+            sync_dashboard = run_dashboard_sync
+
         try:
-            server = create_dashboard_server(path, screenshot_dir, port, render_requested_month, host)
+            server = create_dashboard_server(
+                path,
+                screenshot_dir,
+                port,
+                render_requested_month,
+                host,
+                sync_dashboard,
+            )
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 message = (
@@ -10761,6 +10901,18 @@ More detail:
         default="tailscale",
         help="Address to serve on. Defaults to the active Tailscale IPv4 address; use 127.0.0.1 for localhost only.",
     )
+    quick_dashboard_p.add_argument(
+        "--no-open",
+        dest="open",
+        action="store_false",
+        help="Do not open the dashboard in a browser when the server starts.",
+    )
+    quick_dashboard_p.add_argument(
+        "--no-initial-sync",
+        dest="initial_sync",
+        action="store_false",
+        help="Start from the local journal without contacting tastytrade; use the dashboard Sync journal button.",
+    )
     quick_dashboard_p.set_defaults(
         quote_timeout=6,
         debug=False,
@@ -10781,6 +10933,8 @@ More detail:
         screenshot_dir=str(DEFAULT_INDEX_0DTE_SCREENSHOT_DIR),
         serve=True,
         open=True,
+        initial_sync=True,
+        dashboard_sync_enabled=True,
     )
 
     other_quick_dashboard_p = sub.add_parser(
@@ -10890,7 +11044,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
     elif args.command == "sync-journal":
         await sync_journal(args)
     elif args.command == "dashboard":
-        await sync_journal(args)
+        if bool(getattr(args, "initial_sync", True)):
+            await sync_journal(args)
         show_zero_dte_dashboard(args)
     elif args.command in {"other-dashboard", "other"}:
         args.other_dashboard_output = args.output

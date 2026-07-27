@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 
-from tasty.dashboard_server import DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER, create_dashboard_server
+from tasty.dashboard_server import (
+    DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER,
+    DashboardSyncController,
+    DashboardSyncResult,
+    create_dashboard_server,
+)
 
 
 def test_dashboard_server_injects_token_and_persists_screenshot(tmp_path):
@@ -115,3 +121,122 @@ def test_dashboard_server_rejects_upload_without_token(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_dashboard_server_runs_one_background_sync_and_reports_success(tmp_path):
+    dashboard = tmp_path / "dashboard.html"
+    dashboard.write_text(
+        f'<html data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}"></html>',
+        encoding="utf-8",
+    )
+    sync_started = threading.Event()
+    finish_sync = threading.Event()
+
+    def sync_dashboard():
+        sync_started.set()
+        finish_sync.wait(timeout=2)
+        return DashboardSyncResult("success", "Journal synced and dashboard rebuilt.")
+
+    server = create_dashboard_server(
+        dashboard,
+        tmp_path / "screenshots",
+        0,
+        sync_dashboard=sync_dashboard,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    headers = {"X-Dashboard-Token": server.upload_token}
+    try:
+        with urllib.request.urlopen(f"{base_url}/api/health") as response:
+            health = json.loads(response.read())
+        assert health["status"] == "ok"
+        assert health["sync"]["state"] == "idle"
+
+        start_request = urllib.request.Request(
+            f"{base_url}/api/sync-journal",
+            data=b"",
+            method="POST",
+            headers=headers,
+        )
+        with urllib.request.urlopen(start_request) as response:
+            assert response.status == 202
+            assert json.loads(response.read())["state"] == "running"
+        assert sync_started.wait(timeout=1)
+
+        try:
+            urllib.request.urlopen(start_request)
+            raise AssertionError("overlapping sync unexpectedly started")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 409
+            assert json.loads(exc.read())["state"] == "running"
+
+        finish_sync.set()
+        status_request = urllib.request.Request(
+            f"{base_url}/api/sync-journal/status",
+            headers=headers,
+        )
+        deadline = time.monotonic() + 2
+        result = {}
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(status_request) as response:
+                result = json.loads(response.read())
+            if result["state"] != "running":
+                break
+            time.sleep(0.01)
+        assert result["state"] == "success"
+        assert result["message"] == "Journal synced and dashboard rebuilt."
+        assert result["completed_at"]
+    finally:
+        finish_sync.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_dashboard_server_rejects_sync_without_token(tmp_path):
+    dashboard = tmp_path / "dashboard.html"
+    dashboard.write_text("<html></html>", encoding="utf-8")
+    server = create_dashboard_server(
+        dashboard,
+        tmp_path / "screenshots",
+        0,
+        sync_dashboard=lambda: DashboardSyncResult("success", "done"),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{server.server_port}/api/sync-journal",
+        data=b"",
+        method="POST",
+    )
+    try:
+        try:
+            urllib.request.urlopen(request)
+            raise AssertionError("sync unexpectedly started without a token")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_dashboard_sync_controller_reports_callback_failure():
+    def fail_sync():
+        raise RuntimeError("private broker detail")
+
+    controller = DashboardSyncController(fail_sync)
+    started, result = controller.start()
+
+    assert started is True
+    assert result["state"] == "running"
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        result = controller.snapshot()
+        if result["state"] != "running":
+            break
+        time.sleep(0.01)
+    assert result["state"] == "error"
+    assert result["message"] == "Journal sync failed: RuntimeError. The previous dashboard is still available."
+    assert "private broker detail" not in result["message"]

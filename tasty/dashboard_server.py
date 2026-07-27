@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 from urllib.parse import parse_qs, urlparse
 
 
@@ -16,6 +19,78 @@ MAX_NOTE_BYTES = 16 * 1024
 SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
 META_REFRESH_PATTERN = re.compile(r"\s*<meta\b[^>]*http-equiv=[\"']refresh[\"'][^>]*>", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class DashboardSyncResult:
+    status: Literal["success", "warning", "error"]
+    message: str
+
+
+class DashboardSyncController:
+    def __init__(self, callback: Callable[[], DashboardSyncResult] | None) -> None:
+        self.callback = callback
+        self.lock = threading.Lock()
+        self.state = "idle"
+        self.message = "Ready to sync."
+        self.started_at: str | None = None
+        self.completed_at: str | None = None
+
+    def snapshot(self) -> dict[str, object]:
+        with self.lock:
+            return {
+                "available": self.callback is not None,
+                "state": self.state,
+                "message": self.message,
+                "started_at": self.started_at,
+                "completed_at": self.completed_at,
+            }
+
+    def start(self) -> tuple[bool, dict[str, object]]:
+        with self.lock:
+            if self.callback is None:
+                return False, {
+                    "available": False,
+                    "state": "unavailable",
+                    "message": "Journal sync is not enabled for this dashboard server.",
+                    "started_at": None,
+                    "completed_at": None,
+                }
+            if self.state == "running":
+                return False, {
+                    "available": True,
+                    "state": self.state,
+                    "message": self.message,
+                    "started_at": self.started_at,
+                    "completed_at": self.completed_at,
+                }
+            self.state = "running"
+            self.message = "Syncing journal and rebuilding dashboard…"
+            self.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self.completed_at = None
+            snapshot = {
+                "available": True,
+                "state": self.state,
+                "message": self.message,
+                "started_at": self.started_at,
+                "completed_at": self.completed_at,
+            }
+        threading.Thread(target=self._run, name="dashboard-journal-sync", daemon=True).start()
+        return True, snapshot
+
+    def _run(self) -> None:
+        try:
+            assert self.callback is not None
+            result = self.callback()
+        except Exception as exc:
+            result = DashboardSyncResult(
+                "error",
+                f"Journal sync failed: {type(exc).__name__}. The previous dashboard is still available.",
+            )
+        with self.lock:
+            self.state = result.status
+            self.message = result.message
+            self.completed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def screenshot_extension(payload: bytes) -> str | None:
@@ -35,6 +110,7 @@ class DashboardServer(ThreadingHTTPServer):
     screenshot_dir: Path
     upload_token: str
     render_month: Callable[[str], str] | None
+    sync_controller: DashboardSyncController
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
@@ -55,6 +131,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+        if path == "/api/health":
+            self.send_json({"status": "ok", "sync": self.server.sync_controller.snapshot()})
+            return
+        if path == "/api/sync-journal/status":
+            if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+                self.send_json({"error": "Invalid dashboard action token."}, HTTPStatus.FORBIDDEN)
+                return
+            self.send_json(self.server.sync_controller.snapshot())
+            return
         if path in {"/", f"/{self.server.dashboard_path.name}"}:
             try:
                 requested_month = parse_qs(parsed_url.query).get("month", [None])[0]
@@ -121,6 +206,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/sync-journal":
+            if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+                self.send_json({"error": "Invalid dashboard action token."}, HTTPStatus.FORBIDDEN)
+                return
+            started, snapshot = self.server.sync_controller.start()
+            if started:
+                self.send_json(snapshot, HTTPStatus.ACCEPTED)
+            elif snapshot["state"] == "running":
+                self.send_json(snapshot, HTTPStatus.CONFLICT)
+            else:
+                self.send_json(snapshot, HTTPStatus.NOT_FOUND)
+            return
         note_match = re.fullmatch(r"/api/trades/([0-9a-f]{16})/note", path)
         if note_match:
             self.save_note(note_match.group(1))
@@ -197,12 +294,14 @@ def create_dashboard_server(
     port: int = 8765,
     render_month: Callable[[str], str] | None = None,
     host: str = "127.0.0.1",
+    sync_dashboard: Callable[[], DashboardSyncResult] | None = None,
 ) -> DashboardServer:
     server = DashboardServer((host, port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
     server.screenshot_dir = screenshot_dir.resolve()
     server.upload_token = secrets.token_urlsafe(32)
     server.render_month = render_month
+    server.sync_controller = DashboardSyncController(sync_dashboard)
     return server
 
 

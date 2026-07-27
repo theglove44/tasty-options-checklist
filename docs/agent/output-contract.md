@@ -56,6 +56,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` prints the persistent 0DTE dashboard update status when a dashboard output path is configured.
 - `sync-journal` prints non-index history imported/skipped counts when `--other-history-backfill-days` is enabled and reports the all-other-trades dashboard update status when configured.
 - `dashboard` prints the normal journal-sync result before starting the local dashboard server; it does not silently skip the tastytrade refresh.
+- `dashboard --no-initial-sync` deliberately skips only the startup sync. Its served page exposes a `Sync journal` button with background progress and a concise final result; overlapping sync requests are refused.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
 - `history-journal-repair-preview` uses a compact default table; selecting one `--suggestion-id` shows full evidence, legs, reason, next step, and current apply eligibility.
 - `history-journal-apply` labels dry-run, confirmed, and refused outcomes explicitly. Dry runs confirm that no journal rows or trade events changed; confirmed applies report one journal row changed and zero trade events changed.
@@ -68,6 +69,7 @@ Do not describe planned or desired behavior as current behavior.
 - Clicking a matched calendar trade or `View card` opens a focused trade card with the index, date, credit collected, cost to close, trade result, and attached screenshot. Screenshot attachment is available when the dashboard runs with `--serve`.
 - A served trade card refreshes its saved screenshot state each time it opens, rather than relying on the HTML state present when the server started.
 - Served dashboard pages do not auto-refresh away from the active trade card; only standalone file views retain the generated 30-second refresh directive.
+- After a browser-triggered sync succeeds or completes with a recoverable warning, the served page reloads its current URL. A fatal sync error leaves the existing page and generated dashboard intact.
 - The calendar view displays the full selected month and includes previous, next, and current-month navigation when served locally.
 - `sync-journal` reports the number of dashboard transaction details refreshed from the API, or an explicit API-refresh failure while preserving the existing cache.
 - Trade-detail rows show exact entry and exit timestamps with UTC offset and are ordered by entry timestamp, earliest first within each trading day.
