@@ -2,6 +2,7 @@ import asyncio
 import csv
 import errno
 import json
+import math
 import time
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
@@ -2403,12 +2404,95 @@ def test_spx_zero_dte_calendar_groups_daily_and_weekly_realised_pnl():
     assert index_dashboard.realised_pnl == 190.0
 
 
+def test_zero_dte_performance_calculates_edge_risk_and_sequence_metrics():
+    trades = [
+        replace(sample_spx_0dte_trade("UNKNOWN", "2026-06-13T14:00:00+00:00", None), max_risk=400.0),
+        replace(sample_spx_0dte_trade("LOSS-2", "2026-06-11T14:00:00+00:00", -150.0), max_risk=400.0),
+        replace(sample_spx_0dte_trade("WIN-1", "2026-06-09T14:00:00+00:00", 100.0), max_risk=400.0),
+        replace(sample_spx_0dte_trade("NO-RISK-WIN", "2026-06-14T14:00:00+00:00", 50.0), max_risk=None),
+        replace(sample_spx_0dte_trade("SCRATCH", "2026-06-12T14:00:00+00:00", 0.0), max_risk=100.0),
+        replace(sample_spx_0dte_trade("LOSS-1", "2026-06-10T14:00:00+00:00", -50.0), max_risk=200.0),
+    ]
+
+    result = checklist_module.zero_dte_performance(trades)
+
+    assert result.total_trades == 6
+    assert result.known_trade_count == 5
+    assert result.start_date == date(2026, 6, 9)
+    assert result.end_date == date(2026, 6, 14)
+    assert result.net_pnl == -50.0
+    assert result.win_rate == pytest.approx(0.4)
+    assert result.average_pnl == pytest.approx(-10.0)
+    assert result.average_winner == pytest.approx(75.0)
+    assert result.average_loser == pytest.approx(-100.0)
+    assert result.profit_factor == pytest.approx(0.75)
+    assert result.return_on_risk == pytest.approx(-100.0 / 1100.0)
+    assert result.max_drawdown == 200.0
+    assert result.max_losing_streak == 2
+
+
+def test_zero_dte_performance_handles_profit_factor_and_empty_edge_cases():
+    all_wins = checklist_module.zero_dte_performance(
+        [
+            sample_spx_0dte_trade("W1", "2026-06-01T14:00:00+00:00", 50.0),
+            sample_spx_0dte_trade("W2", "2026-06-01T15:00:00+00:00", 75.0),
+        ]
+    )
+    all_losses = checklist_module.zero_dte_performance(
+        [sample_spx_0dte_trade("L1", "2026-06-01T14:00:00+00:00", -50.0)]
+    )
+    scratch_only = checklist_module.zero_dte_performance(
+        [sample_spx_0dte_trade("S1", "2026-06-01T14:00:00+00:00", 0.0)]
+    )
+    unknown_only = checklist_module.zero_dte_performance(
+        [sample_spx_0dte_trade("U1", "2026-06-01T14:00:00+00:00", None)]
+    )
+
+    assert math.isinf(all_wins.profit_factor)
+    assert checklist_module.zero_dte_performance_display(all_wins)["metrics"]["profit_factor"]["text"] == "∞"
+    assert all_losses.profit_factor == 0.0
+    assert scratch_only.profit_factor is None
+    assert scratch_only.max_drawdown == 0.0
+    assert scratch_only.max_losing_streak == 0
+    assert unknown_only.net_pnl is None
+    assert unknown_only.max_drawdown is None
+    assert unknown_only.max_losing_streak is None
+
+
+def test_zero_dte_performance_periods_and_filters_use_only_qualifying_trades():
+    trades = [
+        sample_spx_0dte_trade("JUNE-SPX", "2026-06-08T14:00:00+00:00", 100.0),
+        sample_spx_0dte_trade("JUNE-RUT", "2026-06-09T14:00:00+00:00", -50.0, symbol="RUT"),
+        sample_spx_0dte_trade("JULY-SPX", "2026-07-02T14:00:00+00:00", 25.0),
+        sample_spx_0dte_trade("SPY", "2026-06-08T14:00:00+00:00", 999.0, symbol="SPY"),
+        sample_spx_0dte_trade(
+            "COMPLEX",
+            "2026-06-08T14:00:00+00:00",
+            888.0,
+            strategy="iron-condor",
+            leg_count=4,
+        ),
+    ]
+
+    qualifying = checklist_module.zero_dte_dashboard_trades(trades, "INDEX")
+    summaries = checklist_module.zero_dte_performance_by_filter(qualifying, date(2026, 6, 1))
+
+    assert {trade.trade_id for trade in qualifying} == {"JUNE-SPX", "JUNE-RUT", "JULY-SPX"}
+    assert summaries["ALL"]["month"].net_pnl == 50.0
+    assert summaries["ALL"]["all"].net_pnl == 75.0
+    assert summaries["SPX"]["month"].net_pnl == 100.0
+    assert summaries["SPX"]["all"].known_trade_count == 2
+    assert summaries["RUT"]["month"].net_pnl == -50.0
+    assert summaries["RUT"]["all"].start_date == date(2026, 6, 9)
+
+
 def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monkeypatch):
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "dashboard.html"
     monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("VISIBLE-TRADE-ID", "2026-06-08", 75.0, account="acct"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("RUT-TRADE-ID", "2026-06-08", 70.0, symbol="RUT", account="acct"), db_path)
+    journal_db.upsert_trade(sample_spx_0dte_trade("JULY-TRADE-ID", "2026-07-02", 25.0, account="acct"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("OTHER-ACCOUNT-ID", "2026-06-09", -25.0, account="other"), db_path)
     journal_db.upsert_trade(sample_spx_0dte_trade("UNKNOWN-PNL-ID", "2026-06-10", None, account="acct"), db_path)
     journal_db.upsert_trade(
@@ -2430,6 +2514,12 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert 'data-symbol="SPX" data-pnl="75.00" data-known="true"' in html
     assert 'data-symbol="RUT" data-pnl="70.00" data-known="true"' in html
     assert "applySymbolFilter" in html
+    assert "Trade performance" in html
+    assert "Average winner / loser" in html
+    assert "Maximum drawdown" in html
+    assert 'data-performance-period="month"' in html
+    assert '"range":"8 Jun–2 Jul 2026"' in html
+    assert "updatePerformance(selected)" in html
     assert "+$75 - SPX" in html
     assert "+$70 - RUT" in html
     assert "UNKNOWN - SPX" in html

@@ -7,6 +7,7 @@ import errno
 import html
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -6964,6 +6965,23 @@ class ZeroDteCalendar:
         return sum(day.trade_count for week in self.weeks for day in week if day.in_month)
 
 
+@dataclass(frozen=True)
+class ZeroDtePerformance:
+    total_trades: int
+    known_trade_count: int
+    start_date: date | None
+    end_date: date | None
+    net_pnl: float | None
+    win_rate: float | None
+    average_pnl: float | None
+    average_winner: float | None
+    average_loser: float | None
+    profit_factor: float | None
+    return_on_risk: float | None
+    max_drawdown: float | None
+    max_losing_streak: int | None
+
+
 def parse_dashboard_month(value: str | None, today: date | None = None) -> date:
     if not value:
         current = today or date.today()
@@ -7035,13 +7053,24 @@ def is_index_zero_dte_dashboard_trade(trade: JournalTrade) -> bool:
     return isinstance(legs, list) and len(legs) == 2 and all(isinstance(leg, dict) for leg in legs)
 
 
-def spx_zero_dte_trades_for_month(trades: list[JournalTrade], month_start: date, symbol: str = "SPX") -> dict[date, list[JournalTrade]]:
+def zero_dte_dashboard_trades(trades: list[JournalTrade], symbol: str = "INDEX") -> list[JournalTrade]:
     targets = zero_dte_symbol_aliases(symbol)
+    rows = [
+        trade
+        for trade in trades
+        if trade.symbol.upper() in targets
+        and calendar_trade_open_date(trade) is not None
+        and is_index_zero_dte_dashboard_trade(trade)
+    ]
+    return sorted(rows, key=zero_dte_performance_sort_key)
+
+
+def spx_zero_dte_trades_for_month(trades: list[JournalTrade], month_start: date, symbol: str = "SPX") -> dict[date, list[JournalTrade]]:
     end = month_end(month_start)
     grouped: dict[date, list[JournalTrade]] = {}
-    for trade in trades:
+    for trade in zero_dte_dashboard_trades(trades, symbol):
         opened_on = calendar_trade_open_date(trade)
-        if trade.symbol.upper() not in targets or opened_on is None or not is_index_zero_dte_dashboard_trade(trade):
+        if opened_on is None:
             continue
         if not month_start <= opened_on <= end:
             continue
@@ -7068,6 +7097,95 @@ def build_zero_dte_calendar(trades: list[JournalTrade], month_start: date, symbo
 
 def zero_dte_week_total(week: tuple[ZeroDteCalendarDay, ...]) -> float:
     return round(sum(day.realised_pnl for day in week if day.in_month), 2)
+
+
+def zero_dte_performance_sort_key(trade: JournalTrade) -> tuple[datetime, str]:
+    opened_at = parse_opened_at(trade.opened_at)
+    if opened_at is None:
+        opened_at = datetime.max.replace(tzinfo=timezone.utc)
+    elif opened_at.tzinfo is None:
+        opened_at = opened_at.replace(tzinfo=timezone.utc)
+    else:
+        opened_at = opened_at.astimezone(timezone.utc)
+    return opened_at, trade.trade_id
+
+
+def zero_dte_performance(trades: list[JournalTrade]) -> ZeroDtePerformance:
+    ordered = sorted(trades, key=zero_dte_performance_sort_key)
+    tracked_dates = [opened_on for trade in ordered if (opened_on := calendar_trade_open_date(trade)) is not None]
+    known = [(trade, float(trade.realised_pnl)) for trade in ordered if trade.realised_pnl is not None]
+    pnls = [pnl for _, pnl in known]
+    winners = [pnl for pnl in pnls if pnl > 0]
+    losers = [pnl for pnl in pnls if pnl < 0]
+
+    equity = 0.0
+    equity_peak = 0.0
+    max_drawdown = 0.0
+    losing_streak = 0
+    max_losing_streak = 0
+    for pnl in pnls:
+        equity += pnl
+        equity_peak = max(equity_peak, equity)
+        max_drawdown = max(max_drawdown, equity_peak - equity)
+        losing_streak = losing_streak + 1 if pnl < 0 else 0
+        max_losing_streak = max(max_losing_streak, losing_streak)
+
+    risk_rows = [
+        (trade, pnl)
+        for trade, pnl in known
+        if trade.max_risk is not None and float(trade.max_risk) > 0
+    ]
+    total_risk = sum(float(trade.max_risk) for trade, _ in risk_rows)
+    risk_pnl = sum(pnl for _, pnl in risk_rows)
+    gross_profit = sum(winners)
+    gross_loss = abs(sum(losers))
+    if gross_loss:
+        profit_factor = gross_profit / gross_loss
+    elif gross_profit:
+        profit_factor = math.inf
+    else:
+        profit_factor = None
+
+    return ZeroDtePerformance(
+        total_trades=len(ordered),
+        known_trade_count=len(known),
+        start_date=min(tracked_dates) if tracked_dates else None,
+        end_date=max(tracked_dates) if tracked_dates else None,
+        net_pnl=round(sum(pnls), 2) if pnls else None,
+        win_rate=(len(winners) / len(pnls)) if pnls else None,
+        average_pnl=(sum(pnls) / len(pnls)) if pnls else None,
+        average_winner=(sum(winners) / len(winners)) if winners else None,
+        average_loser=(sum(losers) / len(losers)) if losers else None,
+        profit_factor=profit_factor,
+        return_on_risk=(risk_pnl / total_risk) if total_risk else None,
+        max_drawdown=round(max_drawdown, 2) if pnls else None,
+        max_losing_streak=max_losing_streak if pnls else None,
+    )
+
+
+def zero_dte_performance_by_filter(
+    trades: list[JournalTrade],
+    month_start: date,
+) -> dict[str, dict[str, ZeroDtePerformance]]:
+    month_finish = month_end(month_start)
+    summaries: dict[str, dict[str, ZeroDtePerformance]] = {}
+    for filter_name in ("ALL", "SPX", "RUT"):
+        filtered = [
+            trade
+            for trade in trades
+            if filter_name == "ALL" or zero_dte_display_symbol(trade.symbol) == filter_name
+        ]
+        month_rows = [
+            trade
+            for trade in filtered
+            if (opened_on := calendar_trade_open_date(trade)) is not None
+            and month_start <= opened_on <= month_finish
+        ]
+        summaries[filter_name] = {
+            "month": zero_dte_performance(month_rows),
+            "all": zero_dte_performance(filtered),
+        }
+    return summaries
 
 
 def pnl_class(value: float | None) -> str:
@@ -7321,14 +7439,133 @@ def render_dashboard_trade_card(detail: DashboardTradeDetail, screenshot_url: st
     )
 
 
+def zero_dte_tracking_range(summary: ZeroDtePerformance) -> str:
+    start = summary.start_date
+    end = summary.end_date
+    if start is None or end is None:
+        return "No tracked trades"
+    if start == end:
+        return f"{start.day} {start:%b %Y}"
+    if start.year == end.year and start.month == end.month:
+        return f"{start.day}–{end.day} {start:%b %Y}"
+    if start.year == end.year:
+        return f"{start.day} {start:%b}–{end.day} {end:%b %Y}"
+    return f"{start.day} {start:%b %Y}–{end.day} {end:%b %Y}"
+
+
+def zero_dte_performance_display(summary: ZeroDtePerformance) -> dict[str, object]:
+    average_pair = "—"
+    if summary.average_winner is not None or summary.average_loser is not None:
+        winner = format_money(summary.average_winner, "—")
+        loser = format_money(summary.average_loser, "—")
+        average_pair = f"{winner} / {loser}"
+    if summary.profit_factor is None:
+        profit_factor = "—"
+        profit_factor_class = "unknown"
+    elif math.isinf(summary.profit_factor):
+        profit_factor = "∞"
+        profit_factor_class = "profit"
+    else:
+        profit_factor = f"{summary.profit_factor:.2f}"
+        profit_factor_class = pnl_class(summary.profit_factor - 1)
+    drawdown = (
+        "—"
+        if summary.max_drawdown is None
+        else "$0"
+        if summary.max_drawdown == 0
+        else f"-${summary.max_drawdown:,.0f}"
+    )
+    losing_streak = (
+        "—"
+        if summary.max_losing_streak is None
+        else f"{summary.max_losing_streak} trade{'s' if summary.max_losing_streak != 1 else ''}"
+    )
+    metrics = {
+        "net_pnl": {
+            "text": format_money(summary.net_pnl, "—"),
+            "tone": pnl_class(summary.net_pnl),
+        },
+        "win_rate": {
+            "text": "—" if summary.win_rate is None else f"{summary.win_rate:.1%}",
+            "tone": "flat" if summary.win_rate is not None else "unknown",
+        },
+        "average_pnl": {
+            "text": format_money(summary.average_pnl, "—"),
+            "tone": pnl_class(summary.average_pnl),
+        },
+        "average_win_loss": {
+            "text": average_pair,
+            "tone": "flat" if summary.average_winner is not None or summary.average_loser is not None else "unknown",
+        },
+        "profit_factor": {
+            "text": profit_factor,
+            "tone": profit_factor_class,
+        },
+        "return_on_risk": {
+            "text": "—" if summary.return_on_risk is None else f"{summary.return_on_risk:.1%}",
+            "tone": pnl_class(summary.return_on_risk),
+        },
+        "max_drawdown": {
+            "text": drawdown,
+            "tone": "loss" if summary.max_drawdown else "flat" if summary.max_drawdown == 0 else "unknown",
+        },
+        "max_losing_streak": {
+            "text": losing_streak,
+            "tone": "loss" if summary.max_losing_streak else "flat" if summary.max_losing_streak == 0 else "unknown",
+        },
+    }
+    return {
+        "coverage": f"{summary.known_trade_count}/{summary.total_trades} known",
+        "range": zero_dte_tracking_range(summary),
+        "metrics": metrics,
+    }
+
+
+def zero_dte_performance_payload(
+    summaries: dict[str, dict[str, ZeroDtePerformance]],
+) -> dict[str, dict[str, dict[str, object]]]:
+    return {
+        filter_name: {
+            period: zero_dte_performance_display(summary)
+            for period, summary in periods.items()
+        }
+        for filter_name, periods in summaries.items()
+    }
+
+
+def render_zero_dte_performance_cell(
+    payload: dict[str, dict[str, object]],
+    period: str,
+    metric: str,
+) -> str:
+    value = payload[period]["metrics"][metric]
+    return (
+        f'<td data-performance-period="{period}" data-performance-metric="{metric}" '
+        f'class="{value["tone"]}">{html.escape(str(value["text"]))}</td>'
+    )
+
+
 def render_zero_dte_dashboard_html(
     dashboard: ZeroDteCalendar,
     trade_details: list[DashboardTradeDetail] | None = None,
     transaction_start: date | None = None,
     screenshot_urls: dict[str, str] | None = None,
+    performance_trades: list[JournalTrade] | None = None,
 ) -> str:
     trade_details = sorted(trade_details or [], key=lambda detail: datetime.fromisoformat(detail.opened_at))
     screenshot_urls = screenshot_urls or {}
+    if performance_trades is None:
+        performance_trades = [
+            trade
+            for week in dashboard.weeks
+            for day in week
+            if day.in_month
+            for trade in day.trades
+        ]
+    performance_summaries = zero_dte_performance_by_filter(performance_trades, dashboard.month_start)
+    performance_payload = zero_dte_performance_payload(performance_summaries)
+    default_performance = performance_payload["ALL"]
+    performance_json = json.dumps(performance_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     trade_card_links = dashboard_trade_card_links(dashboard, trade_details)
     month_label = dashboard.month_start.strftime("%B %Y")
     previous_month = shift_dashboard_month(dashboard.month_start, -1)
@@ -7361,6 +7598,23 @@ def render_zero_dte_dashboard_html(
         for detail in trade_details
     )
     detail_start_label = transaction_start.strftime("%d %B %Y") if transaction_start else "the cached start date"
+    performance_rows = "".join(
+        "<tr>"
+        f"<th scope=\"row\">{label}</th>"
+        f"{render_zero_dte_performance_cell(default_performance, 'month', metric)}"
+        f"{render_zero_dte_performance_cell(default_performance, 'all', metric)}"
+        "</tr>"
+        for metric, label in (
+            ("net_pnl", "Net P/L"),
+            ("win_rate", "Win rate"),
+            ("average_pnl", "Average P/L per trade"),
+            ("average_win_loss", "Average winner / loser"),
+            ("profit_factor", "Profit factor"),
+            ("return_on_risk", "Return on max risk"),
+            ("max_drawdown", "Maximum drawdown"),
+            ("max_losing_streak", "Maximum losing streak"),
+        )
+    )
     return f"""<!doctype html>
 <html lang="en" data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">
 <head>
@@ -7503,6 +7757,64 @@ def render_zero_dte_dashboard_html(
       display: block;
       margin-top: 4px;
       font-size: 1.35rem;
+    }}
+    .performance-panel {{
+      margin-bottom: 18px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    .performance-heading {{
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 13px 15px;
+      border-bottom: 1px solid var(--line);
+    }}
+    .performance-heading h3 {{ margin: 0; font-size: 1rem; }}
+    .performance-heading p {{ margin: 0; color: var(--muted); font-size: .78rem; }}
+    .performance-wrap {{ overflow-x: auto; }}
+    .performance-table {{
+      width: 100%;
+      min-width: 680px;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }}
+    .performance-table th, .performance-table td {{
+      padding: 10px 14px;
+      border-top: 1px solid #ece9e1;
+      text-align: right;
+      vertical-align: middle;
+    }}
+    .performance-table thead th {{
+      border-top: 0;
+      background: #f8f7f3;
+      color: #344054;
+    }}
+    .performance-table thead th:first-child, .performance-table tbody th {{
+      width: 36%;
+      text-align: left;
+    }}
+    .performance-table thead strong, .performance-table thead small {{
+      display: block;
+    }}
+    .performance-table thead small {{
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: .72rem;
+      font-weight: 600;
+    }}
+    .performance-table tbody th {{
+      color: var(--muted);
+      font-size: .78rem;
+      font-weight: 700;
+    }}
+    .performance-table tbody td {{
+      font-size: .95rem;
+      font-weight: 800;
+      white-space: nowrap;
     }}
     .calendar-wrap {{
       overflow-x: auto;
@@ -7809,6 +8121,8 @@ def render_zero_dte_dashboard_html(
       .topbar {{ display: block; }}
       .filter-bar {{ margin-top: 14px; width: fit-content; }}
       .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .performance-heading {{ display: block; }}
+      .performance-heading p {{ margin-top: 4px; }}
       .month-navigation {{ grid-template-columns: 1fr auto 1fr; gap: 6px; }}
       .month-navigation h2 {{ font-size: 1.05rem; }}
       .month-navigation a {{ font-size: .75rem; }}
@@ -7852,6 +8166,30 @@ def render_zero_dte_dashboard_html(
         <div class="metric"><span>Known P/L Trades</span><strong data-month-known>{dashboard.known_trade_count}</strong></div>
         <div class="metric"><span>Unresolved P/L</span><strong data-month-unresolved class="unknown">{dashboard.unknown_pnl_count}</strong></div>
       </section>
+      <section class="performance-panel" aria-labelledby="performance-title">
+        <div class="performance-heading">
+          <h3 id="performance-title">Trade performance</h3>
+          <p>Dashboard realised P/L · known-P/L trades only</p>
+        </div>
+        <div class="performance-wrap">
+          <table class="performance-table">
+            <thead>
+              <tr>
+                <th scope="col">Metric</th>
+                <th scope="col">
+                  <strong>{html.escape(month_label)}</strong>
+                  <small data-performance-coverage="month">{html.escape(str(default_performance["month"]["coverage"]))}</small>
+                </th>
+                <th scope="col">
+                  <strong>Since tracking</strong>
+                  <small><span data-performance-coverage="all">{html.escape(str(default_performance["all"]["coverage"]))}</span> · <span data-performance-range>{html.escape(str(default_performance["all"]["range"]))}</span></small>
+                </th>
+              </tr>
+            </thead>
+            <tbody>{performance_rows}</tbody>
+          </table>
+        </div>
+      </section>
       <section class="calendar-wrap">
         <div class="calendar">
           <div class="weekday-row">{week_headers}</div>
@@ -7882,6 +8220,7 @@ def render_zero_dte_dashboard_html(
       <div class="details-empty" data-trade-cards-empty{' hidden' if trade_details else ''}>No matched trade cards are available.</div>
     </section>
   </main>
+  <script type="application/json" id="performance-data">{performance_json}</script>
   <script>
     (() => {{
       const storageKey = "index-0dte-dashboard-symbol-filter";
@@ -7891,6 +8230,7 @@ def render_zero_dte_dashboard_html(
       const moneyFormatter = new Intl.NumberFormat("en-US", {{ maximumFractionDigits: 0 }});
       const uploadToken = document.documentElement.dataset.uploadToken || "";
       const uploadEnabled = uploadToken && !uploadToken.startsWith("__");
+      const performanceData = JSON.parse(document.querySelector("#performance-data").textContent);
       let lastDashboardTab = "calendar";
 
       if (uploadEnabled) document.querySelector('meta[http-equiv="refresh"]')?.remove();
@@ -7938,6 +8278,23 @@ def render_zero_dte_dashboard_html(
         document.querySelector("[data-month-unresolved]").textContent = unresolvedCount(trades);
       }};
 
+      const updatePerformance = (filter) => {{
+        const periods = performanceData[filter] || performanceData.ALL;
+        for (const period of ["month", "all"]) {{
+          const summary = periods[period];
+          document.querySelector(`[data-performance-coverage="${{period}}"]`).textContent = summary.coverage;
+          for (const [metric, value] of Object.entries(summary.metrics)) {{
+            const cell = document.querySelector(
+              `[data-performance-period="${{period}}"][data-performance-metric="${{metric}}"]`
+            );
+            cell.textContent = value.text;
+            cell.classList.remove("profit", "loss", "flat", "unknown");
+            cell.classList.add(value.tone);
+          }}
+        }}
+        document.querySelector("[data-performance-range]").textContent = periods.all.range;
+      }};
+
       const rememberFilter = (filter) => {{
         try {{ window.localStorage.setItem(storageKey, filter); }} catch (error) {{ /* local file storage may be unavailable */ }}
       }};
@@ -7962,6 +8319,7 @@ def render_zero_dte_dashboard_html(
         document.querySelectorAll("[data-dashboard-day]").forEach(updateDay);
         document.querySelectorAll(".week-row").forEach(updateWeek);
         updateMonth();
+        updatePerformance(selected);
         updateDetailCount();
         document.querySelectorAll("[data-dashboard-filter]").forEach((button) => {{
           button.setAttribute("aria-pressed", String(button.dataset.dashboardFilter === selected));
@@ -8492,6 +8850,7 @@ def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
     if getattr(args, "account", None):
         trades = [trade for trade in trades if trade.source_account == args.account]
     dashboard = build_zero_dte_calendar(trades, month_start, args.symbol)
+    performance_trades = zero_dte_dashboard_trades(trades, args.symbol)
     transaction_start, trade_details = dashboard_trade_detail_source(args, trades, month_start)
     target_symbols = {zero_dte_display_symbol(symbol) for symbol in zero_dte_symbol_aliases(args.symbol)}
     trade_details = [detail for detail in trade_details if detail.symbol in target_symbols]
@@ -8500,7 +8859,13 @@ def write_zero_dte_dashboard(args: argparse.Namespace) -> Path:
     screenshot_urls = dashboard_screenshot_urls(output, screenshot_dir, trade_details)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
-        render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start, screenshot_urls),
+        render_zero_dte_dashboard_html(
+            dashboard,
+            trade_details,
+            transaction_start,
+            screenshot_urls,
+            performance_trades,
+        ),
         encoding="utf-8",
     )
     return output
@@ -8514,6 +8879,7 @@ def write_index_zero_dte_dashboard(
     month_start = date.today().replace(day=1)
     trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     dashboard = build_zero_dte_calendar(trades, month_start, "INDEX")
+    performance_trades = zero_dte_dashboard_trades(trades, "INDEX")
     transaction_start, trade_details = (
         load_dashboard_trade_detail_cache(transactions_cache) if transactions_cache else (None, [])
     )
@@ -8521,7 +8887,13 @@ def write_index_zero_dte_dashboard(
     screenshot_urls = dashboard_screenshot_urls(output, screenshot_dir, trade_details)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
-        render_zero_dte_dashboard_html(dashboard, trade_details, transaction_start, screenshot_urls),
+        render_zero_dte_dashboard_html(
+            dashboard,
+            trade_details,
+            transaction_start,
+            screenshot_urls,
+            performance_trades,
+        ),
         encoding="utf-8",
     )
     return output
