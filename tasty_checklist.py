@@ -94,6 +94,10 @@ from tasty.dashboard_server import (
 )
 from tasty.watchlists import list_watchlists as fetch_watchlists
 from tasty.watchlists import resolve_symbols
+from tasty.telegram_alerts import (
+    TelegramConfigError,
+    send_trade_alerts,
+)
 
 
 DB_PATH = Path("trades.sqlite3")
@@ -500,6 +504,7 @@ class PositionLeg(BaseModel):
     average_open_price: float | None = None
     current_mark: float | None = None
     multiplier: int = CONTRACT_MULTIPLIER
+    created_at: datetime | None = None
 
 
 class OpenStrategy(BaseModel):
@@ -513,6 +518,7 @@ class OpenStrategy(BaseModel):
     net_credit: float = 0.0
     opening_side: str = "UNKNOWN"
     note: str = ""
+    created_at: datetime | None = None
 
 
 class MonitorRow(BaseModel):
@@ -909,6 +915,12 @@ def position_to_leg(position: Any, streamer_symbol: str | None = None) -> Positi
     if not details:
         return None
     multiplier = first_float_attr(position, ["multiplier", "contract_multiplier", "option_multiplier"])
+    created_at = getattr(position, "created_at", None)
+    if isinstance(created_at, str):
+        try:
+            created_at = datetime.fromisoformat(created_at)
+        except ValueError:
+            created_at = None
     return PositionLeg(
         symbol=str(getattr(position, "symbol")),
         streamer_symbol=streamer_symbol,
@@ -920,6 +932,7 @@ def position_to_leg(position: Any, streamer_symbol: str | None = None) -> Positi
         average_open_price=_float_or_none(getattr(position, "average_open_price", None)),
         current_mark=first_float_attr(position, ["mark", "mark_price", "current_mark", "current_price"]),
         multiplier=int(multiplier) if multiplier else CONTRACT_MULTIPLIER,
+        created_at=created_at,
     )
 
 
@@ -1005,6 +1018,7 @@ def vertical_strategy(group_legs: list[PositionLeg], option_type: str) -> OpenSt
         max_loss=round(max_loss, 2),
         net_credit=net_credit,
         opening_side="CREDIT",
+        created_at=_earliest_created_at(group_legs),
     )
 
 
@@ -1032,6 +1046,7 @@ def single_leg_strategy(leg: PositionLeg) -> OpenStrategy:
         net_credit=net_credit,
         opening_side=opening_side,
         note=note,
+        created_at=leg.created_at,
     )
 
 
@@ -1084,6 +1099,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     max_loss=round(max(max_loss, 0), 2),
                     net_credit=net_credit,
                     opening_side="CREDIT" if net_credit > 0 else "DEBIT" if net_credit < 0 else "UNKNOWN",
+                    created_at=_earliest_created_at(group_legs),
                 )
             )
             continue
@@ -1106,6 +1122,7 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     net_credit=strategy_net_credit(group_legs),
                     opening_side="CREDIT",
                     note="UNDEFINED RISK",
+                    created_at=_earliest_created_at(group_legs),
                 )
             )
             continue
@@ -1121,9 +1138,18 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                 net_credit=strategy_net_credit(group_legs),
                 opening_side="CREDIT" if strategy_net_credit(group_legs) > 0 else "DEBIT" if strategy_net_credit(group_legs) < 0 else "UNKNOWN",
                 note="REVIEW REQUIRED",
+                created_at=_earliest_created_at(group_legs),
             )
         )
     return strategies
+
+
+def _earliest_created_at(legs: list[PositionLeg]) -> datetime | None:
+    """Return the earliest position created_at timestamp among a strategy's legs."""
+    timestamps = [leg.created_at for leg in legs if leg.created_at is not None]
+    if not timestamps:
+        return None
+    return min(timestamps)
 
 
 def strategy_entry_credit(strategy: OpenStrategy) -> float | None:
@@ -1258,6 +1284,55 @@ def strategy_live_pnl(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> 
             return None
         total += pnl
     return round(total, 2)
+
+
+def leg_live_pnl_natural(leg: PositionLeg, quotes: dict[str, QuotePoint]) -> float | None:
+    """Leg P/L using natural close prices: bid for longs, ask for shorts.
+
+    This reflects the realistic cash flow if the leg were closed at the
+    current inside market, unlike ``leg_live_pnl`` which uses the mid price.
+    """
+    if leg.average_open_price is None:
+        return None
+    quote = quotes.get(leg.streamer_symbol or "")
+    if not quote:
+        return None
+    price = quote.bid if leg.quantity > 0 else quote.ask
+    if price is None:
+        return None
+    return round((price - leg.average_open_price) * leg.quantity * leg.multiplier, 2)
+
+
+def strategy_live_pnl_natural(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    """Strategy P/L using natural close prices for every leg."""
+    total = 0.0
+    for leg in strategy.legs:
+        pnl = leg_live_pnl_natural(leg, quotes)
+        if pnl is None:
+            return None
+        total += pnl
+    return round(total, 2)
+
+
+def strategy_pnl_pct_natural(strategy: OpenStrategy, quotes: dict[str, QuotePoint]) -> float | None:
+    """P/L percentage based on natural close prices.
+
+    Uses the same base as the monitor (entry credit for credit strategies,
+    entry debit for long options) but the numerator is the natural P/L.
+    """
+    pnl = strategy_live_pnl_natural(strategy, quotes)
+    if pnl is None:
+        return None
+    credit = strategy_entry_credit(strategy)
+    if credit is not None and credit > 0:
+        return round(pnl / credit, 4)
+    debit = strategy_entry_debit(strategy)
+    if debit is not None and debit > 0:
+        return round(pnl / debit, 4)
+    net_credit = getattr(strategy, "net_credit", None)
+    if isinstance(net_credit, (int, float)) and net_credit != 0:
+        return round(pnl / abs(net_credit), 4)
+    return None
 
 
 def quote_debug(leg: PositionLeg, quote: QuotePoint | None) -> str:
@@ -1492,6 +1567,22 @@ def monitor_row(
 
 
 def dte_bucket_label(expiration: date, today: date) -> str:
+    dte = (expiration - today).days
+    if dte <= 0:
+        return "0DTE"
+    if dte <= 7:
+        return "1-7 DTE"
+    if dte <= 30:
+        return "8-30 DTE"
+    return "31+ DTE"
+
+
+def _alert_row_dict(strategy: OpenStrategy, row: MonitorRow) -> dict[str, Any]:
+    """Build a plain dict for Telegram alert evaluation, preserving created_at."""
+    data = row.model_dump()
+    created_at = strategy.created_at
+    data["created_at"] = created_at.isoformat() if created_at is not None else None
+    return data
     dte = (expiration - today).days
     if dte <= 0:
         return "0DTE"
@@ -9294,6 +9385,26 @@ async def monitor(args: argparse.Namespace) -> None:
         for row in rows
     ]
     rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
+    if getattr(args, "alert_telegram", False):
+        try:
+            sent = send_trade_alerts([_alert_row_dict(strategy, row) for strategy, row in zip(strategies, rows)])
+            if args.debug and sent:
+                if args.no_rich:
+                    print(f"Telegram alerts sent: {len(sent)}")
+                else:
+                    console.print(f"[green]Telegram alerts sent: {len(sent)}[/green]")
+        except TelegramConfigError as exc:
+            message = f"Telegram alerting not configured: {exc}"
+            if args.no_rich:
+                print(message)
+            else:
+                console.print(Panel(message, border_style="yellow", box=box.ROUNDED))
+        except Exception as exc:
+            message = f"Telegram alert failed: {type(exc).__name__}: {exc}" if args.debug else f"Telegram alert failed: {type(exc).__name__}"
+            if args.no_rich:
+                print(message)
+            else:
+                console.print(Panel(message, border_style="red", box=box.ROUNDED))
     if machine_output(args):
         payload, text = monitor_machine_response(rows, state, settings, int(getattr(args, "max_candidates", 3) or 3))
         emit_response(args, payload, text)
@@ -9320,6 +9431,70 @@ async def monitor(args: argparse.Namespace) -> None:
             print(debug)
         else:
             console.print(Panel(debug or "No open option strategies.", title="Live P/L Debug", border_style="blue", box=box.ROUNDED))
+
+
+async def alert_monitor(args: argparse.Namespace) -> None:
+    settings = Settings.from_env()
+    session = make_session(settings)
+    source_account = args.account or settings.account_number
+    try:
+        state, strategies, quotes, greeks, underlying_prices = await live_open_strategy_context(
+            session, settings, args.account, args.quote_timeout
+        )
+    except Exception as exc:
+        message = f"Position lookup failed: {type(exc).__name__}: {exc}" if args.debug else f"Position lookup failed: {type(exc).__name__}"
+        emit_response(args, {"error": message}, message)
+        return
+    rows = [
+        monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
+        for strategy in strategies
+    ]
+    rows = sorted(rows, key=lambda row: (monitor_result_rank(row.status), row.expiration, row.symbol))
+    alert_rows: list[dict[str, Any]] = []
+    for strategy, row in zip(strategies, rows):
+        data = _alert_row_dict(strategy, row)
+        natural_pnl = strategy_live_pnl_natural(strategy, quotes)
+        natural_pnl_pct = strategy_pnl_pct_natural(strategy, quotes)
+        if natural_pnl is not None:
+            data["pnl"] = natural_pnl
+        if natural_pnl_pct is not None:
+            data["pnl_pct"] = natural_pnl_pct
+        alert_rows.append(data)
+    try:
+        sent = send_trade_alerts(alert_rows)
+    except TelegramConfigError as exc:
+        message = f"Telegram alerting not configured: {exc}"
+        emit_response(args, {"error": message}, message)
+        return
+    except Exception as exc:
+        message = f"Telegram alert failed: {type(exc).__name__}: {exc}" if args.debug else f"Telegram alert failed: {type(exc).__name__}"
+        emit_response(args, {"error": message}, message)
+        return
+
+    payload = {
+        "account": source_account,
+        "positions_checked": len(rows),
+        "alerts_sent": len(sent),
+        "alerts": [
+            {
+                "symbol": row.get("symbol"),
+                "strategy": row.get("strategy"),
+                "expiration": row.get("expiration"),
+                "pnl": row.get("pnl"),
+                "pnl_pct": row.get("pnl_pct"),
+                "type": alert_type,
+            }
+            for row, alert_type in sent
+        ],
+    }
+    text_lines = [f"Alert check complete for {source_account or 'account'}", f"Positions checked: {len(rows)}", f"Alerts sent: {len(sent)}"]
+    if sent:
+        text_lines.append("Triggered alerts:")
+        for row, alert_type in sent:
+            pct = row.get("pnl_pct")
+            pct_text = f"{pct * 100:.0f}%" if isinstance(pct, (int, float)) else "n/a"
+            text_lines.append(f"  {alert_type}: {row.get('symbol')} {row.get('strategy')} ({pct_text})")
+    emit_response(args, payload, "\n".join(text_lines))
 
 
 async def auth_check() -> None:
@@ -10671,6 +10846,56 @@ More detail:
     monitor_p.add_argument("--debug-live-pnl", action="store_true")
     monitor_p.add_argument("--json", action="store_true")
     monitor_p.add_argument("--telegram", action="store_true")
+    monitor_p.add_argument(
+        "--alert-telegram",
+        action="store_true",
+        help="Send Telegram alerts for open trades: new positions, -100%% max loss, and profit tiers 10%%, 25%%, 40%%, 50%%.",
+    )
+
+    alert_monitor_p = sub.add_parser(
+        "alert-monitor",
+        help="One-shot Telegram alert check for open-trade P/L thresholds and new positions.",
+    )
+    alert_monitor_p.add_argument("--quote-timeout", type=float, default=6)
+    alert_monitor_p.add_argument("--proximity-pct", type=float, default=0.02)
+    alert_monitor_p.add_argument("--account")
+    alert_monitor_p.add_argument("--debug", action="store_true")
+    alert_monitor_p.add_argument("--json", action="store_true")
+    alert_monitor_p.add_argument("--telegram", action="store_true")
+
+    alert_stream_p = sub.add_parser(
+        "alert-stream",
+        help="Real-time streaming Telegram alert monitor (WebSocket): new positions, -100%%, 10%%, 25%%, 40%%, 50%% profit tiers.",
+    )
+    alert_stream_p.add_argument("--account")
+    alert_stream_p.add_argument(
+        "--eval-interval",
+        type=float,
+        default=2.0,
+        help="Seconds between P/L threshold evaluations (default: 2.0).",
+    )
+    alert_stream_p.add_argument("--debug", action="store_true")
+    alert_stream_p.add_argument(
+        "--no-market-hours",
+        dest="market_hours_only",
+        action="store_false",
+        help="Disable market-hours gating; stream 24/7.",
+    )
+    alert_stream_p.add_argument(
+        "--market-open-time",
+        default="09:30",
+        help="Market open HH:MM in --timezone (default: 09:30).",
+    )
+    alert_stream_p.add_argument(
+        "--market-close-time",
+        default="16:15",
+        help="Market close HH:MM in --timezone (default: 16:15).",
+    )
+    alert_stream_p.add_argument(
+        "--timezone",
+        default="America/New_York",
+        help="IANA timezone for market hours (default: America/New_York).",
+    )
 
     sync_p = sub.add_parser("sync-journal", help="Sync account activity into the local journal.")
     sync_p.add_argument("--account")
@@ -11041,6 +11266,20 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         await scan_watchlist(args)
     elif args.command == "monitor":
         await monitor(args)
+    elif args.command == "alert-monitor":
+        await alert_monitor(args)
+    elif args.command == "alert-stream":
+        from tasty.stream_alerts import run_stream_alert_monitor
+
+        await run_stream_alert_monitor(
+            account=args.account,
+            eval_interval=args.eval_interval,
+            debug=args.debug,
+            market_hours_only=args.market_hours_only,
+            market_open_time=args.market_open_time,
+            market_close_time=args.market_close_time,
+            timezone=args.timezone,
+        )
     elif args.command == "sync-journal":
         await sync_journal(args)
     elif args.command == "dashboard":

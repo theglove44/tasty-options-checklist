@@ -1,0 +1,31 @@
+[Unit]
+Description=tasty-options-checklist streaming alert monitor (DXLink WebSocket)
+Documentation=https://github.com/theglove44/tasty-options-checklist
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/tasty-options-checklist
+ExecStart=%h/Projects/tasty-options-checklist/.venv/bin/python \
+    %h/Projects/tasty-options-checklist/tasty_checklist.py alert-stream \
+    --eval-interval 2.0
+
+# Restart with exponential back-off handled internally by the Python process;
+# systemd Restart=always catches unexpected crashes and extreme stalls.
+Restart=always
+RestartSec=5
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=%h/Projects/tasty-options-checklist
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
