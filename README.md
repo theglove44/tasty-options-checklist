@@ -205,6 +205,18 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.tasty-options-checkl
 `other-dashboard` syncs first, backfills up to one year of safely matched
 non-index option history by default, and opens the all-other-trades dashboard.
 That view excludes `SPX`/`SPXW`, `XSP`/`XSPW`, and `RUT`/`RUTW`.
+Its Performance tab separates realised close-date performance from open
+exposure, groups known-P/L results by strategy and symbol, and shows a clearly
+labelled account-NLV plus journal-P/L scenario only when one account has a
+verified broker NLV snapshot. The scenario uses completed calendar months only;
+it is not a forecast and does not treat deposits or withdrawals as trade P/L.
+
+Import closed stock-option history from a downloaded tastytrade transaction CSV
+without contacting the API:
+
+```bash
+.venv/bin/python tasty_checklist.py other-trades-dashboard --transactions-csv /path/to/transactions.csv
+```
 
 Dashboard tips:
 

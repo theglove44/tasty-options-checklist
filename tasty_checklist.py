@@ -63,9 +63,24 @@ from journal.history_lifecycle_matches_preview import (
     normalize_match_status_filter,
 )
 from journal.history_lifecycle_preview import build_history_lifecycle_previews
-from journal.models import JournalTrade, TradeEvent
-from journal.stats import best_worst_setup, group_stats, stat_block
-from tasty.history import fetch_account_history, raw_history_external_id, raw_history_transaction_time
+from journal.models import AccountBalanceSnapshot, JournalTrade, TradeEvent
+from journal.stats import (
+    account_projection,
+    close_month_performance,
+    group_performance,
+    performance_block,
+    realized_trades,
+    close_order_key,
+    stat_block,
+    best_worst_setup,
+    group_stats,
+)
+from tasty.history import (
+    fetch_account_history,
+    raw_history_external_id,
+    raw_history_transaction_time,
+    stock_option_history_records_from_csv,
+)
 from tasty.history_normalization import (
     MISSING_REQUIRED_FIELD,
     NON_TRADE,
@@ -100,16 +115,46 @@ from tasty.telegram_alerts import (
 )
 
 
-DB_PATH = Path("trades.sqlite3")
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def _configure_data_paths() -> None:
+    """Resolve runtime data paths after the local environment is available."""
+    global PRIVATE_DATA_ROOT
+    global ARTIFACTS_ROOT, DB_PATH
+    global DEFAULT_INDEX_0DTE_DASHBOARD_PATH, DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH
+    global DEFAULT_INDEX_0DTE_SCREENSHOT_DIR
+    global DEFAULT_OTHER_TRADES_DASHBOARD_PATH, DEFAULT_OTHER_TRADES_SCREENSHOT_DIR
+
+    private_data_root = os.environ.get("TOC_PRIVATE_DATA_ROOT")
+    if private_data_root:
+        PRIVATE_DATA_ROOT = Path(private_data_root).expanduser()
+        if not PRIVATE_DATA_ROOT.is_absolute():
+            PRIVATE_DATA_ROOT = PROJECT_ROOT / PRIVATE_DATA_ROOT
+        ARTIFACTS_ROOT = PRIVATE_DATA_ROOT / "artifacts"
+        DB_PATH = PRIVATE_DATA_ROOT / "trades.sqlite3"
+        DEFAULT_INDEX_0DTE_DASHBOARD_PATH = ARTIFACTS_ROOT / "index-0dte-dashboard.html"
+        DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH = PRIVATE_DATA_ROOT / "index-0dte-transactions.json"
+        DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = PRIVATE_DATA_ROOT / "index-0dte-trade-images"
+        DEFAULT_OTHER_TRADES_DASHBOARD_PATH = ARTIFACTS_ROOT / "other-trades-dashboard.html"
+        DEFAULT_OTHER_TRADES_SCREENSHOT_DIR = PRIVATE_DATA_ROOT / "other-trades-trade-images"
+    else:
+        # Keep the historical relative paths for local commands without a root.
+        PRIVATE_DATA_ROOT = PROJECT_ROOT
+        ARTIFACTS_ROOT = PROJECT_ROOT
+        DB_PATH = Path("trades.sqlite3")
+        DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
+        DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH = Path("index-0dte-transactions.json")
+        DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = Path("index-0dte-trade-images")
+        DEFAULT_OTHER_TRADES_DASHBOARD_PATH = Path("other-trades-dashboard.html")
+        DEFAULT_OTHER_TRADES_SCREENSHOT_DIR = Path("other-trades-trade-images")
+
+
+_configure_data_paths()
 DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
-DEFAULT_INDEX_0DTE_DASHBOARD_PATH = Path("index-0dte-dashboard.html")
-DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH = Path("index-0dte-transactions.json")
-DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = Path("index-0dte-trade-images")
 INDEX_0DTE_DASHBOARD_TITLE = "Anti-Vestor Premium Popper Trades"
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
-DEFAULT_OTHER_TRADES_DASHBOARD_PATH = Path("other-trades-dashboard.html")
-DEFAULT_OTHER_TRADES_SCREENSHOT_DIR = Path("other-trades-trade-images")
 OTHER_TRADES_DASHBOARD_TITLE = "All Other Trades"
 OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "XSP", "XSPW", "RUT", "RUTW"}
 OTHER_TRADES_HISTORY_STRATEGIES = {
@@ -122,6 +167,7 @@ OTHER_TRADES_HISTORY_STRATEGIES = {
     "short-put",
     "short-strangle",
 }
+OTHER_HISTORY_SPLIT_ORDER_MAX_SECONDS = 60
 CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
@@ -5685,6 +5731,75 @@ def combined_history_opening_legs(groups: list[HistoryOrderFills]) -> list[Posit
     ]
 
 
+def history_strategy_from_open_group(group: HistoryOrderFills) -> OpenStrategy | None:
+    strategies = group_open_strategies(
+        [position_leg_from_open_history_fill(fill) for fill in group.fills]
+    )
+    return strategies[0] if len(strategies) == 1 else None
+
+
+def combine_split_iron_condor_open_groups(
+    groups: list[HistoryOrderFills],
+) -> list[HistoryOrderFills]:
+    combined: list[HistoryOrderFills] = []
+    used: set[int] = set()
+    for index, group in enumerate(groups):
+        if index in used:
+            continue
+        strategy = history_strategy_from_open_group(group)
+        if strategy is None or strategy.strategy not in {"put-credit-spread", "call-credit-spread"}:
+            combined.append(group)
+            continue
+        matches: list[tuple[int, HistoryOrderFills]] = []
+        for candidate_index, candidate in enumerate(groups[index + 1 :], start=index + 1):
+            if candidate_index in used or group.executed_at is None or candidate.executed_at is None:
+                continue
+            gap = (candidate.executed_at - group.executed_at).total_seconds()
+            if gap < 0 or gap > OTHER_HISTORY_SPLIT_ORDER_MAX_SECONDS:
+                continue
+            candidate_strategy = history_strategy_from_open_group(candidate)
+            if candidate_strategy is None:
+                continue
+            if {
+                strategy.strategy,
+                candidate_strategy.strategy,
+            } != {"put-credit-spread", "call-credit-spread"}:
+                continue
+            if (
+                candidate_strategy.underlying != strategy.underlying
+                or candidate_strategy.expiration != strategy.expiration
+                or candidate_strategy.quantity != strategy.quantity
+            ):
+                continue
+            merged_fills = tuple(
+                sorted(
+                    (*group.fills, *candidate.fills),
+                    key=lambda fill: (fill.option_type, fill.strike, fill.action),
+                )
+            )
+            merged_group = HistoryOrderFills(
+                order_id=f"{group.order_id}+{candidate.order_id}",
+                executed_at=min(group.executed_at, candidate.executed_at),
+                fills=merged_fills,
+            )
+            merged_strategy = history_strategy_from_open_group(merged_group)
+            if merged_strategy is not None and merged_strategy.strategy == "iron-condor":
+                matches.append((candidate_index, merged_group))
+        if len(matches) == 1:
+            candidate_index, merged_group = matches[0]
+            used.add(candidate_index)
+            combined.append(merged_group)
+        else:
+            combined.append(group)
+    return sorted(
+        combined,
+        key=lambda group: (
+            group.executed_at or datetime.min.replace(tzinfo=timezone.utc),
+            group.order_id,
+        ),
+    )
+
+
 def history_butterfly_adjustment(
     opening_group: HistoryOrderFills,
     strategy: OpenStrategy,
@@ -5769,6 +5884,57 @@ def history_close_group_for_strategy(
                 ),
             )
     return None
+
+
+def history_close_groups_for_strategy(
+    strategy: OpenStrategy,
+    close_groups: list[HistoryOrderFills],
+    opened_at: datetime,
+    used_close_order_ids: set[str],
+) -> tuple[str, ReconciledClose, set[str]] | None:
+    used_fills: set[tuple[int, int]] = set()
+    matched: list[ClosingFill] = []
+    matched_order_ids: set[str] = set()
+    for leg in strategy.legs:
+        needed = abs(leg.quantity)
+        closed_qty = 0
+        for group_index, group in enumerate(close_groups):
+            if group.order_id in used_close_order_ids:
+                continue
+            if group.executed_at is None or group.executed_at < opened_at:
+                continue
+            for fill_index, fill in enumerate(group.fills):
+                key = (group_index, fill_index)
+                if key in used_fills or not fill_matches_leg(fill, leg, opened_at):
+                    continue
+                used_fills.add(key)
+                matched.append(fill)
+                matched_order_ids.add(group.order_id)
+                closed_qty += abs(fill.quantity)
+                if closed_qty >= needed:
+                    break
+            if closed_qty >= needed:
+                break
+        if closed_qty < needed:
+            return None
+    opening_cashflow = strategy_net_credit(strategy.legs)
+    closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
+    realised = round(opening_cashflow + closing_cashflow, 2)
+    latest_time = max((fill.executed_at for fill in matched if fill.executed_at), default=None)
+    effective_closed_at = latest_time.isoformat(timespec="seconds") if latest_time else strategy.expiration.isoformat()
+    per_share = abs(closing_cashflow) / (max(abs(strategy.quantity), 1) * CONTRACT_MULTIPLIER)
+    close_order_id = "+".join(sorted(matched_order_ids))
+    return (
+        close_order_id,
+        ReconciledClose(
+            closed_at=effective_closed_at,
+            net_closing_cashflow=closing_cashflow,
+            realised_pnl=realised,
+            exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
+            exit_debit=round(per_share, 4) if closing_cashflow < 0 else None,
+        ),
+        matched_order_ids,
+    )
 
 
 def history_settlement_matches_leg(settlement: HistorySettlement, leg: PositionLeg, opened_at: datetime) -> bool:
@@ -6203,11 +6369,12 @@ def other_history_trades_from_records(
     source_account: str | None,
     existing: list[JournalTrade],
 ) -> tuple[list[JournalTrade], int]:
-    open_groups = [
+    raw_open_groups = [
         group
         for group in history_order_groups(records, {"sell to open", "buy to open"})
         if other_trade_history_open_group(group)
     ]
+    open_groups = combine_split_iron_condor_open_groups(raw_open_groups)
     close_groups = history_order_groups(records, {"sell to close", "buy to close"})
     settlements = history_settlement_records(records)
     used_close_order_ids: set[str] = set()
@@ -6219,16 +6386,21 @@ def other_history_trades_from_records(
         if opened_at is None:
             skipped += 1
             continue
-        strategies = group_open_strategies(
-            [position_leg_from_open_history_fill(fill) for fill in group.fills]
-        )
-        if len(strategies) != 1 or strategies[0].strategy not in OTHER_TRADES_HISTORY_STRATEGIES:
+        strategy = history_strategy_from_open_group(group)
+        if strategy is None or strategy.strategy not in OTHER_TRADES_HISTORY_STRATEGIES:
             skipped += 1
             continue
-        strategy = strategies[0]
-        matched_close = history_close_group_for_strategy(
-            strategy, close_groups, opened_at, used_close_order_ids
+        split_opening = "+" in group.order_id
+        matched_close = (
+            history_close_groups_for_strategy(
+                strategy, close_groups, opened_at, used_close_order_ids
+            )
+            if split_opening
+            else history_close_group_for_strategy(
+                strategy, close_groups, opened_at, used_close_order_ids
+            )
         )
+        close_order_ids: set[str] = set()
         settlement_ids: set[str] = set()
         if matched_close is None:
             matched_settlement = history_settlement_close_for_strategy(
@@ -6239,7 +6411,11 @@ def other_history_trades_from_records(
                 continue
             close_order_id, close, settlement_ids = matched_settlement
         else:
-            close_order_id, close = matched_close
+            if split_opening:
+                close_order_id, close, close_order_ids = matched_close
+            else:
+                close_order_id, close = matched_close
+                close_order_ids = {close_order_id}
         trade = journal_trade_from_other_history(
             strategy, source_account, group.order_id, close_order_id, opened_at, close
         )
@@ -6250,7 +6426,7 @@ def other_history_trades_from_records(
         if settlement_ids:
             used_settlement_ids.update(settlement_ids)
         else:
-            used_close_order_ids.add(close_order_id)
+            used_close_order_ids.update(close_order_ids)
     return trades, skipped
 
 
@@ -6279,6 +6455,19 @@ async def backfill_other_history_trades(
             f"Other-trades history backfill candidates {len(trades)} imported {imported} skipped {skipped}"
         )
     return imported, skipped
+
+
+def import_other_history_trades_csv(
+    path: Path,
+    source_account: str | None = None,
+) -> tuple[int, int, int]:
+    if not path.exists():
+        raise ValueError(f"transactions CSV not found: {path}")
+    records = stock_option_history_records_from_csv(path, OTHER_TRADES_EXCLUDED_ROOTS)
+    existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
+    trades, skipped = other_history_trades_from_records(records, source_account, existing)
+    imported = sum(1 for trade in trades if journal_db.upsert_trade(trade, DB_PATH))
+    return len(records), imported, skipped
 
 
 def closed_unknown_journal_trades(source_account: str | None) -> list[JournalTrade]:
@@ -6650,6 +6839,24 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         message = f"Journal sync failed: {type(exc).__name__}: {exc}" if args.debug else f"Journal sync failed: {type(exc).__name__}"
         console.print(Panel(message, border_style="red", box=box.ROUNDED))
         return JournalSyncOutcome("error", f"{message}. The previous dashboard is still available.")
+    balance_snapshot_status: str | None = None
+    if account is not None and source_account:
+        try:
+            balances = await unwrap_sdk(account.get_balances(session))
+            captured_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            journal_db.upsert_account_balance_snapshot(
+                AccountBalanceSnapshot(
+                    source_account=str(source_account),
+                    snapshot_date=date.today().isoformat(),
+                    net_liquidating_value=float(balances.net_liquidating_value),
+                    captured_at=captured_at,
+                ),
+                DB_PATH,
+            )
+            balance_snapshot_status = "Verified broker NLV snapshot saved"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
+            balance_snapshot_status = f"Verified broker NLV snapshot unavailable {error}; dashboard projection unchanged"
     today = date.today()
     active_ids: set[str] = set()
     imported = 0
@@ -6791,6 +6998,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
             else []
         ),
         *([dashboard_transaction_status] if dashboard_transaction_status else []),
+        *([balance_snapshot_status] if balance_snapshot_status else []),
         *([dashboard_status] if dashboard_status else []),
         *([other_dashboard_status] if other_dashboard_status else []),
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
@@ -8750,8 +8958,8 @@ def build_other_trades_calendar(trades: list[JournalTrade], month_start: date) -
         days: list[ZeroDteCalendarDay] = []
         for day in week:
             rows = tuple(grouped.get(day, [])) if day.month == month_start.month else ()
-            realised = round(sum(float(trade.realised_pnl or 0) for trade in rows), 2)
-            unknown = sum(1 for trade in rows if trade.realised_pnl is None)
+            realised = round(sum(float(trade.realised_pnl or 0) for trade in realized_trades(list(rows))), 2)
+            unknown = sum(1 for trade in realized_trades(list(rows)) if trade.realised_pnl is None)
             days.append(ZeroDteCalendarDay(day, day.month == month_start.month, rows, realised, unknown))
         weeks.append(tuple(days))
     return ZeroDteCalendar("OTHER", month_start, tuple(weeks))
@@ -8760,16 +8968,83 @@ def build_other_trades_calendar(trades: list[JournalTrade], month_start: date) -
 def other_trades_monthly_net(trades: list[JournalTrade], year: int) -> dict[date, float]:
     totals = {date(year, month, 1): 0.0 for month in range(1, 13)}
     for trade in other_trades_rows(trades):
-        opened_on = journal_date(trade.opened_at)
-        if opened_on is None or opened_on.year != year or trade.realised_pnl is None:
+        closed_on = journal_date(trade.closed_at)
+        if trade.status not in {"CLOSED", "EXPIRED"} or closed_on is None or closed_on.year != year or trade.realised_pnl is None:
             continue
-        month_start = opened_on.replace(day=1)
+        month_start = closed_on.replace(day=1)
         totals[month_start] = round(totals[month_start] + float(trade.realised_pnl), 2)
     return totals
 
 
+def other_trades_close_monthly_net(trades: list[JournalTrade], year: int) -> dict[date, float]:
+    return other_trades_monthly_net(trades, year)
+
+
+def dashboard_account_for_rows(rows: list[JournalTrade], selected_account: str | None) -> str | None:
+    if selected_account:
+        return selected_account
+    accounts = {trade.source_account for trade in rows}
+    return next(iter(accounts)) if len(accounts) == 1 and None not in accounts else None
+
+
+def render_performance_group_rows(groups: dict[str, Any]) -> str:
+    return "".join(
+        f"<tr><td><strong>{html.escape(label)}</strong></td><td>{block.known_closed}/{block.total_closed}</td>"
+        f'<td class="{pnl_class(block.net_pnl)}">{html.escape(format_money(block.net_pnl))}</td>'
+        f"<td>{html.escape(format_money(block.average_pnl))}</td><td>{html.escape(format_percent(block.win_rate))}</td>"
+        f"<td>{html.escape(format_profit_factor(block.profit_factor))}</td><td>{html.escape(format_percent(block.return_on_capital))}<small>{block.capital_covered}/{block.known_closed} capital basis</small></td>"
+        f"<td>{block.open_lifecycles}<small>{block.open_risk_covered} known risk · {html.escape(format_money(block.known_open_risk))}</small></td></tr>"
+        for label, block in groups.items()
+    )
+
+
+def render_other_trades_performance_html(
+    rows: list[JournalTrade], month_start: date, snapshot: AccountBalanceSnapshot | None,
+) -> str:
+    summary = performance_block(rows)
+    monthly = close_month_performance(rows, month_start.year)
+    ytd_rows = [trade for trade in rows if (closed := journal_date(trade.closed_at)) and closed.year == month_start.year]
+    ytd = performance_block(ytd_rows)
+    projection = account_projection(rows, snapshot.net_liquidating_value if snapshot else None, date.today())
+    months = "".join(
+        f'<tr><td>{month:%b %Y}</td><td>{block.known_closed}/{block.total_closed}</td><td class="{pnl_class(block.net_pnl)}">{html.escape(format_money(block.net_pnl))}</td><td>{html.escape(format_percent(block.win_rate))}</td></tr>'
+        for month, block in monthly.items()
+    )
+    known_closed = [trade for trade in realized_trades(rows) if trade.realised_pnl is not None]
+    undated = sum(1 for trade in known_closed if journal_date(trade.closed_at) is None)
+    cumulative = 0.0
+    cumulative_rows = []
+    for trade in sorted(known_closed, key=close_order_key):
+        cumulative += float(trade.realised_pnl)
+        if journal_date(trade.closed_at):
+            cumulative_rows.append(f"<tr><td>{journal_date(trade.closed_at):%d %b %Y}</td><td>{html.escape(trade.symbol.upper())}</td><td>{html.escape(format_money(trade.realised_pnl))}</td><td>{html.escape(format_money(cumulative))}</td></tr>")
+    snapshot_text = f"Verified NLV ${snapshot.net_liquidating_value:,.2f} captured {html.escape(snapshot.captured_at)}" if snapshot else "No verified broker NLV snapshot"
+    projection_coverage = (
+        f"Window {projection.window_start:%b %Y}–{projection.window_end:%b %Y} · "
+        f"{projection.lookback_months} completed months · P/L coverage {projection.known_closed}/{projection.total_closed} closed rows"
+        if projection.window_start and projection.window_end else "No completed-month window"
+    )
+    projection_text = (
+        f"{projection_coverage} · known journal P/L {format_money(projection.known_pnl)} · monthly run rate {format_money(projection.monthly_run_rate)}"
+        if projection.available else f"{projection_coverage} · {html.escape(projection.reason or 'Unavailable')}"
+    )
+    projection_values = "" if not projection.available else (
+        f"<div class=\"projection-values\"><span>3 mo <strong>{html.escape(format_money(projection.horizon_3))}</strong></span><span>6 mo <strong>{html.escape(format_money(projection.horizon_6))}</strong></span><span>12 mo <strong>{html.escape(format_money(projection.horizon_12))}</strong></span></div>"
+    )
+    return f'''<section data-panel="performance" hidden>
+    <div class="summary performance-summary"><div class="metric"><span>Lifetime Net</span><strong class="{pnl_class(summary.net_pnl)}">{html.escape(format_money(summary.net_pnl))}</strong><small>{summary.known_closed}/{summary.total_closed} known P/L</small></div><div class="metric"><span>{month_start.year} YTD Net</span><strong class="{pnl_class(ytd.net_pnl)}">{html.escape(format_money(ytd.net_pnl))}</strong><small>{ytd.known_closed}/{ytd.total_closed} known P/L</small></div><div class="metric"><span>Profit Factor</span><strong>{html.escape(format_profit_factor(summary.profit_factor))}</strong></div><div class="metric"><span>Max Drawdown / Losing Streak</span><strong>{html.escape(format_money(summary.max_drawdown))} / {summary.losing_streak}</strong></div></div>
+    <div class="performance-grid"><div class="table-wrap"><h2>Realised by close month</h2><table><thead><tr><th>Close month</th><th>Known / closed</th><th>Net P/L</th><th>Win rate</th></tr></thead><tbody>{months}</tbody></table></div><div class="table-wrap"><h2>Cumulative realised P/L</h2><table><thead><tr><th>Close date</th><th>Symbol</th><th>P/L</th><th>Cumulative</th></tr></thead><tbody>{''.join(cumulative_rows) or '<tr><td colspan="4">No dated realised P/L.</td></tr>'}</tbody></table><small>{undated} known-P/L closed row(s) without a close date are lifetime-only.</small></div></div>
+    <div class="performance-grid"><div class="table-wrap"><h2>Strategy performance</h2><table><thead><tr><th>Strategy</th><th>Known / closed</th><th>Net</th><th>Avg</th><th>Win rate</th><th>PF</th><th>Return / coverage</th><th>Open exposure</th></tr></thead><tbody>{render_performance_group_rows(group_performance(rows, 'strategy'))}</tbody></table></div><div class="table-wrap"><h2>Symbol performance</h2><table><thead><tr><th>Symbol</th><th>Known / closed</th><th>Net</th><th>Avg</th><th>Win rate</th><th>PF</th><th>Return / coverage</th><th>Open exposure</th></tr></thead><tbody>{render_performance_group_rows(group_performance(rows, 'symbol'))}</tbody></table></div></div>
+    <div class="projection"><h2>Account NLV + non-index journal P/L scenario</h2><p>{snapshot_text}. {projection_text}. This is a simple additive scenario, not a forecast; deposits and withdrawals do not affect the P/L trend.</p>{projection_values}</div>
+  </section>'''
+
+
 def format_monthly_net(value: float) -> str:
     return "$0" if value == 0 else format_money(value)
+
+
+def format_profit_factor(value: float | None) -> str:
+    return "—" if value is None else "∞ (no gross loss)" if math.isinf(value) else f"{value:.2f}"
 
 
 def other_trade_return(trade: JournalTrade) -> float | None:
@@ -8813,6 +9088,7 @@ def render_other_trade_history_row(trade: JournalTrade) -> str:
 def render_other_trades_dashboard_html(
     trades: list[JournalTrade],
     month_start: date,
+    snapshot: AccountBalanceSnapshot | None = None,
 ) -> str:
     eligible_count = sum(trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS for trade in trades)
     rows = other_trades_rows(trades)
@@ -8824,7 +9100,7 @@ def render_other_trades_dashboard_html(
     next_month = shift_dashboard_month(month_start, 1)
     previous_year = month_start.year - 1
     next_year = month_start.year + 1
-    monthly_net = other_trades_monthly_net(rows, month_start.year)
+    monthly_net = other_trades_close_monthly_net(rows, month_start.year)
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     symbols = sorted({trade.symbol.upper() for trade in rows})
     strategies = sorted({trade.strategy_type for trade in rows})
@@ -8883,17 +9159,17 @@ def render_other_trades_dashboard_html(
     .month-summary {{ min-height:132px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);text-decoration:none }}
     .month-summary span {{ color:var(--muted);font-size:.82rem;font-weight:800;text-transform:uppercase }} .month-summary strong {{ font-size:1.75rem }}
     .month-summary.profit {{ border-color:#9bd7bc;background:#f2fbf6 }} .month-summary.loss {{ border-color:#f4aaa5;background:#fff5f4 }} .month-summary:hover {{ box-shadow:0 3px 12px rgba(31,41,51,.12) }}
-    .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }}
+    .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }} .performance-grid {{ display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0 }} .table-wrap h2 {{ padding:12px 12px 0;font-size:1rem }} .projection {{ border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:14px;margin-top:12px }} .projection p {{ color:var(--muted);line-height:1.45 }} .projection-values {{ display:flex;gap:24px }} .projection-values span {{ color:var(--muted) }} .projection-values strong {{ color:var(--ink);display:block;font-size:1.25rem }}
     select {{ display:block;margin-top:4px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font:inherit }}
     table {{ width:100%;min-width:1120px;border-collapse:collapse;font-size:.86rem }} th {{ padding:10px;background:#ebe7dc;text-align:left;font-size:.72rem;text-transform:uppercase }}
     td {{ padding:11px 10px;border-top:1px solid var(--line);vertical-align:top }} td>strong {{ display:block }} .status {{ font-size:.7rem;font-weight:800;background:#eef2f6;border-radius:999px;padding:4px 8px }}
     .history-count {{ margin-left:auto;color:var(--accent);font-weight:800 }} [hidden] {{ display:none!important }}
-    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary,.year-grid {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
+    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary,.year-grid,.performance-grid {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
   </style>
 </head>
 <body><main>
   <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX, XSP and RUT families · generated {generated_at}</div></div></div>
-  <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="year" aria-selected="false">12-month view</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
+  <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="year" aria-selected="false">Close-month view</button><button data-tab="performance" aria-selected="false">Performance</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
   <section data-panel="calendar">
     <div class="summary">
       <div class="metric"><span>All-time Net</span><strong class="{pnl_class(stats.total_realised_pnl)}">{html.escape(format_money(stats.total_realised_pnl))}</strong></div>
@@ -8910,16 +9186,17 @@ def render_other_trades_dashboard_html(
     <div class="calendar-wrap"><div class="calendar"><div class="weekday-row">{week_headers}</div>{''.join(week_rows)}</div></div>
   </section>
   <section data-panel="year" hidden>
-    <nav class="nav"><a href="?month={previous_year}-01&amp;view=year">← {previous_year}</a><h2>{month_start.year} monthly net P/L</h2><a href="?month={next_year}-01&amp;view=year">{next_year} →</a></nav>
+    <nav class="nav"><a href="?month={previous_year}-01&amp;view=year">← {previous_year}</a><h2>{month_start.year} realised close-month net P/L</h2><a href="?month={next_year}-01&amp;view=year">{next_year} →</a></nav>
     <div class="year-grid">{year_months}</div>
   </section>
+  {render_other_trades_performance_html(rows, month_start, snapshot)}
   <section data-panel="history" hidden>
     <div class="filters"><label>Symbol<select id="symbol-filter"><option value="ALL">All symbols</option>{symbol_options}</select></label><label>Strategy<select id="strategy-filter"><option value="ALL">All strategies</option>{strategy_options}</select></label><strong class="history-count"><span id="visible-count">{len(rows)}</span> trades</strong></div>
     <div class="table-wrap"><table><thead><tr><th>Opened / closed</th><th>Symbol / strategy</th><th>Expiration</th><th>Strikes</th><th>Opening / risk</th><th>P/L / return</th><th>Capture / source</th><th>Status</th></tr></thead><tbody id="history-body">{history_rows}</tbody></table></div>
   </section>
   <script>(()=>{{
     const tabs=[...document.querySelectorAll('[data-tab]')];
-    const allowedTabs=new Set(['calendar','year','history']);
+    const allowedTabs=new Set(['calendar','year','performance','history']);
     const selectTab=(requested,remember=true)=>{{const selected=allowedTabs.has(requested)?requested:'calendar';tabs.forEach(item=>item.setAttribute('aria-selected',String(item.dataset.tab===selected)));document.querySelectorAll('[data-panel]').forEach(panel=>panel.hidden=panel.dataset.panel!==selected);if(remember){{const url=new URL(window.location.href);url.searchParams.set('view',selected);window.history.replaceState(null,'',url);}}}};
     tabs.forEach(button=>button.addEventListener('click',()=>selectTab(button.dataset.tab)));
     const symbol=document.querySelector('#symbol-filter'),strategy=document.querySelector('#strategy-filter'),rows=[...document.querySelectorAll('#history-body tr')];
@@ -8941,13 +9218,26 @@ def write_other_trades_dashboard(output: Path, account: str | None = None, month
     trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     if account is not None:
         trades = [trade for trade in trades if trade.source_account == account]
+    rows = other_trades_rows(trades, account)
+    snapshot_account = dashboard_account_for_rows(rows, account)
+    snapshot = journal_db.latest_account_balance_snapshot(snapshot_account, DB_PATH) if snapshot_account else None
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_other_trades_dashboard_html(trades, month_start), encoding="utf-8")
+    output.write_text(render_other_trades_dashboard_html(trades, month_start, snapshot), encoding="utf-8")
     return output
 
 
 def show_other_trades_dashboard(args: argparse.Namespace) -> None:
     try:
+        csv_value = getattr(args, "transactions_csv", None)
+        if csv_value:
+            stock_fill_count, imported_count, skipped_count = import_other_history_trades_csv(
+                Path(csv_value),
+                getattr(args, "account", None),
+            )
+            console.print(
+                f"Stock-option CSV: {stock_fill_count} fills; "
+                f"{imported_count} trades imported; {skipped_count} opening groups skipped."
+            )
         output = write_other_trades_dashboard(
             Path(getattr(args, "output", DEFAULT_OTHER_TRADES_DASHBOARD_PATH)),
             getattr(args, "account", None),
@@ -11181,6 +11471,10 @@ More detail:
         default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH),
         help="All-other-trades dashboard HTML path.",
     )
+    other_quick_dashboard_p.add_argument(
+        "--transactions-csv",
+        help="Tastytrade transaction-history CSV used to import closed non-index stock-option trades.",
+    )
     other_quick_dashboard_p.add_argument("--port", type=int, default=8766, help="Dashboard server port. Defaults to 8766.")
     other_quick_dashboard_p.add_argument(
         "--host",
@@ -11213,6 +11507,10 @@ More detail:
     )
     other_dashboard_p.add_argument("--month", help="Month to render as YYYY-MM. Defaults to the current month.")
     other_dashboard_p.add_argument("--account", help="Only include journal rows for this source account.")
+    other_dashboard_p.add_argument(
+        "--transactions-csv",
+        help="Tastytrade transaction-history CSV used to import closed non-index stock-option trades.",
+    )
     other_dashboard_p.add_argument("--output", default=str(DEFAULT_OTHER_TRADES_DASHBOARD_PATH))
     other_dashboard_p.add_argument("--serve", action="store_true", help="Serve on localhost so month navigation can regenerate the calendar.")
     other_dashboard_p.add_argument("--port", type=int, default=8766, help="Local dashboard server port. Defaults to 8766.")
@@ -11327,6 +11625,10 @@ async def dispatch_command(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    # Module-level paths are needed by imported tests, so load the local
+    # environment immediately before parsing direct CLI invocations as well.
+    load_dotenv(PROJECT_ROOT / ".env")
+    _configure_data_paths()
     parser = build_parser()
     args = parser.parse_args()
     if args.command == "openclaw":

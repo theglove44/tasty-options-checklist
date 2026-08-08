@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
 
 from .models import JournalTrade
@@ -24,6 +24,47 @@ class StatBlock:
     average_loser: float | None = None
     largest_winner: float | None = None
     largest_loser: float | None = None
+
+
+@dataclass(frozen=True)
+class PerformanceBlock:
+    known_closed: int
+    total_closed: int
+    net_pnl: float
+    average_pnl: float | None
+    expectancy: float | None
+    win_rate: float | None
+    average_winner: float | None
+    average_loser: float | None
+    profit_factor: float | None
+    return_on_capital: float | None
+    capital_covered: int
+    open_lifecycles: int
+    known_open_risk: float
+    open_risk_covered: int
+    max_drawdown: float
+    losing_streak: int
+
+
+@dataclass(frozen=True)
+class AccountProjection:
+    available: bool
+    reason: str | None = None
+    lookback_months: int = 0
+    known_pnl: float = 0.0
+    total_closed: int = 0
+    known_closed: int = 0
+    window_start: date | None = None
+    window_end: date | None = None
+    monthly_run_rate: float | None = None
+    horizon_3: float | None = None
+    horizon_6: float | None = None
+    horizon_12: float | None = None
+
+
+MARKER_EXCLUSIONS = ("[POSSIBLE-ADJUSTMENT]", "[ADJ-PNL-UNKNOWN]")
+OPEN_STATUSES = {"OPEN", "ADJUSTED", "REVIEW"}
+REALIZED_STATUSES = {"CLOSED", "EXPIRED"}
 
 
 def dte_bucket(dte: int | None) -> str:
@@ -50,6 +91,133 @@ def _parse_date(value: str | None) -> date | None:
             return None
 
 
+def close_date(trade: JournalTrade) -> date | None:
+    return _parse_date(trade.closed_at)
+
+
+def close_order_key(trade: JournalTrade) -> tuple[date, int, datetime, str]:
+    """Sort full close timestamps first, retaining a stable fallback for date-only data."""
+    closed_on = close_date(trade)
+    if closed_on is None:
+        return (date.max, 2, datetime.max.replace(tzinfo=timezone.utc), trade.trade_id)
+    if trade.closed_at and "T" in trade.closed_at:
+        try:
+            parsed = datetime.fromisoformat(trade.closed_at.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return (closed_on, 0, parsed.astimezone(timezone.utc), trade.trade_id)
+        except ValueError:
+            pass
+    return (closed_on, 1, datetime.combine(closed_on, time.min, timezone.utc), trade.trade_id)
+
+
+def is_marker_excluded(trade: JournalTrade) -> bool:
+    return any(marker in trade.tags for marker in MARKER_EXCLUSIONS)
+
+
+def realized_trades(trades: list[JournalTrade]) -> list[JournalTrade]:
+    return [trade for trade in trades if trade.status in REALIZED_STATUSES]
+
+
+def capital_basis(trade: JournalTrade) -> float | None:
+    if trade.opening_side == "DEBIT" and trade.entry_debit:
+        basis = trade.entry_debit * max(abs(trade.quantity), 1) * 100
+    else:
+        basis = trade.max_risk
+    return float(basis) if basis is not None and basis > 0 else None
+
+
+def performance_block(trades: list[JournalTrade]) -> PerformanceBlock:
+    closed = realized_trades(trades)
+    known = [trade for trade in closed if trade.realised_pnl is not None]
+    pnls = [float(trade.realised_pnl) for trade in known]
+    winners = [pnl for pnl in pnls if pnl > 0]
+    losers = [pnl for pnl in pnls if pnl < 0]
+    bases = [(float(trade.realised_pnl), capital_basis(trade)) for trade in known]
+    covered = [(pnl, basis) for pnl, basis in bases if basis is not None]
+    equity = 0.0
+    peak = 0.0
+    drawdown = 0.0
+    streak = 0
+    max_streak = 0
+    for trade in sorted(known, key=close_order_key):
+        pnl = float(trade.realised_pnl)
+        equity += pnl
+        peak = max(peak, equity)
+        drawdown = min(drawdown, equity - peak)
+        if pnl < 0:
+            streak += 1
+            max_streak = max(max_streak, streak)
+        else:
+            streak = 0
+    active = [trade for trade in trades if trade.status in OPEN_STATUSES and not is_marker_excluded(trade)]
+    open_risk = [float(trade.max_risk) for trade in active if trade.max_risk is not None and trade.max_risk > 0]
+    return PerformanceBlock(
+        known_closed=len(known), total_closed=len(closed), net_pnl=round(sum(pnls), 2),
+        average_pnl=mean(pnls) if pnls else None, expectancy=expectancy(pnls),
+        win_rate=(len(winners) / len(pnls)) if pnls else None,
+        average_winner=mean(winners) if winners else None,
+        average_loser=mean(losers) if losers else None,
+        profit_factor=(sum(winners) / abs(sum(losers))) if losers else float("inf") if winners else None,
+        return_on_capital=(sum(pnl for pnl, _ in covered) / sum(basis for _, basis in covered)) if covered else None,
+        capital_covered=len(covered), open_lifecycles=len(active),
+        known_open_risk=round(sum(open_risk), 2), open_risk_covered=len(open_risk),
+        max_drawdown=round(drawdown, 2), losing_streak=max_streak,
+    )
+
+
+def group_performance(trades: list[JournalTrade], key: str) -> dict[str, PerformanceBlock]:
+    groups: dict[str, list[JournalTrade]] = {}
+    for trade in trades:
+        label = (trade.strategy_type if key == "strategy" else trade.symbol.upper()) or "UNKNOWN"
+        groups.setdefault(label, []).append(trade)
+    return {label: performance_block(items) for label, items in sorted(groups.items())}
+
+
+def close_month_performance(trades: list[JournalTrade], year: int) -> dict[date, PerformanceBlock]:
+    groups = {date(year, month, 1): [] for month in range(1, 13)}
+    for trade in trades:
+        closed_on = close_date(trade)
+        if closed_on is not None and closed_on.year == year:
+            groups[closed_on.replace(day=1)].append(trade)
+    return {month: performance_block(items) for month, items in groups.items()}
+
+
+def account_projection(
+    trades: list[JournalTrade],
+    latest_nlv: float | None,
+    as_of: date,
+) -> AccountProjection:
+    if latest_nlv is None:
+        return AccountProjection(False, "No verified broker account NLV snapshot is available.")
+    completed_end = as_of.replace(day=1)
+    eligible = [trade for trade in realized_trades(trades) if close_date(trade) and close_date(trade) < completed_end]
+    dated = [trade for trade in eligible if close_date(trade) is not None]
+    if not dated:
+        return AccountProjection(False, "No dated closed trades exist in completed calendar months.")
+    latest_month = (completed_end - timedelta(days=1)).replace(day=1)
+    first_month = min(close_date(trade).replace(day=1) for trade in dated)
+    months: list[date] = []
+    cursor = latest_month
+    while cursor >= first_month and len(months) < 12:
+        months.append(cursor)
+        cursor = (cursor - timedelta(days=1)).replace(day=1)
+    months.reverse()
+    included = [trade for trade in dated if close_date(trade).replace(day=1) in set(months)]
+    known = [trade for trade in included if trade.realised_pnl is not None]
+    window_start, window_end = months[0], months[-1]
+    if len(months) < 3:
+        return AccountProjection(False, "At least 3 completed calendar months of history are required.", len(months), 0.0, len(included), len(known), window_start, window_end)
+    if not known:
+        return AccountProjection(False, "No known realised P/L exists in the completed-month window.", len(months), 0.0, len(included), 0, window_start, window_end)
+    if len(known) / len(included) < 0.5:
+        return AccountProjection(False, "Known realised P/L coverage is below 50% of closed rows in the completed-month window.", len(months), 0.0, len(included), len(known), window_start, window_end)
+    pnl = round(sum(float(trade.realised_pnl) for trade in known), 2)
+    rate = pnl / len(months)
+    return AccountProjection(True, lookback_months=len(months), known_pnl=pnl, total_closed=len(included), known_closed=len(known), window_start=window_start, window_end=window_end, monthly_run_rate=rate,
+        horizon_3=latest_nlv + rate * 3, horizon_6=latest_nlv + rate * 6, horizon_12=latest_nlv + rate * 12)
+
+
 def premium_capture(trade: JournalTrade) -> float | None:
     if trade.realised_pnl is None or trade.opening_side == "DEBIT" or not trade.entry_credit:
         return None
@@ -72,7 +240,7 @@ def expectancy(pnls: list[float]) -> float | None:
     if not pnls:
         return None
     winners = [pnl for pnl in pnls if pnl > 0]
-    losers = [pnl for pnl in pnls if pnl <= 0]
+    losers = [pnl for pnl in pnls if pnl < 0]
     win_rate = len(winners) / len(pnls)
     loss_rate = len(losers) / len(pnls)
     avg_winner = mean(winners) if winners else 0.0
@@ -84,7 +252,7 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
     closed = [trade for trade in trades if trade.status in {"CLOSED", "EXPIRED"} and trade.realised_pnl is not None]
     pnls = [float(trade.realised_pnl) for trade in closed if trade.realised_pnl is not None]
     winners = [pnl for pnl in pnls if pnl > 0]
-    losers = [pnl for pnl in pnls if pnl <= 0]
+    losers = [pnl for pnl in pnls if pnl < 0]
     holds: list[int] = []
     for trade in closed:
         opened = _parse_date(trade.opened_at)

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .models import (
+    AccountBalanceSnapshot,
     JournalTrade,
     NormalizedHistoryFill,
     RawAccountTransaction,
@@ -129,6 +130,17 @@ CREATE TABLE IF NOT EXISTS normalized_history_fills (
     normalization_status TEXT NOT NULL,
     normalization_reason TEXT DEFAULT '',
     created_at TEXT NOT NULL
+)
+"""
+
+
+ACCOUNT_BALANCE_SNAPSHOT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS account_balance_snapshots (
+    source_account TEXT NOT NULL,
+    snapshot_date TEXT NOT NULL,
+    net_liquidating_value REAL NOT NULL,
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY (source_account, snapshot_date)
 )
 """
 
@@ -290,6 +302,7 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         conn.execute(EVENT_SCHEMA)
         conn.execute(RAW_ACCOUNT_TRANSACTION_SCHEMA)
         conn.execute(NORMALIZED_HISTORY_FILL_SCHEMA)
+        conn.execute(ACCOUNT_BALANCE_SNAPSHOT_SCHEMA)
         rows = table_info(conn)
         if legacy_constraints_need_rebuild(rows):
             rebuild_trades_table(conn, rows)
@@ -364,6 +377,12 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
             ON normalized_history_fills(normalization_status)
             """
         )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_account_balance_snapshots_account_captured
+            ON account_balance_snapshots(source_account, captured_at DESC)
+            """
+        )
 
 
 def row_to_trade(row: sqlite3.Row) -> JournalTrade:
@@ -400,6 +419,51 @@ def row_to_normalized_history_fill(row: sqlite3.Row) -> NormalizedHistoryFill:
     data["normalization_status"] = data["normalization_status"] or "MISSING_REQUIRED_FIELD"
     data["normalization_reason"] = data["normalization_reason"] or ""
     return NormalizedHistoryFill(**data)
+
+
+def upsert_account_balance_snapshot(
+    snapshot: AccountBalanceSnapshot,
+    path: Path = DEFAULT_DB_PATH,
+) -> None:
+    """Keep the freshest verified broker NLV captured for an account/day."""
+    init_db(path)
+    with connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO account_balance_snapshots
+                (source_account, snapshot_date, net_liquidating_value, captured_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(source_account, snapshot_date) DO UPDATE SET
+                net_liquidating_value = excluded.net_liquidating_value,
+                captured_at = excluded.captured_at
+            WHERE excluded.captured_at >= account_balance_snapshots.captured_at
+            """,
+            (
+                snapshot.source_account,
+                snapshot.snapshot_date,
+                snapshot.net_liquidating_value,
+                snapshot.captured_at,
+            ),
+        )
+
+
+def latest_account_balance_snapshot(
+    source_account: str,
+    path: Path = DEFAULT_DB_PATH,
+) -> AccountBalanceSnapshot | None:
+    init_db(path)
+    with connect(path) as conn:
+        row = conn.execute(
+            """
+            SELECT source_account, snapshot_date, net_liquidating_value, captured_at
+            FROM account_balance_snapshots
+            WHERE source_account = ?
+            ORDER BY captured_at DESC, snapshot_date DESC
+            LIMIT 1
+            """,
+            (source_account,),
+        ).fetchone()
+    return AccountBalanceSnapshot(**dict(row)) if row else None
 
 
 def canonical_raw_json(raw_payload: Any) -> str:

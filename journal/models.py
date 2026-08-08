@@ -105,6 +105,14 @@ class NormalizedHistoryFill:
     created_at: str = ""
 
 
+@dataclass(frozen=True)
+class AccountBalanceSnapshot:
+    source_account: str
+    snapshot_date: str
+    net_liquidating_value: float
+    captured_at: str
+
+
 TRADE_COLUMNS = [
     "trade_id",
     "opened_at",

@@ -1,14 +1,52 @@
 from __future__ import annotations
 
+import csv
 import dataclasses
 import inspect
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 
 PER_PAGE = 250
+
+TRANSACTION_CSV_COLUMNS = {
+    "Date",
+    "Type",
+    "Sub Type",
+    "Action",
+    "Symbol",
+    "Instrument Type",
+    "Value",
+    "Quantity",
+    "Average Price",
+    "Commissions",
+    "Fees",
+    "Root Symbol",
+    "Underlying Symbol",
+    "Order #",
+    "Total",
+}
+
+
+def _csv_number(value: Any) -> float:
+    text = str(value or "0").strip().replace(",", "")
+    if text.startswith("(") and text.endswith(")"):
+        text = f"-{text[1:-1]}"
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _csv_option_price(row: dict[str, str]) -> float:
+    quantity = abs(_csv_number(row.get("Quantity")))
+    multiplier = abs(_csv_number(row.get("Multiplier"))) or 100.0
+    if quantity == 0:
+        return 0.0
+    return round(abs(_csv_number(row.get("Value"))) / (quantity * multiplier), 4)
 
 
 async def _unwrap_sdk(value: Any) -> Any:
@@ -74,6 +112,48 @@ def raw_history_transaction_time(payload: dict[str, Any]) -> str | None:
         "transaction-date",
         "transaction_date",
     )
+
+
+def stock_option_history_records_from_csv(
+    path: Path,
+    excluded_underlyings: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    excluded = {symbol.upper() for symbol in (excluded_underlyings or set())}
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        missing = TRANSACTION_CSV_COLUMNS - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"transactions CSV missing columns: {', '.join(sorted(missing))}")
+        records: list[dict[str, Any]] = []
+        for row in reader:
+            if str(row.get("Instrument Type") or "").strip().lower() != "equity option":
+                continue
+            underlying = str(
+                row.get("Underlying Symbol") or row.get("Root Symbol") or ""
+            ).strip().upper()
+            if not underlying or underlying in excluded:
+                continue
+            records.append(
+                {
+                    "raw": {
+                        "transaction-type": row.get("Type"),
+                        "transaction-sub-type": row.get("Sub Type"),
+                        "action": row.get("Action"),
+                        "instrument-type": row.get("Instrument Type"),
+                        "symbol": row.get("Symbol"),
+                        "underlying-symbol": underlying,
+                        "executed-at": row.get("Date"),
+                        "order-id": row.get("Order #"),
+                        "quantity": row.get("Quantity"),
+                        "price": _csv_option_price(row),
+                        "value": row.get("Value"),
+                        "net-value": row.get("Total"),
+                        "commission": row.get("Commissions"),
+                        "fees": row.get("Fees"),
+                    }
+                }
+            )
+    return records
 
 
 async def fetch_account_history(

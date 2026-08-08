@@ -1,19 +1,25 @@
 from argparse import Namespace
 from dataclasses import replace
 from datetime import date
+import math
 
 from journal.models import JournalTrade
+from journal.models import AccountBalanceSnapshot
+from journal import db as journal_db
+from journal.stats import account_projection, close_month_performance, performance_block
 import tasty_checklist as checklist_module
 from tasty_checklist import (
     build_other_trades_calendar,
     build_parser,
     equivalent_history_trade_exists,
+    import_other_history_trades_csv,
     other_history_trades_from_records,
     other_trades_monthly_net,
     other_trades_rows,
     render_other_trades_dashboard_html,
     show_other_trades_dashboard,
 )
+from tasty.history import stock_option_history_records_from_csv
 
 
 def trade(
@@ -126,12 +132,24 @@ def test_other_dashboard_annual_view_has_one_net_figure_per_month():
     assert monthly[date(2026, 6, 1)] == 125.0
     assert monthly[date(2026, 7, 1)] == -75.0
     assert rendered.count('class="month-summary ') == 12
-    assert "12-month view" in rendered
-    assert "2026 monthly net P/L" in rendered
+    assert "Close-month view" in rendered
+    assert "2026 realised close-month net P/L" in rendered
     assert 'href="?month=2026-06&amp;view=calendar"' in rendered
     assert "+$125" in rendered
     assert "-$75" in rendered
     assert "<strong>$0</strong>" in rendered
+
+
+def test_other_dashboard_close_month_totals_do_not_use_opening_month():
+    closed_later = replace(
+        trade("SPY", 125.0, "2026-01-03T14:00:00+00:00"),
+        closed_at="2026-02-03T14:00:00+00:00",
+    )
+
+    monthly = other_trades_monthly_net([closed_later], 2026)
+
+    assert monthly[date(2026, 1, 1)] == 0.0
+    assert monthly[date(2026, 2, 1)] == 125.0
 
 
 def test_other_dashboard_renders_history_and_backfilled_metrics():
@@ -141,6 +159,10 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "SPX, XSP and RUT" in rendered
     assert "Win Rate" in rendered
     assert "Avg Premium Capture" in rendered
+    assert "Performance" in rendered
+    assert "Realised by close month" in rendered
+    assert "Account NLV + non-index journal P/L scenario" in rendered
+    assert "No verified broker NLV snapshot" in rendered
     assert "SPY" in rendered
     assert "44 DTE" in rendered
     assert "Fill Reconciled" in rendered
@@ -150,6 +172,118 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "url.searchParams.set('strategy',strategy.value)" in rendered
     assert "requestedSymbol=params.get('symbol')" in rendered
     assert "requestedStrategy=params.get('strategy')" in rendered
+
+
+def test_performance_uses_close_dates_known_pnl_and_capital_coverage():
+    trades = [
+        replace(trade("SPY", 100.0), closed_at="2026-01-03T14:00:00+00:00"),
+        replace(trade("QQQ", 0.0), closed_at="2026-02-03T14:00:00+00:00"),
+        replace(trade("AAPL", -50.0), closed_at="2026-02-04T14:00:00+00:00", max_risk=None),
+        replace(trade("MSFT", None), status="CLOSED", closed_at="2026-02-05T14:00:00+00:00"),
+        replace(trade("NVDA", -25.0), closed_at=None),
+        replace(trade("TSLA", None), status="ADJUSTED", max_risk=90.0),
+        replace(trade("META", None), status="OPEN", tags="[POSSIBLE-ADJUSTMENT]", max_risk=999.0),
+    ]
+
+    block = performance_block(trades)
+    months = close_month_performance(trades, 2026)
+
+    assert block.known_closed == 4
+    assert block.total_closed == 5
+    assert block.net_pnl == 25.0
+    assert block.win_rate == 0.25
+    assert block.profit_factor == 100 / 75
+    assert block.capital_covered == 3
+    assert block.open_lifecycles == 1
+    assert block.known_open_risk == 90.0
+    assert block.max_drawdown == -75.0
+    assert block.losing_streak == 2
+    assert months[date(2026, 1, 1)].net_pnl == 100.0
+    assert months[date(2026, 2, 1)].net_pnl == -50.0
+
+
+def test_projection_includes_gaps_excludes_current_month_and_requires_snapshot():
+    trades = [
+        replace(trade("SPY", 100.0), closed_at="2026-01-10T14:00:00+00:00"),
+        replace(trade("QQQ", 50.0), closed_at="2026-03-10T14:00:00+00:00"),
+        replace(trade("AAPL", 999.0), closed_at="2026-04-02T14:00:00+00:00"),
+    ]
+
+    unavailable = account_projection(trades, None, date(2026, 4, 15))
+    projection = account_projection(trades, 1_000.0, date(2026, 4, 15))
+
+    assert unavailable.available is False
+    assert projection.available is True
+    assert projection.lookback_months == 3
+    assert projection.known_pnl == 150.0
+    assert projection.monthly_run_rate == 50.0
+    assert projection.horizon_12 == 1_600.0
+
+
+def test_projection_rejects_all_unknown_or_insufficient_pnl_coverage():
+    unknown = [
+        replace(trade("SPY", None), status="CLOSED", closed_at="2026-01-10T14:00:00+00:00"),
+        replace(trade("QQQ", None), status="EXPIRED", closed_at="2026-02-10T14:00:00+00:00"),
+        replace(trade("AAPL", None), status="CLOSED", closed_at="2026-03-10T14:00:00+00:00"),
+    ]
+    sparse = unknown[:-1] + [replace(trade("MSFT", 10.0), closed_at="2026-03-10T14:00:00+00:00")]
+
+    all_unknown = account_projection(unknown, 1_000.0, date(2026, 4, 15))
+    insufficient = account_projection(sparse, 1_000.0, date(2026, 4, 15))
+
+    assert all_unknown.available is False
+    assert all_unknown.known_closed == 0
+    assert all_unknown.window_start == date(2026, 1, 1)
+    assert "No known realised P/L" in all_unknown.reason
+    assert insufficient.available is False
+    assert insufficient.known_closed == 1
+    assert insufficient.total_closed == 3
+    assert "below 50%" in insufficient.reason
+
+
+def test_calendar_and_close_month_exclude_open_lifecycle_partial_pnl():
+    partial_rows = [
+        replace(trade("OPEN", 80.0), status="OPEN", closed_at="2026-06-03T14:00:00+00:00"),
+        replace(trade("ADJUSTED", 70.0), status="ADJUSTED", closed_at="2026-06-03T14:00:00+00:00"),
+        replace(trade("REVIEW", 60.0), status="REVIEW", closed_at="2026-06-03T14:00:00+00:00"),
+        replace(trade("MARKER", 50.0), status="OPEN", tags="[POSSIBLE-ADJUSTMENT]", closed_at="2026-06-03T14:00:00+00:00"),
+        replace(trade("CLOSED", 40.0), status="CLOSED", closed_at="2026-06-03T14:00:00+00:00"),
+    ]
+
+    calendar = build_other_trades_calendar(partial_rows, date(2026, 6, 1))
+    monthly = other_trades_monthly_net(partial_rows, 2026)
+
+    assert calendar.days[date(2026, 6, 3)].realised_pnl == 40.0
+    assert monthly[date(2026, 6, 1)] == 40.0
+
+
+def test_performance_uses_intraday_close_order_and_explicit_profit_factor_edges():
+    intraday = [
+        replace(trade("LOSS-AM", -50.0), trade_id="z-loss-am", closed_at="2026-02-01T09:00:00+00:00"),
+        replace(trade("WIN-PM", 100.0), trade_id="a-win-pm", closed_at="2026-02-01T15:00:00+00:00"),
+        replace(trade("LOSS-NEXT", -75.0), trade_id="a-loss-next", closed_at="2026-02-02T09:00:00+00:00"),
+    ]
+    all_wins = performance_block([replace(trade("W1", 10.0)), replace(trade("W2", 20.0))])
+    all_losses = performance_block([replace(trade("L1", -10.0)), replace(trade("L2", -20.0))])
+    breakeven = performance_block([replace(trade("B", 0.0))])
+    empty = performance_block([])
+
+    assert performance_block(intraday).max_drawdown == -75.0
+    assert math.isinf(all_wins.profit_factor)
+    assert all_losses.profit_factor == 0.0
+    assert breakeven.profit_factor is None
+    assert empty.profit_factor is None
+    assert checklist_module.format_profit_factor(all_wins.profit_factor) == "∞ (no gross loss)"
+
+
+def test_balance_snapshot_is_account_scoped_and_keeps_freshest_capture(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    journal_db.upsert_account_balance_snapshot(AccountBalanceSnapshot("A", "2026-01-01", 1000.0, "2026-01-01T10:00:00+00:00"), path)
+    journal_db.upsert_account_balance_snapshot(AccountBalanceSnapshot("A", "2026-01-01", 900.0, "2026-01-01T09:00:00+00:00"), path)
+    journal_db.upsert_account_balance_snapshot(AccountBalanceSnapshot("B", "2026-01-01", 2000.0, "2026-01-01T11:00:00+00:00"), path)
+
+    assert journal_db.latest_account_balance_snapshot("A", path).net_liquidating_value == 1000.0
+    assert journal_db.latest_account_balance_snapshot("B", path).net_liquidating_value == 2000.0
 
 
 def test_other_history_backfill_reconstructs_non_index_spread_metrics():
@@ -175,6 +309,76 @@ def test_other_history_backfill_reconstructs_non_index_spread_metrics():
     assert result.realised_pnl_source == "FILL_RECONCILED"
 
 
+def test_other_history_backfill_combines_split_order_iron_condor_lifecycle():
+    records = [
+        history_record("QQQ   260717C00550000", "Sell to Open", 1.29, "2026-06-02T17:04:28+00:00", "open-call"),
+        history_record("QQQ   260717C00552000", "Buy to Open", 0.94, "2026-06-02T17:04:28+00:00", "open-call"),
+        history_record("QQQ   260717P00500000", "Sell to Open", 0.92, "2026-06-02T17:04:39+00:00", "open-put"),
+        history_record("QQQ   260717P00498000", "Buy to Open", 0.67, "2026-06-02T17:04:39+00:00", "open-put"),
+        history_record("QQQ   260717C00550000", "Buy to Close", 1.85, "2026-06-26T15:56:29+00:00", "close-call"),
+        history_record("QQQ   260717C00552000", "Sell to Close", 1.25, "2026-06-26T15:56:29+00:00", "close-call"),
+        history_record("QQQ   260717P00500000", "Buy to Close", 0.19, "2026-06-26T15:58:42+00:00", "close-put"),
+        history_record("QQQ   260717P00498000", "Sell to Close", 0.15, "2026-06-26T15:58:42+00:00", "close-put"),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    result = trades[0]
+    assert result.strategy_type == "iron-condor"
+    assert result.strikes == "500/498P 550/552C"
+    assert result.entry_credit == 0.60
+    assert result.exit_debit == 0.64
+    assert result.max_risk == 140.0
+    assert result.realised_pnl == -4.0
+    assert result.closed_at == "2026-06-26T15:58:42+00:00"
+    assert "open-call+open-put" in result.notes
+    assert "close-call+close-put" in result.notes
+
+
+def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
+    csv_path = tmp_path / "transactions.csv"
+    csv_path.write_text(
+        "Date,Type,Sub Type,Action,Symbol,Instrument Type,Description,Value,Quantity,Average Price,Commissions,Fees,Multiplier,Root Symbol,Underlying Symbol,Expiration Date,Strike Price,Call or Put,Order #,Total,Currency\n"
+        "2025-06-03T14:00:00+0000,Trade,Sell to Open,SELL_TO_OPEN,QQQ   250718P00500000,Equity Option,,200,1,2,0,0,100,QQQ,QQQ,07/18/25,500,Put,open-1,200,USD\n"
+        "2025-06-03T14:00:00+0000,Trade,Sell to Open,SELL_TO_OPEN,SPXW  250603P06000000,Equity Option,,200,1,2,0,0,100,SPXW,SPX,06/03/25,6000,Put,index-1,200,USD\n"
+        "2025-06-03T14:00:00+0000,Trade,Sell to Open,SELL_TO_OPEN,./ESU5 EW4N5 250725P6410,Future Option,,200,1,2,0,0,50,/ESU5,/ESU5,07/25/25,6410,Put,future-1,200,USD\n"
+        "2025-06-03T14:00:00+0000,Money Movement,Deposit,,,,1000,,,,,,,,,,,,1000,USD\n",
+        encoding="utf-8",
+    )
+
+    records = stock_option_history_records_from_csv(csv_path, {"SPX", "SPXW"})
+
+    assert len(records) == 1
+    assert records[0]["raw"]["underlying-symbol"] == "QQQ"
+    assert records[0]["raw"]["price"] == 2.0
+
+
+def test_other_dashboard_imports_stock_option_csv_idempotently(monkeypatch, tmp_path):
+    csv_path = tmp_path / "transactions.csv"
+    header = "Date,Type,Sub Type,Action,Symbol,Instrument Type,Description,Value,Quantity,Average Price,Commissions,Fees,Multiplier,Root Symbol,Underlying Symbol,Expiration Date,Strike Price,Call or Put,Order #,Total,Currency\n"
+    rows = [
+        "2025-06-03T14:00:00+0000,Trade,Sell to Open,SELL_TO_OPEN,QQQ   250718P00500000,Equity Option,,200,1,2,0,0,100,QQQ,QQQ,07/18/25,500,Put,open-1,200,USD",
+        "2025-06-03T14:00:00+0000,Trade,Buy to Open,BUY_TO_OPEN,QQQ   250718P00495000,Equity Option,,-100,1,1,0,0,100,QQQ,QQQ,07/18/25,495,Put,open-1,-100,USD",
+        "2025-06-05T14:00:00+0000,Trade,Buy to Close,BUY_TO_CLOSE,QQQ   250718P00500000,Equity Option,,-70,1,0.7,0,0,100,QQQ,QQQ,07/18/25,500,Put,close-1,-70,USD",
+        "2025-06-05T14:00:00+0000,Trade,Sell to Close,SELL_TO_CLOSE,QQQ   250718P00495000,Equity Option,,30,1,0.3,0,0,100,QQQ,QQQ,07/18/25,495,Put,close-1,30,USD",
+    ]
+    csv_path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
+    db_path = tmp_path / "journal.sqlite3"
+    monkeypatch.setattr(checklist_module, "DB_PATH", db_path)
+
+    first = import_other_history_trades_csv(csv_path, "acct")
+    second = import_other_history_trades_csv(csv_path, "acct")
+
+    assert first == (4, 1, 0)
+    assert second == (4, 0, 1)
+    imported = checklist_module.journal_db.list_trades({"limit": 10}, db_path)
+    assert len(imported) == 1
+    assert imported[0].symbol == "QQQ"
+    assert imported[0].realised_pnl == 60.0
+
+
 def test_other_dashboard_quick_command_defaults_to_one_year_history():
     args = build_parser().parse_args(["other-dashboard", "--no-open"])
 
@@ -183,6 +387,7 @@ def test_other_dashboard_quick_command_defaults_to_one_year_history():
     assert args.open is False
     assert args.serve is True
     assert args.port == 8766
+    assert args.transactions_csv is None
 
 
 def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_path):
