@@ -2486,6 +2486,36 @@ def test_zero_dte_performance_periods_and_filters_use_only_qualifying_trades():
     assert summaries["RUT"]["all"].start_date == date(2026, 6, 9)
 
 
+def test_zero_dte_deep_analysis_covers_trade_day_month_and_breakdown_metrics():
+    trades = [
+        sample_spx_0dte_trade("SPX-WIN", "2026-06-01T14:00:00+00:00", 100.0),
+        sample_spx_0dte_trade(
+            "RUT-LOSS", "2026-06-01T15:00:00+00:00", -50.0, symbol="RUT", strategy="call-credit-spread"
+        ),
+        sample_spx_0dte_trade("SPX-SCRATCH", "2026-06-02T14:00:00+00:00", 0.0),
+        sample_spx_0dte_trade("SPX-WIN-2", "2026-07-01T14:00:00+00:00", 200.0),
+        sample_spx_0dte_trade("UNKNOWN", "2026-07-02T14:00:00+00:00", None),
+    ]
+
+    analysis = checklist_module.zero_dte_deep_analysis(trades)
+
+    assert analysis["coverage"] == "4/5 known"
+    assert analysis["metrics"]["net_pnl"] == 250.0
+    assert analysis["metrics"]["record"] == "2W / 1L / 1BE"
+    assert analysis["metrics"]["payoff_ratio"] == pytest.approx(3.0)
+    assert analysis["metrics"]["median_pnl"] == 50.0
+    assert analysis["metrics"]["max_drawdown"] == 50.0
+    assert analysis["metrics"]["recovery_factor"] == pytest.approx(5.0)
+    assert analysis["metrics"]["average_trade_return"] == pytest.approx(0.15625)
+    assert analysis["daily"]["active_days"] == 3
+    assert analysis["daily"]["profitable_day_rate"] == pytest.approx(2 / 3)
+    assert [month["month"] for month in analysis["monthly"]] == ["2026-06", "2026-07"]
+    assert analysis["monthly"][0]["net_pnl"] == 50.0
+    assert {row["label"] for row in analysis["breakdowns"]["index"]} == {"SPX", "RUT"}
+    assert len(analysis["equity_curve"]) == 4
+    assert analysis["equity_curve"][-1]["equity"] == 250.0
+
+
 def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monkeypatch):
     db_path = tmp_path / "journal.sqlite3"
     output = tmp_path / "dashboard.html"
@@ -2523,6 +2553,13 @@ def test_spx_zero_dte_dashboard_command_writes_html_from_journal(tmp_path, monke
     assert 'data-performance-period="month"' in html
     assert '"range":"8 Jun–2 Jul 2026"' in html
     assert "updatePerformance(selected)" in html
+    assert 'data-dashboard-tab="analysis"' in html
+    assert "All-time trade analysis" in html
+    assert "Trading-day consistency" in html
+    assert "Cumulative realised P/L" in html
+    assert "Monthly performance" in html
+    assert 'id="analysis-data"' in html
+    assert "updateAnalysis(selected)" in html
     assert "+$75 - SPX" in html
     assert "+$70 - RUT" in html
     assert "UNKNOWN - SPX" in html
@@ -3248,6 +3285,44 @@ def test_reconciled_close_sets_fill_reconciled_source():
 
     assert closed.realised_pnl_source == "FILL_RECONCILED"
     assert closed.realised_pnl == 18.0
+
+
+def test_reconciled_credit_close_persists_effective_premium_capture():
+    trade = sample_journal_trade(pnl=50.0)
+    close = checklist_module.ReconciledClose("2026-05-08", -50.0, 50.0, None, 0.5, "FILL_RECONCILED")
+
+    closed = checklist_module.trade_with_reconciled_close(trade, close, "2026-05-08")
+
+    assert closed.premium_capture == 0.5
+
+
+def test_premium_capture_refuses_conflicting_cashflow_or_zero_quantity():
+    conflicting = replace(sample_journal_trade(), net_opening_cashflow=0.0, premium_capture=None)
+    zero_quantity = replace(sample_journal_trade(), quantity=0, net_opening_cashflow=None, premium_capture=None)
+
+    assert premium_capture(conflicting) is None
+    assert premium_capture(zero_quantity) is None
+
+
+def test_long_butterfly_classification_is_strict_and_metadata_repair_is_idempotent():
+    legs = [
+        PositionLeg(symbol="X1", underlying="XYZ", expiration=date(2026, 6, 19), option_type="call", strike=100, quantity=1, average_open_price=1.0),
+        PositionLeg(symbol="X2", underlying="XYZ", expiration=date(2026, 6, 19), option_type="call", strike=105, quantity=-2, average_open_price=0.5),
+        PositionLeg(symbol="X3", underlying="XYZ", expiration=date(2026, 6, 19), option_type="call", strike=110, quantity=1, average_open_price=0.2),
+    ]
+    butterfly = checklist_module.long_butterfly_strategy(legs)
+    assert butterfly and butterfly.strategy == "long-call-butterfly"
+    assert butterfly.max_loss == 0.0 or butterfly.max_loss > 0
+    uneven = legs[2].model_copy(update={"strike": 111})
+    assert checklist_module.long_butterfly_strategy([legs[0], legs[1], uneven]) is None
+
+    original = replace(sample_journal_trade(strategy="unknown-complex"), legs_json=checklist_module.legs_payload(legs), source_account="acct", realised_pnl_source="FILL_RECONCILED")
+    repaired = checklist_module.repair_derived_journal_trade(original)
+    assert repaired.strategy_type == "long-call-butterfly"
+    assert repaired.legs_json == original.legs_json
+    assert repaired.source_account == original.source_account
+    assert repaired.realised_pnl_source == original.realised_pnl_source
+    assert checklist_module.repair_derived_journal_trade(repaired) == repaired
 
 
 def test_closed_journal_trade_without_realised_pnl_shows_no_close_fill():

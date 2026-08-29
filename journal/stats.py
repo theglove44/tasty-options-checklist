@@ -219,9 +219,16 @@ def account_projection(
 
 
 def premium_capture(trade: JournalTrade) -> float | None:
-    if trade.realised_pnl is None or trade.opening_side == "DEBIT" or not trade.entry_credit:
+    if trade.premium_capture is not None:
+        return trade.premium_capture
+    if trade.status not in REALIZED_STATUSES or trade.realised_pnl is None or trade.opening_side == "DEBIT":
         return None
-    gross_credit = trade.entry_credit * max(trade.quantity, 1) * 100
+    gross_credit = trade.net_opening_cashflow
+    if gross_credit is None:
+        quantity = abs(trade.quantity)
+        if not trade.entry_credit or quantity <= 0:
+            return None
+        gross_credit = trade.entry_credit * quantity * 100
     if gross_credit <= 0:
         return None
     return trade.realised_pnl / gross_credit

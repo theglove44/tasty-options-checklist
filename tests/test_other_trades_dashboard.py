@@ -390,6 +390,57 @@ def test_other_dashboard_quick_command_defaults_to_one_year_history():
     assert args.transactions_csv is None
 
 
+def test_other_dashboard_quiet_service_parser_and_dispatch_skip_initial_sync(monkeypatch):
+    args = build_parser().parse_args(["other-dashboard", "--no-open", "--no-initial-sync"])
+    events = []
+
+    async def fake_sync(received):
+        events.append(("sync", received.command))
+
+    monkeypatch.setattr(checklist_module, "sync_journal", fake_sync)
+    monkeypatch.setattr(checklist_module, "show_other_trades_dashboard", lambda received: events.append(("show", received.command)))
+
+    import asyncio
+    asyncio.run(checklist_module.dispatch_command(args))
+
+    assert args.initial_sync is False
+    assert args.dashboard_sync_enabled is True
+    assert events == [("show", "other-dashboard")]
+
+
+def test_other_dashboard_render_has_served_sync_lifecycle_and_query_preserving_reload():
+    rendered = render_other_trades_dashboard_html([trade("SPY")], date(2026, 6, 1))
+
+    assert 'data-upload-token="__INDEX_0DTE_UPLOAD_TOKEN__"' in rendered
+    assert 'data-sync-journal' in rendered
+    assert 'fetch(\'/api/sync-journal\'' in rendered
+    assert 'fetch(\'/api/sync-journal/status\'' in rendered
+    assert "window.location.reload()" in rendered
+
+
+def test_other_trade_history_uses_semantic_result_labels():
+    credit = replace(trade("SPY"), premium_capture=None, net_opening_cashflow=125.0)
+    debit = replace(trade("AAPL"), opening_side="DEBIT", entry_credit=None, entry_debit=1.0, premium_capture=None)
+    undefined = replace(trade("TSLA"), strategy_type="short-call", max_risk=None, premium_capture=None)
+    active = replace(trade("MSFT"), status="ADJUSTED", closed_at=None, realised_pnl=20.0, realised_pnl_source="PARTIAL_FILL_RECONCILED")
+    unreconciled = replace(trade("AMD", None), status="CLOSED")
+    missing = replace(trade("QQQ"), entry_credit=None, net_opening_cashflow=None, premium_capture=None)
+    missing_risk = replace(trade("IWM"), max_risk=None, premium_capture=None)
+
+    rendered = "".join(checklist_module.render_other_trade_history_row(row) for row in [credit, debit, undefined, active, unreconciled, missing, missing_risk])
+
+    assert "100%" in rendered
+    assert rendered.count("N/A") >= 3
+    assert "UNDEFINED" in rendered
+    assert "OPEN" in rendered
+    assert "UNRECONCILED" in rendered
+    assert "Close date unavailable" in rendered
+    assert "No matched close" in rendered
+    assert "Not realised" in rendered
+    assert "UNKNOWN" in rendered
+    assert "Risk UNKNOWN" in rendered
+
+
 def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_path):
     output = tmp_path / "other-dashboard.html"
     rendered_months = []
@@ -413,7 +464,7 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
 
     captured = {}
 
-    def fake_create(path, screenshot_dir, port, render_month, host="127.0.0.1"):
+    def fake_create(path, screenshot_dir, port, render_month, host="127.0.0.1", sync_dashboard=None):
         captured["path"] = path
         captured["port"] = port
         captured["host"] = host
@@ -440,3 +491,43 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
     assert captured["port"] == 8766
     assert captured["host"] == "127.0.0.1"
     assert captured["server"].closed is True
+
+
+def test_other_dashboard_passes_background_sync_callback(monkeypatch, tmp_path):
+    output = tmp_path / "other-dashboard.html"
+    captured = {}
+
+    def fake_write(path, account=None, month=None):
+        path.write_text("ok")
+        return path
+
+    class FakeServer:
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    def fake_create(*args, **kwargs):
+        captured.update(kwargs)
+        return FakeServer()
+
+    monkeypatch.setattr(checklist_module, "write_other_trades_dashboard", fake_write)
+    monkeypatch.setattr(checklist_module, "create_dashboard_server", fake_create)
+
+    # The server start is intentionally interrupted after the callback is wired.
+    show_other_trades_dashboard(Namespace(output=str(output), account="acct", month=None, serve=True, port=8766, open=False, dashboard_sync_enabled=True))
+
+    assert callable(captured["sync_dashboard"])
+
+
+def test_dashboard_sync_lock_refuses_contention_and_releases(monkeypatch, tmp_path):
+    monkeypatch.setattr(checklist_module, "PRIVATE_DATA_ROOT", tmp_path / "private")
+    monkeypatch.setattr(checklist_module, "PROJECT_ROOT", tmp_path / "project")
+
+    with checklist_module.dashboard_sync_lock() as first:
+        with checklist_module.dashboard_sync_lock() as second:
+            assert first is True
+            assert second is False
+    with checklist_module.dashboard_sync_lock() as released:
+        assert released is True

@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import calendar
+import contextlib
 import errno
+import fcntl
 import html
 import inspect
 import json
@@ -71,6 +73,7 @@ from journal.stats import (
     performance_block,
     realized_trades,
     close_order_key,
+    premium_capture,
     stat_block,
     best_worst_setup,
     group_stats,
@@ -154,6 +157,7 @@ _configure_data_paths()
 DEFAULT_HISTORY_NORMALIZE_LIMIT = 100
 INDEX_0DTE_DASHBOARD_TITLE = "Anti-Vestor Premium Popper Trades"
 INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
+DASHBOARD_SYNC_LOCK_FILENAME = "dashboard-journal-sync.lock"
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 OTHER_TRADES_DASHBOARD_TITLE = "All Other Trades"
 OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "XSP", "XSPW", "RUT", "RUTW"}
@@ -1068,6 +1072,45 @@ def vertical_strategy(group_legs: list[PositionLeg], option_type: str) -> OpenSt
     )
 
 
+def long_butterfly_strategy(group_legs: list[PositionLeg]) -> OpenStrategy | None:
+    """Classify only a complete, symmetric long call/put butterfly."""
+    if len(group_legs) != 3 or any(leg.average_open_price is None for leg in group_legs):
+        return None
+    if len({leg.underlying for leg in group_legs}) != 1 or len({leg.expiration for leg in group_legs}) != 1:
+        return None
+    option_types = {leg.option_type for leg in group_legs}
+    if len(option_types) != 1 or next(iter(option_types)) not in {"call", "put"}:
+        return None
+    legs = sorted(group_legs, key=lambda leg: leg.strike)
+    lower, middle, upper = legs
+    quantity = abs(lower.quantity)
+    if not quantity or (lower.quantity, middle.quantity, upper.quantity) != (quantity, -2 * quantity, quantity):
+        return None
+    if lower.strike >= middle.strike or middle.strike >= upper.strike:
+        return None
+    if not math.isclose(middle.strike - lower.strike, upper.strike - middle.strike):
+        return None
+    net_credit = strategy_net_credit(legs)
+    if net_credit >= 0:
+        return None
+    debit = -net_credit
+    width_value = middle.strike - lower.strike
+    gross_width = width_value * CONTRACT_MULTIPLIER * quantity
+    option_type = lower.option_type
+    return OpenStrategy(
+        strategy=f"long-{option_type}-butterfly",
+        underlying=lower.underlying,
+        expiration=lower.expiration,
+        quantity=quantity,
+        legs=legs,
+        max_loss=round(debit, 2),
+        max_profit=round(max(gross_width - debit, 0), 2),
+        net_credit=net_credit,
+        opening_side="DEBIT",
+        created_at=_earliest_created_at(legs),
+    )
+
+
 def single_leg_strategy(leg: PositionLeg) -> OpenStrategy:
     side = "long" if leg.quantity > 0 else "short"
     strategy = f"{side}-{leg.option_type}"
@@ -1148,6 +1191,11 @@ def group_open_strategies(legs: list[PositionLeg]) -> list[OpenStrategy]:
                     created_at=_earliest_created_at(group_legs),
                 )
             )
+            continue
+
+        butterfly = long_butterfly_strategy(group_legs)
+        if butterfly:
+            strategies.append(butterfly)
             continue
 
         if (
@@ -5402,7 +5450,7 @@ def trade_with_reconciled_close(trade: JournalTrade, close: ReconciledClose | No
     elif trade.opening_side == "DEBIT":
         debit = journal_entry_debit_per_share(trade)
         base = debit * max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER if debit else None
-    return replace(
+    completed = replace(
         trade,
         status="CLOSED",
         closed_at=close.closed_at,
@@ -5414,6 +5462,7 @@ def trade_with_reconciled_close(trade: JournalTrade, close: ReconciledClose | No
         pnl_pct_of_max=round(close.realised_pnl / base, 4) if base else None,
         winner=close.realised_pnl > 0,
     )
+    return replace(completed, premium_capture=premium_capture(completed))
 
 
 def closing_fill_from_order_leg(order: Any, leg: Any, fill: Any) -> ClosingFill | None:
@@ -6718,6 +6767,47 @@ def trade_with_adjusted_strategy(
     )
 
 
+def repair_derived_journal_trade(trade: JournalTrade) -> JournalTrade:
+    """Fill safe derived fields without changing source, account, or leg evidence."""
+    repaired = trade
+    if trade.status in {"CLOSED", "EXPIRED"}:
+        capture = premium_capture(trade)
+        if capture is not None and trade.premium_capture is None:
+            repaired = replace(repaired, premium_capture=round(capture, 4))
+    if trade.strategy_type == "unknown-complex":
+        butterfly = long_butterfly_strategy(parse_journal_legs(trade))
+        if butterfly:
+            entry_debit = strategy_entry_debit(butterfly)
+            notes = "; ".join(note for note in repaired.notes.split(";") if note.strip() != "REVIEW REQUIRED")
+            tags = " ".join(tag for tag in repaired.tags.split() if tag != "[REVIEW]")
+            repaired = replace(
+                repaired,
+                strategy_type=butterfly.strategy,
+                quantity=butterfly.quantity,
+                strikes=strategy_strikes(butterfly),
+                entry_credit=None,
+                entry_debit=round(entry_debit / (butterfly.quantity * CONTRACT_MULTIPLIER), 4) if entry_debit else None,
+                max_risk=butterfly.max_loss,
+                max_profit=butterfly.max_profit,
+                opening_side="DEBIT",
+                notes=notes,
+                tags=tags,
+            )
+    return repaired
+
+
+def repair_derived_journal_trades(source_account: str | None) -> int:
+    repaired_count = 0
+    for trade in journal_db.list_trades({"limit": 100000}, DB_PATH):
+        if source_account and trade.source_account not in {None, source_account}:
+            continue
+        repaired = repair_derived_journal_trade(trade)
+        if repaired != trade:
+            journal_db.upsert_trade(repaired, DB_PATH)
+            repaired_count += 1
+    return repaired_count
+
+
 def create_adjustment_event(
     trade: JournalTrade,
     strategy: OpenStrategy,
@@ -6967,6 +7057,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
             dashboard_status = f"0DTE dashboard update failed {error}"
     other_dashboard_status: str | None = None
+    derived_repairs = repair_derived_journal_trades(source_account)
     other_dashboard_output = getattr(args, "other_dashboard_output", None)
     if other_dashboard_output:
         try:
@@ -6987,6 +7078,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         f"closed trades unknown {unknown_closed}",
         f"closed unknown repairs {repaired}",
         f"closed unknown still unknown {repair_unknown}",
+        f"derived journal rows repaired {derived_repairs}",
         f"Index 0DTE history backfilled {index_history_imported}",
         f"Index 0DTE history skipped {index_history_skipped}",
         *(
@@ -7848,6 +7940,181 @@ def zero_dte_performance_payload(
     }
 
 
+def zero_dte_analysis_group(label: str, trades: list[JournalTrade]) -> dict[str, object]:
+    summary = zero_dte_performance(trades)
+    return {
+        "label": label,
+        "trades": summary.known_trade_count,
+        "net_pnl": summary.net_pnl,
+        "win_rate": summary.win_rate,
+        "average_pnl": summary.average_pnl,
+        "profit_factor": "∞" if summary.profit_factor is not None and math.isinf(summary.profit_factor) else summary.profit_factor,
+    }
+
+
+def zero_dte_deep_analysis(trades: list[JournalTrade]) -> dict[str, object]:
+    ordered = sorted(trades, key=zero_dte_performance_sort_key)
+    known = [(trade, float(trade.realised_pnl)) for trade in ordered if trade.realised_pnl is not None]
+    pnls = [pnl for _, pnl in known]
+    winners = [pnl for pnl in pnls if pnl > 0]
+    losers = [pnl for pnl in pnls if pnl < 0]
+    breakevens = [pnl for pnl in pnls if pnl == 0]
+    summary = zero_dte_performance(ordered)
+
+    sorted_pnls = sorted(pnls)
+    middle = len(sorted_pnls) // 2
+    median_pnl = (
+        None
+        if not sorted_pnls
+        else sorted_pnls[middle]
+        if len(sorted_pnls) % 2
+        else (sorted_pnls[middle - 1] + sorted_pnls[middle]) / 2
+    )
+    payoff_ratio = (
+        (sum(winners) / len(winners)) / abs(sum(losers) / len(losers))
+        if winners and losers
+        else None
+    )
+    recovery_factor = (
+        summary.net_pnl / summary.max_drawdown
+        if summary.net_pnl is not None and summary.max_drawdown
+        else None
+    )
+
+    current_streak_kind = "none"
+    current_streak = 0
+    if pnls:
+        current_sign = 1 if pnls[-1] > 0 else -1 if pnls[-1] < 0 else 0
+        current_streak_kind = "wins" if current_sign > 0 else "losses" if current_sign < 0 else "breakeven"
+        for pnl in reversed(pnls):
+            sign = 1 if pnl > 0 else -1 if pnl < 0 else 0
+            if sign != current_sign:
+                break
+            current_streak += 1
+
+    risk_rows = [
+        (trade, pnl)
+        for trade, pnl in known
+        if trade.max_risk is not None and float(trade.max_risk) > 0
+    ]
+    average_trade_return = (
+        sum(pnl / float(trade.max_risk) for trade, pnl in risk_rows) / len(risk_rows)
+        if risk_rows
+        else None
+    )
+
+    daily_pnls: dict[date, float] = {}
+    monthly_trades: dict[str, list[JournalTrade]] = {}
+    equity_curve: list[dict[str, object]] = []
+    cumulative = 0.0
+    peak = 0.0
+    for trade, pnl in known:
+        opened_on = calendar_trade_open_date(trade)
+        if opened_on is None:
+            continue
+        daily_pnls[opened_on] = daily_pnls.get(opened_on, 0.0) + pnl
+        monthly_trades.setdefault(opened_on.strftime("%Y-%m"), []).append(trade)
+        cumulative += pnl
+        peak = max(peak, cumulative)
+        equity_curve.append(
+            {
+                "date": opened_on.isoformat(),
+                "pnl": round(pnl, 2),
+                "equity": round(cumulative, 2),
+                "drawdown": round(cumulative - peak, 2),
+            }
+        )
+
+    daily_values = list(daily_pnls.values())
+    monthly = []
+    for month_key, rows in sorted(monthly_trades.items()):
+        month_summary = zero_dte_performance(rows)
+        monthly.append(
+            {
+                "month": month_key,
+                "label": datetime.strptime(month_key, "%Y-%m").strftime("%b %Y"),
+                "trades": month_summary.known_trade_count,
+                "net_pnl": month_summary.net_pnl,
+                "win_rate": month_summary.win_rate,
+                "average_pnl": month_summary.average_pnl,
+                "profit_factor": (
+                    "∞"
+                    if month_summary.profit_factor is not None and math.isinf(month_summary.profit_factor)
+                    else month_summary.profit_factor
+                ),
+            }
+        )
+
+    weekday_rows = []
+    for weekday_index, weekday_label in enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")):
+        rows = [trade for trade, _ in known if calendar_trade_open_date(trade).weekday() == weekday_index]
+        weekday_rows.append(zero_dte_analysis_group(weekday_label, rows))
+
+    symbol_rows = [
+        zero_dte_analysis_group(symbol, [trade for trade, _ in known if zero_dte_display_symbol(trade.symbol) == symbol])
+        for symbol in ("SPX", "RUT")
+        if any(zero_dte_display_symbol(trade.symbol) == symbol for trade, _ in known)
+    ]
+    strategies = sorted({trade.strategy_type for trade, _ in known})
+    strategy_rows = [
+        zero_dte_analysis_group(
+            strategy.replace("-", " ").title(),
+            [trade for trade, _ in known if trade.strategy_type == strategy],
+        )
+        for strategy in strategies
+    ]
+
+    return {
+        "coverage": f"{len(known)}/{len(ordered)} known",
+        "range": zero_dte_tracking_range(summary),
+        "metrics": {
+            "net_pnl": summary.net_pnl,
+            "profit_factor": "∞" if summary.profit_factor is not None and math.isinf(summary.profit_factor) else summary.profit_factor,
+            "expectancy": summary.average_pnl,
+            "record": f"{len(winners)}W / {len(losers)}L / {len(breakevens)}BE",
+            "payoff_ratio": payoff_ratio,
+            "median_pnl": median_pnl,
+            "best_trade": max(pnls) if pnls else None,
+            "worst_trade": min(pnls) if pnls else None,
+            "max_drawdown": summary.max_drawdown,
+            "recovery_factor": recovery_factor,
+            "max_losing_streak": summary.max_losing_streak,
+            "current_streak": f"{current_streak} {current_streak_kind}",
+            "risk_coverage": f"{len(risk_rows)}/{len(known)} known P/L trades",
+            "average_trade_return": average_trade_return,
+        },
+        "daily": {
+            "active_days": len(daily_values),
+            "profitable_day_rate": (
+                sum(value > 0 for value in daily_values) / len(daily_values) if daily_values else None
+            ),
+            "average_pnl": sum(daily_values) / len(daily_values) if daily_values else None,
+            "best_pnl": max(daily_values) if daily_values else None,
+            "worst_pnl": min(daily_values) if daily_values else None,
+        },
+        "equity_curve": equity_curve,
+        "monthly": monthly,
+        "breakdowns": {
+            "index": symbol_rows,
+            "strategy": strategy_rows,
+            "weekday": weekday_rows,
+        },
+    }
+
+
+def zero_dte_analysis_payload(trades: list[JournalTrade]) -> dict[str, dict[str, object]]:
+    return {
+        filter_name: zero_dte_deep_analysis(
+            [
+                trade
+                for trade in trades
+                if filter_name == "ALL" or zero_dte_display_symbol(trade.symbol) == filter_name
+            ]
+        )
+        for filter_name in ("ALL", "SPX", "RUT")
+    }
+
+
 def render_zero_dte_performance_cell(
     payload: dict[str, dict[str, object]],
     period: str,
@@ -7879,8 +8146,10 @@ def render_zero_dte_dashboard_html(
         ]
     performance_summaries = zero_dte_performance_by_filter(performance_trades, dashboard.month_start)
     performance_payload = zero_dte_performance_payload(performance_summaries)
+    analysis_payload = zero_dte_analysis_payload(performance_trades)
     default_performance = performance_payload["ALL"]
     performance_json = json.dumps(performance_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    analysis_json = json.dumps(analysis_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     trade_card_links = dashboard_trade_card_links(dashboard, trade_details)
     month_label = dashboard.month_start.strftime("%B %Y")
     previous_month = shift_dashboard_month(dashboard.month_start, -1)
@@ -8166,6 +8435,55 @@ def render_zero_dte_dashboard_html(
       font-weight: 800;
       white-space: nowrap;
     }}
+    .analysis-header {{
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 14px;
+    }}
+    .analysis-header h2, .analysis-section h3 {{ margin: 0; }}
+    .analysis-header p, .analysis-section > p {{ margin: 5px 0 0; color: var(--muted); }}
+    .analysis-coverage {{ color: var(--accent); font-size: .82rem; font-weight: 800; text-align: right; }}
+    .analysis-grid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }}
+    .analysis-grid .metric small {{ display: block; margin-top: 5px; color: var(--muted); font-size: .72rem; }}
+    .analysis-section {{
+      margin-bottom: 18px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 15px;
+    }}
+    .analysis-charts {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }}
+    .analysis-chart {{ min-width: 0; }}
+    .analysis-chart h3 {{ margin: 0 0 10px; font-size: .95rem; }}
+    .analysis-chart svg {{ width: 100%; height: 230px; display: block; overflow: visible; }}
+    .analysis-chart .chart-frame {{ fill: #fbfaf7; stroke: var(--line); }}
+    .analysis-chart .chart-zero {{ stroke: #98a2b3; stroke-width: 1; }}
+    .analysis-chart .chart-line {{ fill: none; stroke: var(--accent); stroke-width: 2.5; }}
+    .analysis-chart .chart-area {{ fill: color-mix(in srgb, var(--accent) 12%, transparent); }}
+    .analysis-chart .chart-profit {{ fill: color-mix(in srgb, var(--profit) 72%, white); }}
+    .analysis-chart .chart-loss {{ fill: color-mix(in srgb, var(--loss) 72%, white); }}
+    .analysis-chart text {{ fill: var(--muted); font-size: 11px; }}
+    .analysis-empty {{ color: var(--muted); font-size: .85rem; text-align: center; padding: 80px 20px; }}
+    .analysis-daily {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }}
+    .analysis-daily div {{ border-left: 3px solid var(--line); padding-left: 10px; }}
+    .analysis-daily span, .analysis-daily strong {{ display: block; }}
+    .analysis-daily span {{ color: var(--muted); font-size: .75rem; }}
+    .analysis-daily strong {{ margin-top: 4px; font-size: 1.05rem; }}
+    .analysis-tables {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }}
+    .analysis-table-wrap {{ overflow-x: auto; }}
+    .analysis-table-wrap h3 {{ margin: 0 0 8px; font-size: .95rem; }}
+    .analysis-table {{ width: 100%; border-collapse: collapse; font-size: .78rem; }}
+    .analysis-table th, .analysis-table td {{ padding: 8px 7px; border-top: 1px solid #ece9e1; text-align: right; white-space: nowrap; }}
+    .analysis-table th:first-child, .analysis-table td:first-child {{ text-align: left; }}
+    .analysis-table thead th {{ border-top: 0; color: var(--muted); font-size: .68rem; text-transform: uppercase; }}
+    .analysis-table tbody td {{ font-weight: 700; }}
     .calendar-wrap {{
       overflow-x: auto;
       border: 1px solid var(--line);
@@ -8474,6 +8792,11 @@ def render_zero_dte_dashboard_html(
       .sync-control span {{ text-align: left; }}
       .filter-bar {{ margin-top: 14px; width: fit-content; }}
       .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .analysis-header {{ display: block; }}
+      .analysis-coverage {{ margin-top: 6px; text-align: left; }}
+      .analysis-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .analysis-charts, .analysis-tables {{ grid-template-columns: 1fr; }}
+      .analysis-daily {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
       .performance-heading {{ display: block; }}
       .performance-heading p {{ margin-top: 4px; }}
       .month-navigation {{ grid-template-columns: 1fr auto 1fr; gap: 6px; }}
@@ -8508,6 +8831,7 @@ def render_zero_dte_dashboard_html(
     </div>
     <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard views">
       <button type="button" role="tab" data-dashboard-tab="calendar" aria-selected="true">Calendar</button>
+      <button type="button" role="tab" data-dashboard-tab="analysis" aria-selected="false">All-time analysis</button>
       <button type="button" role="tab" data-dashboard-tab="transactions" aria-selected="false">Trade details <span data-detail-tab-count>{len(trade_details)}</span></button>
     </nav>
     <section data-dashboard-panel="calendar" role="tabpanel">
@@ -8556,6 +8880,54 @@ def render_zero_dte_dashboard_html(
         </div>
       </section>
     </section>
+    <section data-dashboard-panel="analysis" role="tabpanel" hidden>
+      <div class="analysis-header">
+        <div>
+          <h2>All-time trade analysis</h2>
+          <p>Every qualifying 0DTE credit spread in the tracked dataset · known realised P/L only</p>
+        </div>
+        <div class="analysis-coverage"><span data-analysis-coverage>—</span> · <span data-analysis-range>—</span></div>
+      </div>
+      <section class="analysis-grid" aria-label="All-time performance metrics">
+        <div class="metric"><span>Net P/L</span><strong data-analysis-metric="net_pnl">—</strong></div>
+        <div class="metric"><span>Profit Factor</span><strong data-analysis-metric="profit_factor">—</strong></div>
+        <div class="metric"><span>Expectancy / Trade</span><strong data-analysis-metric="expectancy">—</strong></div>
+        <div class="metric"><span>Win / Loss / Breakeven</span><strong data-analysis-metric="record">—</strong></div>
+        <div class="metric"><span>Payoff Ratio</span><strong data-analysis-metric="payoff_ratio">—</strong><small>Average winner ÷ average loser</small></div>
+        <div class="metric"><span>Median Trade</span><strong data-analysis-metric="median_pnl">—</strong></div>
+        <div class="metric"><span>Best / Worst Trade</span><strong data-analysis-best-worst>—</strong></div>
+        <div class="metric"><span>Maximum Drawdown</span><strong data-analysis-metric="max_drawdown">—</strong></div>
+        <div class="metric"><span>Recovery Factor</span><strong data-analysis-metric="recovery_factor">—</strong><small>Net P/L ÷ maximum drawdown</small></div>
+        <div class="metric"><span>Longest Losing Streak</span><strong data-analysis-metric="max_losing_streak">—</strong></div>
+        <div class="metric"><span>Current Streak</span><strong data-analysis-metric="current_streak">—</strong></div>
+        <div class="metric"><span>Average Return on Risk</span><strong data-analysis-metric="average_trade_return">—</strong><small data-analysis-metric="risk_coverage">—</small></div>
+      </section>
+      <section class="analysis-section" aria-label="Trading day performance">
+        <h3>Trading-day consistency</h3>
+        <div class="analysis-daily">
+          <div><span>Active days</span><strong data-analysis-daily="active_days">—</strong></div>
+          <div><span>Profitable days</span><strong data-analysis-daily="profitable_day_rate">—</strong></div>
+          <div><span>Average day</span><strong data-analysis-daily="average_pnl">—</strong></div>
+          <div><span>Best day</span><strong data-analysis-daily="best_pnl">—</strong></div>
+          <div><span>Worst day</span><strong data-analysis-daily="worst_pnl">—</strong></div>
+        </div>
+      </section>
+      <section class="analysis-section analysis-charts" aria-label="All-time performance charts">
+        <div class="analysis-chart"><h3>Cumulative realised P/L</h3><div data-equity-chart></div></div>
+        <div class="analysis-chart"><h3>Monthly net P/L</h3><div data-monthly-chart></div></div>
+      </section>
+      <section class="analysis-section">
+        <div class="analysis-table-wrap">
+          <h3>Monthly performance</h3>
+          <table class="analysis-table"><thead><tr><th>Month</th><th>Trades</th><th>Net P/L</th><th>Win rate</th><th>Avg trade</th><th>Profit factor</th></tr></thead><tbody data-analysis-monthly></tbody></table>
+        </div>
+      </section>
+      <section class="analysis-section analysis-tables">
+        <div class="analysis-table-wrap"><h3>By index</h3><table class="analysis-table"><thead><tr><th>Index</th><th>Trades</th><th>Net</th><th>Win rate</th><th>PF</th></tr></thead><tbody data-analysis-breakdown="index"></tbody></table></div>
+        <div class="analysis-table-wrap"><h3>By strategy</h3><table class="analysis-table"><thead><tr><th>Strategy</th><th>Trades</th><th>Net</th><th>Win rate</th><th>PF</th></tr></thead><tbody data-analysis-breakdown="strategy"></tbody></table></div>
+        <div class="analysis-table-wrap"><h3>By weekday</h3><table class="analysis-table"><thead><tr><th>Day</th><th>Trades</th><th>Net</th><th>Win rate</th><th>PF</th></tr></thead><tbody data-analysis-breakdown="weekday"></tbody></table></div>
+      </section>
+    </section>
     <section data-dashboard-panel="transactions" role="tabpanel" hidden>
       <div class="details-heading">
         <div>
@@ -8580,16 +8952,18 @@ def render_zero_dte_dashboard_html(
     </section>
   </main>
   <script type="application/json" id="performance-data">{performance_json}</script>
+  <script type="application/json" id="analysis-data">{analysis_json}</script>
   <script>
     (() => {{
       const storageKey = "index-0dte-dashboard-symbol-filter";
       const tabStorageKey = "index-0dte-dashboard-active-tab";
       const allowedFilters = new Set(["ALL", "SPX", "RUT"]);
-      const allowedTabs = new Set(["calendar", "transactions", "trade-card"]);
+      const allowedTabs = new Set(["calendar", "analysis", "transactions", "trade-card"]);
       const moneyFormatter = new Intl.NumberFormat("en-US", {{ maximumFractionDigits: 0 }});
       const uploadToken = document.documentElement.dataset.uploadToken || "";
       const uploadEnabled = uploadToken && !uploadToken.startsWith("__");
       const performanceData = JSON.parse(document.querySelector("#performance-data").textContent);
+      const analysisData = JSON.parse(document.querySelector("#analysis-data").textContent);
       const syncButton = document.querySelector("[data-sync-journal]");
       const syncStatus = document.querySelector("[data-sync-status]");
       let lastDashboardTab = "calendar";
@@ -8715,6 +9089,105 @@ def render_zero_dte_dashboard_html(
         document.querySelector("[data-performance-range]").textContent = periods.all.range;
       }};
 
+      const formatAnalysisMoney = (value) => value == null ? "—" : formatMoney(value);
+      const formatAnalysisPercent = (value) => value == null ? "—" : (value * 100).toFixed(1) + "%";
+      const formatAnalysisRatio = (value) => value == null ? "—" : value === "∞" ? value : Number(value).toFixed(2);
+      const setAnalysisTone = (element, value, invert = false) => {{
+        element.classList.remove("profit", "loss", "flat", "unknown");
+        if (value == null || typeof value !== "number") element.classList.add(value == null ? "unknown" : "flat");
+        else element.classList.add(pnlClass(invert ? -value : value));
+      }};
+      const createCell = (row, value, className = "") => {{
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        if (className) cell.className = className;
+        row.appendChild(cell);
+      }};
+      const renderAnalysisTable = (body, rows, detailed = false) => {{
+        body.replaceChildren();
+        for (const item of rows) {{
+          const row = document.createElement("tr");
+          createCell(row, detailed ? item.label : item.label);
+          createCell(row, String(item.trades));
+          createCell(row, formatAnalysisMoney(item.net_pnl), pnlClass(item.net_pnl || 0));
+          createCell(row, formatAnalysisPercent(item.win_rate));
+          if (detailed) createCell(row, formatAnalysisMoney(item.average_pnl), pnlClass(item.average_pnl || 0));
+          createCell(row, formatAnalysisRatio(item.profit_factor));
+          body.appendChild(row);
+        }}
+      }};
+      const renderLineChart = (container, points) => {{
+        if (!points.length) {{ container.innerHTML = '<div class="analysis-empty">No known P/L trades</div>'; return; }}
+        const width = 640, height = 230, left = 54, right = 14, top = 14, bottom = 30;
+        const values = points.map((point) => point.equity).concat([0]);
+        const minimum = Math.min(...values), maximum = Math.max(...values);
+        const span = Math.max(maximum - minimum, 1);
+        const x = (index) => left + (points.length === 1 ? (width - left - right) / 2 : index * (width - left - right) / (points.length - 1));
+        const y = (value) => top + (maximum - value) * (height - top - bottom) / span;
+        const line = points.map((point, index) => `${{index ? "L" : "M"}} ${{x(index).toFixed(1)}} ${{y(point.equity).toFixed(1)}}`).join(" ");
+        const area = `${{line}} L ${{x(points.length - 1).toFixed(1)}} ${{y(0).toFixed(1)}} L ${{x(0).toFixed(1)}} ${{y(0).toFixed(1)}} Z`;
+        const start = points[0].date.slice(0, 7), end = points[points.length - 1].date.slice(0, 7);
+        container.innerHTML = `<svg viewBox="0 0 ${{width}} ${{height}}" role="img" aria-label="Cumulative realised profit and loss from ${{start}} to ${{end}}">
+          <rect class="chart-frame" x="${{left}}" y="${{top}}" width="${{width-left-right}}" height="${{height-top-bottom}}" />
+          <line class="chart-zero" x1="${{left}}" x2="${{width-right}}" y1="${{y(0)}}" y2="${{y(0)}}" />
+          <path class="chart-area" d="${{area}}"/><path class="chart-line" d="${{line}}"/>
+          <text x="${{left-7}}" y="${{y(maximum)+4}}" text-anchor="end">${{formatAnalysisMoney(maximum)}}</text>
+          <text x="${{left-7}}" y="${{y(minimum)+4}}" text-anchor="end">${{formatAnalysisMoney(minimum)}}</text>
+          <text x="${{left}}" y="${{height-8}}">${{start}}</text><text x="${{width-right}}" y="${{height-8}}" text-anchor="end">${{end}}</text>
+        </svg>`;
+      }};
+      const renderBarChart = (container, months) => {{
+        if (!months.length) {{ container.innerHTML = '<div class="analysis-empty">No monthly results</div>'; return; }}
+        const width = 640, height = 230, left = 54, right = 14, top = 14, bottom = 38;
+        const values = months.map((month) => month.net_pnl || 0).concat([0]);
+        const minimum = Math.min(...values), maximum = Math.max(...values), span = Math.max(maximum - minimum, 1);
+        const y = (value) => top + (maximum - value) * (height - top - bottom) / span;
+        const slot = (width - left - right) / months.length, barWidth = Math.max(3, Math.min(30, slot * .68));
+        const bars = months.map((month, index) => {{
+          const value = month.net_pnl || 0, zero = y(0), valueY = y(value), x = left + index * slot + (slot - barWidth) / 2;
+          return `<rect class="${{value >= 0 ? "chart-profit" : "chart-loss"}}" x="${{x.toFixed(1)}}" y="${{Math.min(zero, valueY).toFixed(1)}}" width="${{barWidth.toFixed(1)}}" height="${{Math.max(Math.abs(zero-valueY), 1).toFixed(1)}}"><title>${{month.label}}: ${{formatAnalysisMoney(value)}}</title></rect>`;
+        }}).join("");
+        const labelIndexes = Array.from(new Set([0, Math.floor((months.length - 1) / 2), months.length - 1]));
+        const labels = labelIndexes.map((index) => `<text x="${{(left + index * slot + slot / 2).toFixed(1)}}" y="${{height-10}}" text-anchor="middle">${{months[index].label}}</text>`).join("");
+        container.innerHTML = `<svg viewBox="0 0 ${{width}} ${{height}}" role="img" aria-label="Monthly net realised profit and loss">
+          <rect class="chart-frame" x="${{left}}" y="${{top}}" width="${{width-left-right}}" height="${{height-top-bottom}}" />
+          <line class="chart-zero" x1="${{left}}" x2="${{width-right}}" y1="${{y(0)}}" y2="${{y(0)}}" />${{bars}}
+          <text x="${{left-7}}" y="${{y(maximum)+4}}" text-anchor="end">${{formatAnalysisMoney(maximum)}}</text>
+          <text x="${{left-7}}" y="${{y(minimum)+4}}" text-anchor="end">${{formatAnalysisMoney(minimum)}}</text>${{labels}}
+        </svg>`;
+      }};
+      const updateAnalysis = (filter) => {{
+        const analysis = analysisData[filter] || analysisData.ALL;
+        document.querySelector("[data-analysis-coverage]").textContent = analysis.coverage;
+        document.querySelector("[data-analysis-range]").textContent = analysis.range;
+        const moneyMetrics = new Set(["net_pnl", "expectancy", "median_pnl", "best_trade", "worst_trade", "max_drawdown"]);
+        const ratioMetrics = new Set(["profit_factor", "payoff_ratio", "recovery_factor"]);
+        for (const [name, value] of Object.entries(analysis.metrics)) {{
+          const element = document.querySelector(`[data-analysis-metric="${{name}}"]`);
+          if (!element) continue;
+          element.textContent = moneyMetrics.has(name) ? formatAnalysisMoney(name === "max_drawdown" && value ? -value : value)
+            : ratioMetrics.has(name) ? formatAnalysisRatio(value)
+            : name === "average_trade_return" ? formatAnalysisPercent(value)
+            : name === "max_losing_streak" && value != null ? `${{value}} trade${{value === 1 ? "" : "s"}}`
+            : value == null ? "—" : String(value);
+          if (moneyMetrics.has(name) || name === "average_trade_return") setAnalysisTone(element, value, name === "max_drawdown");
+        }}
+        document.querySelector("[data-analysis-best-worst]").textContent = `${{formatAnalysisMoney(analysis.metrics.best_trade)}} / ${{formatAnalysisMoney(analysis.metrics.worst_trade)}}`;
+        for (const [name, value] of Object.entries(analysis.daily)) {{
+          const element = document.querySelector(`[data-analysis-daily="${{name}}"]`);
+          element.textContent = name === "profitable_day_rate" ? formatAnalysisPercent(value)
+            : name === "active_days" ? String(value)
+            : formatAnalysisMoney(value);
+          if (name !== "active_days" && name !== "profitable_day_rate") setAnalysisTone(element, value);
+        }}
+        renderLineChart(document.querySelector("[data-equity-chart]"), analysis.equity_curve);
+        renderBarChart(document.querySelector("[data-monthly-chart]"), analysis.monthly);
+        renderAnalysisTable(document.querySelector("[data-analysis-monthly]"), analysis.monthly, true);
+        for (const [name, rows] of Object.entries(analysis.breakdowns)) {{
+          renderAnalysisTable(document.querySelector(`[data-analysis-breakdown="${{name}}"]`), rows);
+        }}
+      }};
+
       const rememberFilter = (filter) => {{
         try {{ window.localStorage.setItem(storageKey, filter); }} catch (error) {{ /* local file storage may be unavailable */ }}
       }};
@@ -8740,6 +9213,7 @@ def render_zero_dte_dashboard_html(
         document.querySelectorAll(".week-row").forEach(updateWeek);
         updateMonth();
         updatePerformance(selected);
+        updateAnalysis(selected);
         updateDetailCount();
         document.querySelectorAll("[data-dashboard-filter]").forEach((button) => {{
           button.setAttribute("aria-pressed", String(button.dataset.dashboardFilter === selected));
@@ -9057,6 +9531,40 @@ def other_trade_return(trade: JournalTrade) -> float | None:
     return None if basis in {None, 0} else trade.realised_pnl / basis
 
 
+def other_trade_result_display(trade: JournalTrade) -> str:
+    if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}:
+        return "OPEN"
+    return "UNRECONCILED" if trade.realised_pnl is None else format_money(trade.realised_pnl)
+
+
+def other_trade_return_display(trade: JournalTrade) -> str:
+    if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}:
+        return "N/A"
+    if trade.max_risk is None:
+        return "N/A" if other_trade_has_undefined_risk(trade) else "UNKNOWN"
+    value = other_trade_return(trade)
+    return "UNKNOWN" if value is None else format_percent(value)
+
+
+def other_trade_capture_display(trade: JournalTrade) -> str:
+    if trade.status in {"OPEN", "ADJUSTED", "REVIEW"} or trade.opening_side == "DEBIT":
+        return "N/A"
+    value = premium_capture(trade)
+    return "UNKNOWN" if value is None else format_percent(value)
+
+
+def other_trade_source_display(trade: JournalTrade) -> str:
+    if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}:
+        return "Not realised"
+    if trade.realised_pnl is None:
+        return "No matched close"
+    return trade.realised_pnl_source.replace("_", " ").title() if trade.realised_pnl_source else "Unknown"
+
+
+def other_trade_has_undefined_risk(trade: JournalTrade) -> bool:
+    return trade.strategy_type in {"short-call", "short-put", "short-strangle"}
+
+
 def render_other_trade_history_row(trade: JournalTrade) -> str:
     opened = journal_date(trade.opened_at)
     closed = journal_date(trade.closed_at)
@@ -9068,19 +9576,23 @@ def render_other_trade_history_row(trade: JournalTrade) -> str:
         else "Unknown"
     )
     strategy = trade.strategy_type.replace("-", " ").title()
-    source = trade.realised_pnl_source.replace("_", " ").title() if trade.realised_pnl_source else "Unknown"
+    source = other_trade_source_display(trade)
     opened_label = f"{opened:%d %b %Y}" if opened else "Unknown"
-    closed_label = f"{closed:%d %b %Y} close" if closed else "Open"
+    closed_label = (
+        f"{closed:%d %b %Y} close"
+        if closed
+        else "Close date unavailable" if trade.status in {"CLOSED", "EXPIRED"} else "Open"
+    )
     return (
         f'<tr data-symbol="{html.escape(trade.symbol.upper())}" data-strategy="{html.escape(trade.strategy_type)}">'
         f"<td><strong>{opened_label}</strong><small>{closed_label}</small></td>"
         f"<td><strong>{html.escape(trade.symbol)}</strong><small>{html.escape(strategy)}</small></td>"
         f"<td>{html.escape(trade.expiration)}<small>{trade.dte_at_entry if trade.dte_at_entry is not None else '—'} DTE</small></td>"
         f"<td>{html.escape(trade.strikes)}<small>{abs(trade.quantity)} contract{'s' if abs(trade.quantity) != 1 else ''}</small></td>"
-        f"<td>{html.escape(opening)}<small>Risk {html.escape(format_money(trade.max_risk))}</small></td>"
-        f'<td><strong class="{pnl_class(trade.realised_pnl)}">{html.escape(format_money(trade.realised_pnl))}</strong>'
-        f"<small>Return {html.escape(format_percent(other_trade_return(trade)))}</small></td>"
-        f"<td>{html.escape(format_percent(trade.premium_capture))}<small>{html.escape(source)}</small></td>"
+        f"<td>{html.escape(opening)}<small>Risk {'UNDEFINED' if trade.max_risk is None and other_trade_has_undefined_risk(trade) else 'UNKNOWN' if trade.max_risk is None else html.escape(format_money(trade.max_risk))}</small></td>"
+        f'<td><strong class="{pnl_class(trade.realised_pnl)}">{html.escape(other_trade_result_display(trade))}</strong>'
+        f"<small>Return {html.escape(other_trade_return_display(trade))}</small></td>"
+        f"<td>{html.escape(other_trade_capture_display(trade))}<small>{html.escape(source)}</small></td>"
         f"<td><span class=\"status\">{html.escape(trade.status)}</span></td></tr>"
     )
 
@@ -9128,7 +9640,7 @@ def render_other_trades_dashboard_html(
         for month, net in monthly_net.items()
     )
     return f"""<!doctype html>
-<html lang="en">
+<html lang="en" data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9137,7 +9649,7 @@ def render_other_trades_dashboard_html(
     :root {{ --bg:#f6f4ef; --surface:#fff; --ink:#1f2933; --muted:#667085; --line:#d6d3ca; --profit:#0b7a4b; --loss:#b42318; --flat:#475467; --accent:#2f5d8c; --warn:#b54708; }}
     * {{ box-sizing:border-box }} body {{ margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif }}
     main {{ width:min(1480px,calc(100vw - 32px));margin:auto;padding:24px 0 40px }}
-    h1,h2 {{ margin:0 }} .topbar {{ display:flex;justify-content:space-between;align-items:end;gap:16px;margin-bottom:18px }}
+    h1,h2 {{ margin:0 }} .topbar {{ display:flex;justify-content:space-between;align-items:end;gap:16px;margin-bottom:18px }} .sync-control {{ display:flex;align-items:center;gap:8px }} .sync-control button {{ border:0;border-radius:6px;background:var(--accent);color:white;padding:8px 10px;font:inherit;font-weight:800;cursor:pointer }} .sync-control button:disabled {{ opacity:.6;cursor:wait }} [data-sync-status] {{ color:var(--muted);font-size:.78rem }} [data-sync-status][data-state="error"] {{ color:var(--loss) }} [data-sync-status][data-state="warning"] {{ color:var(--warn) }}
     .subtitle,small {{ display:block;color:var(--muted);font-size:.78rem;margin-top:4px }}
     .tabs {{ display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:18px }}
     .tabs button {{ border:0;border-bottom:3px solid transparent;background:transparent;padding:10px 14px;font:inherit;font-weight:750;color:var(--muted);cursor:pointer }}
@@ -9168,7 +9680,7 @@ def render_other_trades_dashboard_html(
   </style>
 </head>
 <body><main>
-  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX, XSP and RUT families · generated {generated_at}</div></div></div>
+  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX, XSP and RUT families · generated {generated_at}</div></div><div class="sync-control"><button type="button" data-sync-journal>Sync journal</button><span data-sync-status aria-live="polite">Checking sync service…</span></div></div>
   <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="year" aria-selected="false">Close-month view</button><button data-tab="performance" aria-selected="false">Performance</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
   <section data-panel="calendar">
     <div class="summary">
@@ -9208,7 +9720,11 @@ def render_other_trades_dashboard_html(
     if(requestedStrategy&&[...strategy.options].some(option=>option.value===requestedStrategy))strategy.value=requestedStrategy;
     selectTab(params.get('view')||'calendar',false);
     apply(false);
-    window.setTimeout(()=>window.location.reload(),{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS * 1000});
+    const token=document.documentElement.dataset.uploadToken||'',syncButton=document.querySelector('[data-sync-journal]'),syncStatus=document.querySelector('[data-sync-status]');let syncTimer=null;
+    const renderSync=(result)=>{{const state=result.state||'error';syncStatus.dataset.state=state;syncStatus.textContent=result.message||'Sync status unavailable.';syncButton.disabled=!result.available||state==='running';if(state==='running'){{clearTimeout(syncTimer);syncTimer=setTimeout(refreshSync,1000);return;}}let reload=false;try{{reload=sessionStorage.getItem('other-dashboard-sync-pending')==='1';sessionStorage.removeItem('other-dashboard-sync-pending')}}catch(error){{}}if(reload&&(state==='success'||state==='warning'))window.location.reload();}};
+    const refreshSync=async()=>{{if(!token||token.startsWith('__')){{renderSync({{available:false,state:'unavailable',message:'Open the served dashboard to sync.'}});return;}}try{{const response=await fetch('/api/sync-journal/status',{{headers:{{'X-Dashboard-Token':token}},cache:'no-store'}}),result=await response.json();if(!response.ok)throw new Error(result.error||'Sync status unavailable.');renderSync(result)}}catch(error){{renderSync({{available:false,state:'error',message:error.message||'Sync service unavailable.'}})}}}};
+    syncButton.addEventListener('click',async()=>{{syncButton.disabled=true;syncStatus.dataset.state='running';syncStatus.textContent='Starting journal sync…';try{{const response=await fetch('/api/sync-journal',{{method:'POST',headers:{{'X-Dashboard-Token':token}}}}),result=await response.json();if(!response.ok&&response.status!==409)throw new Error(result.error||result.message||'Sync could not start.');try{{sessionStorage.setItem('other-dashboard-sync-pending','1')}}catch(error){{}}renderSync(result)}}catch(error){{renderSync({{available:true,state:'error',message:error.message||'Sync could not start.'}})}}}});
+    refreshSync();window.setTimeout(()=>window.location.reload(),{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS * 1000});
   }})();</script>
 </main></body></html>"""
 
@@ -9260,14 +9776,18 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
             )
             return month_output.read_text(encoding="utf-8")
 
+        sync_dashboard = None
+        if bool(getattr(args, "dashboard_sync_enabled", False)):
+            sync_args = argparse.Namespace(**vars(args))
+            sync_args.other_dashboard_output = str(output)
+            sync_dashboard = lambda: run_dashboard_sync(sync_args)
+
         try:
-            server = create_dashboard_server(
-                output,
-                Path(getattr(args, "screenshot_dir", DEFAULT_OTHER_TRADES_SCREENSHOT_DIR)),
-                port,
-                render_requested_month,
-                host,
-            )
+            server_args = (output, Path(getattr(args, "screenshot_dir", DEFAULT_OTHER_TRADES_SCREENSHOT_DIR)), port, render_requested_month)
+            server_kwargs: dict[str, Any] = {"host": host}
+            if sync_dashboard is not None:
+                server_kwargs["sync_dashboard"] = sync_dashboard
+            server = create_dashboard_server(*server_args, **server_kwargs)
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 message = (
@@ -9425,6 +9945,35 @@ def resolve_dashboard_host(requested_host: str) -> tuple[str, str]:
     return "127.0.0.1", "Tailscale address unavailable; using localhost only."
 
 
+@contextlib.contextmanager
+def dashboard_sync_lock() -> Any:
+    """Coordinate served-dashboard syncs without locking legacy repo-local data."""
+    if PRIVATE_DATA_ROOT.resolve() == PROJECT_ROOT.resolve():
+        yield True
+        return
+    PRIVATE_DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    lock_path = PRIVATE_DATA_ROOT / DASHBOARD_SYNC_LOCK_FILENAME
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def run_dashboard_sync(args: argparse.Namespace) -> DashboardSyncResult:
+    """Run one dashboard sync, returning a browser-safe outcome."""
+    with dashboard_sync_lock() as acquired:
+        if not acquired:
+            return DashboardSyncResult("error", "Another dashboard sync is already running.")
+        outcome = asyncio.run(sync_journal(args))
+        return DashboardSyncResult(outcome.status, outcome.message)
+
+
 def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
     try:
         output = write_zero_dte_dashboard(args)
@@ -9449,21 +9998,13 @@ def show_zero_dte_dashboard(args: argparse.Namespace) -> None:
         if bool(getattr(args, "dashboard_sync_enabled", False)):
             sync_args = argparse.Namespace(**vars(args))
 
-            def run_dashboard_sync() -> DashboardSyncResult:
-                outcome = asyncio.run(sync_journal(sync_args))
-                return DashboardSyncResult(outcome.status, outcome.message)
-
-            sync_dashboard = run_dashboard_sync
+            sync_dashboard = lambda: run_dashboard_sync(sync_args)
 
         try:
-            server = create_dashboard_server(
-                path,
-                screenshot_dir,
-                port,
-                render_requested_month,
-                host,
-                sync_dashboard,
-            )
+            server_kwargs: dict[str, Any] = {"host": host}
+            if sync_dashboard is not None:
+                server_kwargs["sync_dashboard"] = sync_dashboard
+            server = create_dashboard_server(path, screenshot_dir, port, render_requested_month, **server_kwargs)
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 message = (
@@ -11483,6 +12024,12 @@ More detail:
     )
     other_quick_dashboard_p.add_argument("--no-serve", dest="serve", action="store_false", help="Write the dashboard without starting the dashboard server.")
     other_quick_dashboard_p.add_argument("--no-open", dest="open", action="store_false", help="Do not open the browser automatically.")
+    other_quick_dashboard_p.add_argument(
+        "--no-initial-sync",
+        dest="initial_sync",
+        action="store_false",
+        help="Start from the local journal without contacting tastytrade; use the dashboard Sync journal button.",
+    )
     other_quick_dashboard_p.set_defaults(
         quote_timeout=6,
         debug=False,
@@ -11499,6 +12046,8 @@ More detail:
         screenshot_dir=str(DEFAULT_OTHER_TRADES_SCREENSHOT_DIR),
         serve=True,
         open=True,
+        initial_sync=True,
+        dashboard_sync_enabled=True,
     )
 
     other_dashboard_p = sub.add_parser(
@@ -11586,7 +12135,8 @@ async def dispatch_command(args: argparse.Namespace) -> None:
         show_zero_dte_dashboard(args)
     elif args.command in {"other-dashboard", "other"}:
         args.other_dashboard_output = args.output
-        await sync_journal(args)
+        if bool(getattr(args, "initial_sync", True)):
+            await sync_journal(args)
         show_other_trades_dashboard(args)
     elif args.command == "history-import":
         await history_import(args)

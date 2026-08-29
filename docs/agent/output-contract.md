@@ -57,6 +57,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` prints non-index history imported/skipped counts when `--other-history-backfill-days` is enabled and reports the all-other-trades dashboard update status when configured.
 - `dashboard` prints the normal journal-sync result before starting the local dashboard server; it does not silently skip the tastytrade refresh.
 - `dashboard --no-initial-sync` deliberately skips only the startup sync. Its served page exposes a `Sync journal` button with background progress and a concise final result; overlapping sync requests are refused.
+- `other-dashboard --no-initial-sync` likewise skips only its startup sync. Its served page exposes the same token-protected background sync lifecycle and reloads the current month, view, symbol, and strategy query state after success or a recoverable warning; fatal errors leave the current page intact.
 - `spx-0dte-add` confirms the generated/used trade ID, SPX strategy, strikes, opened date, and realised P/L or `UNKNOWN`.
 - `history-journal-repair-preview` uses a compact default table; selecting one `--suggestion-id` shows full evidence, legs, reason, next step, and current apply eligibility.
 - `history-journal-apply` labels dry-run, confirmed, and refused outcomes explicitly. Dry runs confirm that no journal rows or trade events changed; confirmed applies report one journal row changed and zero trade events changed.
@@ -65,6 +66,7 @@ Do not describe planned or desired behavior as current behavior.
 - The default index dashboard includes only clean two-leg `put-credit-spread` and `call-credit-spread` journal rows for `SPX`/`SPXW` and `RUT`/`RUTW`; complex structures such as iron flies are excluded.
 - The index dashboard has `All qualifying`, `SPX`, and `RUT` browser filters. Selecting one recalculates the visible daily, weekly, and monthly P/L and trade counts, and the selection persists across the dashboard's automatic refresh.
 - The index dashboard compares the selected month with all tracked qualifying trades for win rate, average P/L, average winner/loser, profit factor, return on max risk, maximum drawdown, and maximum losing streak. These metrics use dashboard realised P/L, exclude unknown-P/L rows from calculations, show known/total coverage, and recalculate with the index filter.
+- Its separate `All-time analysis` view keeps the monthly calendar unchanged and expands the full tracked dataset with expectancy, payoff and recovery ratios, median/best/worst trades, streaks, average trade return on risk with coverage, trading-day consistency, cumulative and monthly P/L charts, monthly history, and index/strategy/weekday breakdowns. The global index filter recalculates the complete view.
 - The dashboard's `Trade details` tab shows matched entry and exit legs, broker order numbers, strategy-level entry credit and exit cost, gross transaction P/L, commissions/fees, net transaction P/L, dashboard-basis P/L, dashboard P/L, and a MATCH/CHECK status.
 - Clicking a matched calendar trade or `View card` opens a focused trade card with the index, date, credit collected, cost to close, trade result, and attached screenshot. Screenshot attachment is available when the dashboard runs with `--serve`.
 - A served trade card refreshes its saved screenshot state each time it opens, rather than relying on the HTML state present when the server started.
@@ -83,6 +85,7 @@ Do not describe planned or desired behavior as current behavior.
 - The all-other-trades 30-second refresh reloads the browser's current URL, so Calendar, 12-month, and Trade History tab selections persist across refreshes.
 - Trade History writes its symbol and strategy selections into the current URL and restores them on load, so both filters persist across the 30-second refresh.
 - The all-other-trades summary reports `Exact Duplicates Excluded`. Duplicate display rows require an exact account/structure/close-time/realised-P/L signature; the richer history-backed row is retained for calendar and history totals.
+- All-other-trades history uses semantic result labels: active lifecycle rows show `OPEN` with `N/A` return/capture and `Not realised`; closed rows without a matched close show `UNRECONCILED`; debit capture is `N/A`; undefined-risk short structures show `UNDEFINED` risk and `N/A` return. `UNKNOWN` is reserved for missing evidence that should be available.
 
 ## Do Not
 

@@ -182,12 +182,15 @@ For a dashboard that starts automatically at macOS login and needs no terminal:
 ./scripts/install_dashboard_service.sh
 ```
 
-The installed service starts quietly from the local journal and keeps port
-`8765` available. Open `http://127.0.0.1:8765/` on this Mac, or
-`http://<this-mac-lan-or-tailscale-address>:8765/` from another trusted LAN or
-Tailnet device. Press **Sync journal** in the dashboard to contact tastytrade,
-update the journal and transaction cache, rebuild the page, and reload the
-current view. A failed sync leaves the previous dashboard available.
+The installer creates two services: the index dashboard on port `8765` and the
+all-other-trades dashboard on port `8766`. Both start quietly from the local
+journal. Open `http://127.0.0.1:8765/` or `http://127.0.0.1:8766/` on this Mac,
+or use this Mac's LAN/Tailnet address from a trusted device. Each served page
+has **Sync journal**; it rebuilds the current dashboard in the background and
+reloads the current month, view, and filters after success. A failed sync keeps
+the previous page available. Use `--other-port PORT` to change port `8766`, or
+`--dry-run` to validate both rendered services without changing files or
+launchctl state.
 
 The persistent service listens on all Mac network interfaces by default. This
 allows both LAN and Tailnet access, but it also means anyone who can reach that
@@ -200,6 +203,8 @@ Maintenance commands:
 ```bash
 launchctl kickstart -k gui/$(id -u)/local.tasty-options-checklist.dashboard
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.tasty-options-checklist.dashboard.plist
+launchctl kickstart -k gui/$(id -u)/local.tasty-options-checklist.other-dashboard
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.tasty-options-checklist.other-dashboard.plist
 ```
 
 `other-dashboard` syncs first, backfills up to one year of safely matched
