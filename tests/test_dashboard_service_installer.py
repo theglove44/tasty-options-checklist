@@ -84,3 +84,45 @@ def test_dashboard_service_installer_dry_run_is_non_mutating_and_validates_ports
     assert equal.returncode == 2
     assert invalid.returncode == 2
     assert not home.exists()
+
+
+LINUX_INSTALLER = PROJECT_ROOT / "scripts" / "install_dashboard_service_linux.sh"
+LINUX_UNITS = {
+    "tasty-options-checklist-dashboard.service": ("dashboard", "__DASHBOARD_PORT__"),
+    "tasty-options-checklist-other-dashboard.service": ("other-dashboard", "__OTHER_DASHBOARD_PORT__"),
+}
+
+
+def test_dashboard_systemd_units_run_each_dashboard_with_restart_and_data_access():
+    for name, (command, port_placeholder) in LINUX_UNITS.items():
+        unit = (PROJECT_ROOT / "config" / name).read_text()
+        exec_line = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+        assert f"tasty_checklist.py {command} --no-open --no-initial-sync" in exec_line
+        assert exec_line.endswith(f"--host __DASHBOARD_HOST__ --port {port_placeholder}")
+        assert "WorkingDirectory=__PROJECT_DIR__" in unit
+        assert "Restart=always" in unit
+        assert "ReadWritePaths=__PROJECT_DIR__ __DATA_DIR__" in unit
+        assert "WantedBy=default.target" in unit
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="installer targets Linux systemd user services")
+def test_linux_dashboard_installer_dry_run_renders_units_without_changes(tmp_path):
+    home = tmp_path / "home"
+    env = {**os.environ, "HOME": str(home)}
+    port, other_port = free_local_ports(2)
+    result = subprocess.run(
+        [str(LINUX_INSTALLER), "--dry-run", "--port", port, "--other-port", other_port],
+        cwd=PROJECT_ROOT, env=env, text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "both units rendered" in result.stdout
+    assert "__" not in result.stdout
+    assert f"--port {port}" in result.stdout and f"--port {other_port}" in result.stdout
+    assert not home.exists()
+
+    equal = subprocess.run(
+        [str(LINUX_INSTALLER), "--dry-run", "--port", port, "--other-port", port],
+        cwd=PROJECT_ROOT, env=env, text=True, capture_output=True, check=False,
+    )
+    assert equal.returncode == 2
+    assert not home.exists()

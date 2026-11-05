@@ -1,0 +1,24 @@
+[Unit]
+Description=tasty-options-checklist index dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__PROJECT_DIR__
+ExecStart=__PROJECT_DIR__/.venv/bin/python __PROJECT_DIR__/tasty_checklist.py dashboard --no-open --no-initial-sync --host __DASHBOARD_HOST__ --port __DASHBOARD_PORT__
+Restart=always
+RestartSec=10
+
+# Read-only system and home, except the code folder and the private data folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=__PROJECT_DIR__ __DATA_DIR__
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

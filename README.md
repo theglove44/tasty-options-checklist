@@ -203,6 +203,15 @@ the previous page available. Use `--other-port PORT` to change port `8766`, or
 `--dry-run` to validate both rendered services without changing files or
 launchctl state.
 
+On Linux (the always-on `mini-ubuntu` host), use the systemd equivalent. It takes
+the same options and gives the services write access to the `TOC_PRIVATE_DATA_ROOT`
+folder named in `.env`:
+
+```bash
+./scripts/install_dashboard_service_linux.sh
+journalctl --user -u tasty-options-checklist-dashboard -u tasty-options-checklist-other-dashboard
+```
+
 The persistent service listens on all Mac network interfaces by default. This
 allows both LAN and Tailnet access. Every dashboard server also refuses
 connections unless they come from this Mac, a private LAN address (`10.x`,
@@ -300,6 +309,7 @@ Only `--confirm` can create a guarded high-confidence journal candidate.
 | Show stats | `.venv/bin/python tasty_checklist.py stats` |
 | Open index dashboard | `.venv/bin/python tasty_checklist.py dashboard` |
 | Install persistent dashboard | `./scripts/install_dashboard_service.sh` |
+| Install persistent dashboard (Linux) | `./scripts/install_dashboard_service_linux.sh` |
 | Open non-index dashboard | `.venv/bin/python tasty_checklist.py other-dashboard` |
 
 ## Safety Notes
