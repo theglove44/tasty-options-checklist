@@ -144,6 +144,17 @@ setup is or is not actionable.
 Use this when you want to see grouped strategies, live P/L context, portfolio
 risk, threatened strikes, expiry risk, and profit-taking alerts.
 
+For continuous Telegram alerts during market hours, run the streaming monitor
+(on the Linux host it runs as the `toc-alert-stream` user service):
+
+```bash
+.venv/bin/python tasty_checklist.py alert-stream --strategy-refresh-interval 60
+```
+
+Every refresh interval it re-reads open positions from the broker. If a
+position was opened, closed, or resized, it reconnects to stream the new set,
+so it never alerts on a position you already closed.
+
 ### Keep The Journal Current
 
 ```bash

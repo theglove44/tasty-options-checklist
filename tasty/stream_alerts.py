@@ -78,6 +78,12 @@ DEFAULT_CONSECUTIVE_TICKS = 3
 RECONNECT_BASE_DELAY = 1.0
 RECONNECT_MAX_DELAY = 60.0
 
+# Interval (seconds) between strategy re-fetches.  If open positions change
+# (newly opened or fully closed), the streamer reconnects to pick up the
+# updated set.  Prevents stale alerts on positions already closed at the
+# broker.
+DEFAULT_STRATEGY_REFRESH_INTERVAL = 60.0
+
 # Default US equity options market hours (Eastern Time).
 DEFAULT_MARKET_OPEN = "09:30"
 DEFAULT_MARKET_CLOSE = "16:15"
@@ -417,6 +423,71 @@ def evaluate_strategies(
     return rows
 
 
+def _strategy_key(strategy: OpenStrategy) -> str:
+    """Stable identity key for a strategy, used for change detection.
+
+    Includes every leg and its size, so two same-expiry spreads on one
+    underlying, or a partial close, still count as a change.
+    """
+    legs = ",".join(sorted(f"{leg.symbol.strip()}x{leg.quantity}" for leg in strategy.legs))
+    return f"{strategy.underlying}::{strategy.strategy}::{strategy.expiration}::{strategy.quantity}::{legs}"
+
+
+def _strategy_keys(strategies: list[OpenStrategy]) -> tuple[str, ...]:
+    # Sorted tuple rather than a set, so duplicate strategies still count.
+    return tuple(sorted(_strategy_key(s) for s in strategies))
+
+
+# ── strategy refresh ─────────────────────────────────────────────────────────
+
+
+async def _refresh_strategies(
+    session: Any,
+    settings: Settings,
+    account_number: str | None,
+    initial_keys: tuple[str, ...],
+    shutdown: asyncio.Event,
+    reconnect: asyncio.Event,
+    refresh_interval: float = DEFAULT_STRATEGY_REFRESH_INTERVAL,
+) -> None:
+    """Periodically re-fetch open strategies and signal *reconnect* on change.
+
+    Runs as a background task alongside the consumer and evaluator.  When the
+    set of open strategies differs from *initial_keys* (including the case
+    where all positions have been closed), sets *reconnect* so the outer
+    streaming loop tears down the DXLink connection and re-fetches without
+    back-off.
+    """
+    while not shutdown.is_set() and not reconnect.is_set():
+        try:
+            await asyncio.wait_for(
+                _wait_shutdown_or_timeout(shutdown, refresh_interval),
+                timeout=refresh_interval + 5.0,
+            )
+        except asyncio.TimeoutError:
+            pass
+        if shutdown.is_set() or reconnect.is_set():
+            break
+
+        try:
+            new_strategies, _new_symbols = await fetch_open_strategies(
+                session, settings, account_number,
+            )
+        except Exception as exc:
+            logger.warning("Strategy refresh fetch failed: %s", exc)
+            continue
+
+        new_keys = _strategy_keys(new_strategies)
+        if new_keys != initial_keys:
+            logger.info(
+                "Strategies changed (%d → %d); triggering reconnect.",
+                len(initial_keys),
+                len(new_keys),
+            )
+            reconnect.set()
+            break
+
+
 # ── main streaming loop ──────────────────────────────────────────────────────
 
 
@@ -604,6 +675,7 @@ async def _stream_alerts(
     close_time_str: str = DEFAULT_MARKET_CLOSE,
     tz_name: str = DEFAULT_MARKET_TZ,
     required_consecutive_ticks: int = DEFAULT_CONSECUTIVE_TICKS,
+    strategy_refresh_interval: float = DEFAULT_STRATEGY_REFRESH_INTERVAL,
 ) -> None:
     """Full streaming lifecycle: connect, subscribe, evaluate, reconnect.
 
@@ -615,6 +687,8 @@ async def _stream_alerts(
     exits immediately.
     """
     shutdown = asyncio.Event()
+    # Set by the strategy refresher when open positions change.
+    reconnect = asyncio.Event()
 
     def _handle_signal() -> None:
         logger.info("Shutdown signal received; stopping streamer.")
@@ -675,6 +749,7 @@ async def _stream_alerts(
                 )
                 await streamer.subscribe(Quote, streamer_symbols, refresh_interval=0.5)
 
+                initial_keys = _strategy_keys(strategies)
                 consumer = asyncio.create_task(
                     _consume_quotes(streamer, cache, shutdown)
                 )
@@ -694,12 +769,23 @@ async def _stream_alerts(
                         required_consecutive_ticks=required_consecutive_ticks,
                     )
                 )
+                refresher = asyncio.create_task(
+                    _refresh_strategies(
+                        session,
+                        settings,
+                        account_number,
+                        initial_keys,
+                        shutdown,
+                        reconnect,
+                        refresh_interval=strategy_refresh_interval,
+                    )
+                )
 
                 try:
-                    # Wait for shutdown or for either task to fail.
+                    # Wait for shutdown, reconnect, or any task failure.
                     done, _ = await asyncio.wait(
-                        [consumer, evaluator],
-                        return_when=asyncio.FIRST_EXCEPTION,
+                        [consumer, evaluator, refresher],
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                     # Propagate any exception from finished tasks.
                     for task in done:
@@ -710,10 +796,20 @@ async def _stream_alerts(
                 finally:
                     consumer.cancel()
                     evaluator.cancel()
+                    refresher.cancel()
                     with suppress(asyncio.CancelledError):
-                        await asyncio.gather(consumer, evaluator, return_exceptions=True)
+                        await asyncio.gather(
+                            consumer, evaluator, refresher, return_exceptions=True
+                        )
 
             # ── Post-stream handling ───────────────────────────────────────
+            if reconnect.is_set():
+                # Position change detected by the refresh task — skip back-off
+                # and re-enter the outer loop immediately to re-fetch.
+                logger.info("Reconnecting to pick up position changes.")
+                reconnect.clear()
+                continue
+
             if shutdown.is_set():
                 # Could be external signal (SIGINT/SIGTERM) or market close
                 # (evaluator saw close_time pass).  Distinguish:
@@ -773,6 +869,7 @@ async def run_stream_alert_monitor(
     market_close_time: str = DEFAULT_MARKET_CLOSE,
     timezone: str = DEFAULT_MARKET_TZ,
     required_consecutive_ticks: int | None = None,
+    strategy_refresh_interval: float = DEFAULT_STRATEGY_REFRESH_INTERVAL,
 ) -> None:
     """Entry point: load config, authenticate, and start the streaming alert loop.
 
@@ -787,6 +884,9 @@ async def run_stream_alert_monitor(
         required_consecutive_ticks: Number of consecutive evaluation ticks a
             profit/loss threshold must hold before an alert fires.  Defaults to
             the ``TELEGRAM_ALERT_CONSECUTIVE_TICKS`` env var or 3.
+        strategy_refresh_interval: Seconds between strategy re-fetches.
+            When positions change the streamer reconnects cleanly (no back-off).
+            Default: 60.
     """
     if required_consecutive_ticks is None:
         try:
@@ -831,6 +931,7 @@ async def run_stream_alert_monitor(
         close_time_str=market_close_time,
         tz_name=timezone,
         required_consecutive_ticks=required_consecutive_ticks,
+        strategy_refresh_interval=strategy_refresh_interval,
     )
     logger.info("Stream alert monitor stopped cleanly.")
 
@@ -871,6 +972,12 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--strategy-refresh-interval",
+        type=float,
+        default=DEFAULT_STRATEGY_REFRESH_INTERVAL,
+        help=f"Seconds between open-position re-fetches (default: {DEFAULT_STRATEGY_REFRESH_INTERVAL}).",
+    )
+    parser.add_argument(
         "--market-open-time",
         default=DEFAULT_MARKET_OPEN,
         help=f"Market open HH:MM in --timezone (default: {DEFAULT_MARKET_OPEN}).",
@@ -898,6 +1005,7 @@ def main() -> None:
                 market_close_time=args.market_close_time,
                 timezone=args.timezone,
                 required_consecutive_ticks=args.consecutive_ticks,
+                strategy_refresh_interval=args.strategy_refresh_interval,
             )
         )
     except KeyboardInterrupt:

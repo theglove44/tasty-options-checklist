@@ -12050,6 +12050,12 @@ More detail:
         default="America/New_York",
         help="IANA timezone for market hours (default: America/New_York).",
     )
+    alert_stream_p.add_argument(
+        "--strategy-refresh-interval",
+        type=float,
+        default=60.0,
+        help="Seconds between open-position re-fetches (default: 60). When positions change (opened/closed) the streamer reconnects cleanly.",
+    )
 
     sync_p = sub.add_parser("sync-journal", help="Sync account activity into the local journal.")
     sync_p.add_argument("--account")
@@ -12449,6 +12455,7 @@ async def dispatch_command(args: argparse.Namespace) -> None:
             market_open_time=args.market_open_time,
             market_close_time=args.market_close_time,
             timezone=args.timezone,
+            strategy_refresh_interval=getattr(args, "strategy_refresh_interval", 60.0),
         )
     elif args.command == "sync-journal":
         await sync_journal(args)

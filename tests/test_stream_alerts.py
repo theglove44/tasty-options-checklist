@@ -816,3 +816,127 @@ async def test_wait_until_market_open_respects_shutdown(monkeypatch):
     # Should return promptly when shutdown is set.
     await _wait_until_market_open(shutdown)
     assert shutdown.is_set()
+
+
+# ── strategy refresh / reconnect on position change ──────────────────────────
+
+
+def _spread(short_strike: float, long_strike: float, quantity: int = 1):
+    return _model_from_dict(
+        _make_strategy(
+            quantity=quantity,
+            legs=[
+                _make_leg(symbol=f"SPX  250117P{short_strike:g}", strike=short_strike, quantity=-quantity),
+                _make_leg(symbol=f"SPX  250117P{long_strike:g}", strike=long_strike, quantity=quantity),
+            ],
+        )
+    )
+
+
+def test_strategy_keys_tell_apart_same_expiry_spreads():
+    from tasty.stream_alerts import _strategy_keys
+
+    first = _spread(6000, 5900)
+    second = _spread(5800, 5700)
+    assert _strategy_keys([first]) != _strategy_keys([second])
+    assert _strategy_keys([first]) != _strategy_keys([first, second])
+    assert _strategy_keys([first]) != _strategy_keys([_spread(6000, 5900, quantity=2)])
+    assert _strategy_keys([first, second]) == _strategy_keys([second, first])
+
+
+@pytest.mark.asyncio
+async def test_refresh_strategies_signals_reconnect_when_positions_change():
+    from tasty.stream_alerts import _refresh_strategies, _strategy_keys
+
+    shutdown, reconnect = asyncio.Event(), asyncio.Event()
+    fetch = AsyncMock(return_value=([], []))
+    with patch("tasty.stream_alerts.fetch_open_strategies", fetch):
+        await asyncio.wait_for(
+            _refresh_strategies(
+                MagicMock(), MagicMock(), None, _strategy_keys([_spread(6000, 5900)]),
+                shutdown, reconnect, refresh_interval=0.01,
+            ),
+            timeout=2,
+        )
+    assert reconnect.is_set()
+
+
+@pytest.mark.asyncio
+async def test_refresh_strategies_ignores_unchanged_positions_and_fetch_errors():
+    from tasty.stream_alerts import _refresh_strategies, _strategy_keys
+
+    strategy = _spread(6000, 5900)
+    shutdown, reconnect = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def fake_fetch(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("broker timeout")
+        if calls >= 3:
+            shutdown.set()
+        return [strategy], []
+
+    with patch("tasty.stream_alerts.fetch_open_strategies", fake_fetch):
+        await asyncio.wait_for(
+            _refresh_strategies(
+                MagicMock(), MagicMock(), None, _strategy_keys([strategy]),
+                shutdown, reconnect, refresh_interval=0.01,
+            ),
+            timeout=2,
+        )
+    assert calls >= 3
+    assert not reconnect.is_set()
+
+
+@pytest.mark.asyncio
+async def test_stream_alerts_reconnects_on_position_change_without_error(caplog):
+    from tasty.stream_alerts import _stream_alerts
+
+    first, second = _spread(6000, 5900), _spread(5800, 5700)
+    fetch_calls = 0
+    evaluated: list[int] = []
+
+    async def fake_fetch(*_args):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        current = [first] if fetch_calls == 1 else [first, second]
+        return current, [".SPXW2517P6000"]
+
+    async def fake_consume(_streamer, _cache, shutdown):
+        await shutdown.wait()
+
+    async def fake_evaluate(strategies, _cache, shutdown, *_args, **_kwargs):
+        evaluated.append(len(strategies))
+        if len(evaluated) == 2:
+            shutdown.set()
+            return
+        await shutdown.wait()
+
+    streamer = MagicMock()
+    streamer.subscribe = AsyncMock()
+    streamer_cm = MagicMock()
+    streamer_cm.__aenter__ = AsyncMock(return_value=streamer)
+    streamer_cm.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch("tasty.stream_alerts.make_session", return_value=MagicMock()),
+        patch("tasty.stream_alerts.fetch_open_strategies", fake_fetch),
+        patch("tasty.stream_alerts.DXLinkStreamer", return_value=streamer_cm),
+        patch("tasty.stream_alerts._consume_quotes", fake_consume),
+        patch("tasty.stream_alerts._evaluation_loop", fake_evaluate),
+        caplog.at_level("INFO", logger="stream_alerts"),
+    ):
+        await asyncio.wait_for(
+            _stream_alerts(
+                MagicMock(), None, 0.01, MagicMock(),
+                market_hours_only=False, strategy_refresh_interval=0.01,
+            ),
+            timeout=5,
+        )
+
+    assert evaluated == [1, 2]
+    assert "Reconnecting to pick up position changes." in caplog.text
+    assert "Streamer error" not in caplog.text
+    assert "reconnecting in" not in caplog.text
