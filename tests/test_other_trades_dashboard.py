@@ -64,6 +64,19 @@ def history_record(symbol: str, action: str, price: float, timestamp: str, order
     }
 
 
+def symbol_history_record(
+    underlying: str,
+    symbol: str,
+    action: str,
+    price: float,
+    timestamp: str,
+    order_id: str,
+) -> dict:
+    record = history_record(symbol, action, price, timestamp, order_id)
+    record["raw"]["underlying-symbol"] = underlying
+    return record
+
+
 def test_other_dashboard_excludes_all_requested_index_families():
     rows = other_trades_rows([trade("SPY"), trade("SPX"), trade("SPXW"), trade("XSP"), trade("RUTW")])
 
@@ -335,6 +348,117 @@ def test_other_history_backfill_combines_split_order_iron_condor_lifecycle():
     assert result.closed_at == "2026-06-26T15:58:42+00:00"
     assert "open-call+open-put" in result.notes
     assert "close-call+close-put" in result.notes
+
+
+def test_other_history_backfill_keeps_rolled_iron_condor_as_one_lifecycle():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "NFLX", symbol, action, price, timestamp, order
+    )
+    records = [
+        record("NFLX  260918C00081000", "Sell to Open", 1.45, "2026-08-04T14:35:33+00:00", "open"),
+        record("NFLX  260918C00084000", "Buy to Open", 0.94, "2026-08-04T14:35:33+00:00", "open"),
+        record("NFLX  260918P00063000", "Buy to Open", 0.47, "2026-08-04T14:35:33+00:00", "open"),
+        record("NFLX  260918P00066000", "Sell to Open", 0.89, "2026-08-04T14:35:33+00:00", "open"),
+        record("NFLX  260918C00081000", "Buy to Close", 2.81, "2026-08-19T14:09:12+00:00", "roll-call"),
+        record("NFLX  260918C00084000", "Sell to Close", 1.68, "2026-08-19T14:09:12+00:00", "roll-call"),
+        record("NFLX  260918C00085000", "Sell to Open", 1.41, "2026-08-19T14:09:12+00:00", "roll-call"),
+        record("NFLX  260918C00088000", "Buy to Open", 0.79, "2026-08-19T14:09:12+00:00", "roll-call"),
+        record("NFLX  260918P00063000", "Sell to Close", 0.07, "2026-08-19T14:10:00+00:00", "roll-put"),
+        record("NFLX  260918P00066000", "Buy to Close", 0.11, "2026-08-19T14:10:00+00:00", "roll-put"),
+        record("NFLX  260918P00073000", "Buy to Open", 0.56, "2026-08-19T14:10:00+00:00", "roll-put"),
+        record("NFLX  260918P00076000", "Sell to Open", 1.20, "2026-08-19T14:10:00+00:00", "roll-put"),
+        record("NFLX  260918C00085000", "Buy to Close", 0.94, "2026-08-28T13:54:22+00:00", "close"),
+        record("NFLX  260918C00088000", "Sell to Close", 0.44, "2026-08-28T13:54:22+00:00", "close"),
+        record("NFLX  260918P00073000", "Sell to Close", 0.22, "2026-08-28T13:54:22+00:00", "close"),
+        record("NFLX  260918P00076000", "Buy to Close", 0.56, "2026-08-28T13:54:22+00:00", "close"),
+    ]
+
+    imported, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(imported) == 1
+    lifecycle = imported[0]
+    assert lifecycle.opened_at == "2026-08-04T14:35:33+00:00"
+    assert lifecycle.closed_at == "2026-08-28T13:54:22+00:00"
+    assert lifecycle.strategy_type == "iron-condor"
+    assert lifecycle.realised_pnl == 18.0
+    assert "[MULTI-ORDER-LIFECYCLE]" in lifecycle.tags
+
+    original_component = replace(
+        lifecycle,
+        trade_id="old-original",
+        opened_at="2026-08-19",
+        closed_at="2026-08-19T14:10:00+00:00",
+        realised_pnl=-24.0,
+        tags="",
+        notes="",
+        legs_json=checklist_module.legs_payload(checklist_module.parse_journal_legs(lifecycle)[:4]),
+    )
+    replacement_component = replace(
+        lifecycle,
+        trade_id="old-replacement",
+        opened_at="2026-08-22",
+        realised_pnl=42.0,
+        tags="",
+        notes="",
+        legs_json=checklist_module.legs_payload(checklist_module.parse_journal_legs(lifecycle)[4:]),
+    )
+    assert other_trades_rows([original_component, replacement_component, lifecycle]) == [lifecycle]
+
+    mismatched_component = replace(original_component, realised_pnl=-25.0)
+    unverified_rows = other_trades_rows([mismatched_component, replacement_component, lifecycle])
+    assert {row.trade_id for row in unverified_rows} == {"old-original", "old-replacement"}
+
+
+def test_other_history_backfill_keeps_cross_expiration_calendar_as_one_lifecycle():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "EBAY", symbol, action, price, timestamp, order
+    )
+    records = [
+        record("EBAY  260918P00105000", "Sell to Open", 3.37, "2026-08-10T14:58:10+00:00", "open"),
+        record("EBAY  261016P00105000", "Buy to Open", 4.68, "2026-08-10T14:58:10+00:00", "open"),
+        record("EBAY  260918P00105000", "Buy to Close", 2.39, "2026-09-01T15:27:25+00:00", "close"),
+        record("EBAY  261016P00105000", "Sell to Close", 3.83, "2026-09-01T15:27:25+00:00", "close"),
+    ]
+
+    imported, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(imported) == 1
+    lifecycle = imported[0]
+    assert lifecycle.strategy_type == "put-calendar"
+    assert lifecycle.strikes == "105P 18 Sep → 16 Oct"
+    assert lifecycle.entry_debit == 1.31
+    assert lifecycle.max_risk == 131.0
+    assert lifecycle.realised_pnl == 13.0
+    assert lifecycle.closed_at == "2026-09-01T15:27:25+00:00"
+
+    first_leg, second_leg = checklist_module.parse_journal_legs(lifecycle)
+    components = [
+        replace(
+            lifecycle,
+            trade_id="old-short",
+            opened_at="2026-08-29",
+            strategy_type="short-put",
+            strikes="105P",
+            realised_pnl=98.0,
+            tags="",
+            notes="",
+            legs_json=checklist_module.legs_payload([first_leg]),
+        ),
+        replace(
+            lifecycle,
+            trade_id="old-long",
+            opened_at="2026-08-29",
+            strategy_type="long-put",
+            strikes="105P",
+            realised_pnl=-85.0,
+            tags="",
+            notes="",
+            legs_json=checklist_module.legs_payload([second_leg]),
+        ),
+    ]
+    assert other_trades_rows([*components, lifecycle]) == [lifecycle]
 
 
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):

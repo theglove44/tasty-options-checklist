@@ -172,6 +172,8 @@ OTHER_TRADES_HISTORY_STRATEGIES = {
     "short-strangle",
 }
 OTHER_HISTORY_SPLIT_ORDER_MAX_SECONDS = 60
+OTHER_HISTORY_LIFECYCLE_TAG = "[MULTI-ORDER-LIFECYCLE]"
+OTHER_HISTORY_COMPONENT_TIMES_NOTE = "lifecycle component close times:"
 CONTRACT_MULTIPLIER = 100
 AUTO_WIDTHS = [1.0, 2.0, 3.0, 5.0]
 AUTO_WIDTH_BLOCK_REASON = "NO TRADE: smallest available spread still exceeds risk limit."
@@ -5722,6 +5724,248 @@ def history_order_groups(records: list[dict[str, Any]], actions: set[str]) -> li
     return sorted(groups, key=lambda group: (group.executed_at or datetime.min.replace(tzinfo=timezone.utc), group.order_id))
 
 
+def history_fill_contract_key(fill: ClosingFill) -> tuple[str, date, str, float]:
+    return (
+        fill.underlying.upper(),
+        fill.expiration,
+        fill.option_type.lower(),
+        round(float(fill.strike), 3),
+    )
+
+
+def history_fill_position_delta(fill: ClosingFill) -> int:
+    action = normalize_order_action(fill.action)
+    return abs(fill.quantity) if action in {"buy to open", "buy to close"} else -abs(fill.quantity)
+
+
+def history_fill_cashflow(fill: ClosingFill) -> float:
+    sign = 1 if normalize_order_action(fill.action).startswith("sell to") else -1
+    return round(sign * abs(fill.quantity) * fill.price * CONTRACT_MULTIPLIER, 2)
+
+
+def history_group_closes_active_legs(
+    active: dict[tuple[str, date, str, float], int],
+    group: HistoryOrderFills,
+) -> bool:
+    closing_fills = [
+        fill
+        for fill in group.fills
+        if normalize_order_action(fill.action) in {"sell to close", "buy to close"}
+    ]
+    if not closing_fills:
+        return False
+    remaining = dict(active)
+    for fill in closing_fills:
+        key = history_fill_contract_key(fill)
+        current = remaining.get(key, 0)
+        delta = history_fill_position_delta(fill)
+        if current == 0 or current * delta >= 0 or abs(delta) > abs(current):
+            return False
+        remaining[key] = current + delta
+    return True
+
+
+def apply_history_group_to_positions(
+    active: dict[tuple[str, date, str, float], int],
+    group: HistoryOrderFills,
+) -> None:
+    for fill in group.fills:
+        key = history_fill_contract_key(fill)
+        active[key] = active.get(key, 0) + history_fill_position_delta(fill)
+        if active[key] == 0:
+            del active[key]
+
+
+def history_calendar_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
+    legs = [position_leg_from_open_history_fill(fill) for fill in group.fills]
+    if len(legs) != 2:
+        return None
+    first, second = legs
+    if (
+        first.underlying.upper() != second.underlying.upper()
+        or first.option_type != second.option_type
+        or abs(first.strike - second.strike) >= 0.001
+        or first.expiration == second.expiration
+        or first.quantity != -second.quantity
+    ):
+        return None
+    net_credit = strategy_net_credit(legs)
+    quantity = abs(first.quantity)
+    option_type = first.option_type
+    return OpenStrategy(
+        strategy=f"{option_type}-calendar",
+        underlying=first.underlying.upper(),
+        expiration=max(first.expiration, second.expiration),
+        quantity=quantity,
+        legs=legs,
+        max_loss=round(-net_credit, 2) if net_credit < 0 else None,
+        net_credit=net_credit,
+        opening_side="DEBIT" if net_credit < 0 else "CREDIT" if net_credit > 0 else "UNKNOWN",
+        created_at=group.executed_at,
+    )
+
+
+def history_initial_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
+    strategy = history_strategy_from_open_group(group)
+    if strategy is not None and strategy.strategy in OTHER_TRADES_HISTORY_STRATEGIES:
+        return strategy
+    return history_calendar_strategy(group)
+
+
+def history_close_time_key(value: datetime | str | None) -> str | None:
+    parsed = value if isinstance(value, datetime) else parse_opened_at(value or "")
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def history_lifecycle_all_open_legs(groups: list[HistoryOrderFills]) -> list[PositionLeg]:
+    representatives: dict[tuple[str, date, str, float, int], PositionLeg] = {}
+    for group in groups:
+        for fill in group.fills:
+            if normalize_order_action(fill.action) not in {"sell to open", "buy to open"}:
+                continue
+            leg = position_leg_from_open_history_fill(fill)
+            key = (*history_fill_contract_key(fill), 1 if leg.quantity > 0 else -1)
+            representatives.setdefault(key, leg)
+    return list(representatives.values())
+
+
+def history_lifecycle_strikes(strategy: OpenStrategy) -> str:
+    if not strategy.strategy.endswith("-calendar"):
+        return strategy_strikes(strategy)
+    legs = sorted(strategy.legs, key=lambda leg: leg.expiration)
+    option_code = legs[0].option_type[:1].upper()
+    expirations = " → ".join(leg.expiration.strftime("%d %b") for leg in legs)
+    return f"{legs[0].strike:g}{option_code} {expirations}"
+
+
+def journal_trade_from_other_multi_order_history(
+    strategy: OpenStrategy,
+    source_account: str | None,
+    groups: list[HistoryOrderFills],
+) -> JournalTrade:
+    opened_at = groups[0].executed_at
+    if opened_at is None:
+        raise ValueError("history lifecycle has no opening timestamp")
+    close_times = [
+        history_close_time_key(group.executed_at)
+        for group in groups[1:]
+        if any(normalize_order_action(fill.action) in {"sell to close", "buy to close"} for fill in group.fills)
+    ]
+    close_times = [value for value in close_times if value is not None]
+    if not close_times:
+        raise ValueError("history lifecycle has no closing timestamp")
+    closed_at = close_times[-1]
+    initial_cashflow = round(sum(history_fill_cashflow(fill) for fill in groups[0].fills), 2)
+    lifecycle_cashflow = round(sum(history_fill_cashflow(fill) for group in groups for fill in group.fills), 2)
+    later_cashflow = round(lifecycle_cashflow - initial_cashflow, 2)
+    contracts = max(abs(strategy.quantity), 1)
+    entry_credit = round(initial_cashflow / (contracts * CONTRACT_MULTIPLIER), 4) if initial_cashflow > 0 else None
+    entry_debit = round(-initial_cashflow / (contracts * CONTRACT_MULTIPLIER), 4) if initial_cashflow < 0 else None
+    max_risk = (
+        strategy.max_loss
+        if strategy.strategy.endswith("-calendar")
+        else strategy_width_risk(strategy, max(initial_cashflow, 0.0))
+    )
+    all_open_legs = history_lifecycle_all_open_legs(groups)
+    order_ids = "+".join(group.order_id for group in groups)
+    raw_id = "|".join(
+        [source_account or "default", "other-multi-order-history", order_ids, strategy.underlying]
+    )
+    notes = (
+        f"{strategy.underlying} history lifecycle; orders {order_ids}; "
+        f"{OTHER_HISTORY_COMPONENT_TIMES_NOTE} {','.join(close_times)}"
+    )
+    return JournalTrade(
+        trade_id=re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw_id)[:160],
+        opened_at=opened_at.isoformat(timespec="seconds"),
+        closed_at=closed_at,
+        symbol=strategy.underlying,
+        strategy_type=strategy.strategy,
+        expiration=strategy.expiration.isoformat(),
+        dte_at_entry=max((strategy.expiration - opened_at.date()).days, 0),
+        quantity=strategy.quantity,
+        strikes=history_lifecycle_strikes(strategy),
+        entry_credit=entry_credit,
+        entry_debit=entry_debit,
+        exit_credit=round(later_cashflow / (contracts * CONTRACT_MULTIPLIER), 4) if later_cashflow > 0 else None,
+        exit_debit=round(-later_cashflow / (contracts * CONTRACT_MULTIPLIER), 4) if later_cashflow < 0 else None,
+        net_opening_cashflow=initial_cashflow,
+        net_closing_cashflow=later_cashflow,
+        max_risk=max_risk,
+        max_profit=strategy.max_profit,
+        realised_pnl=lifecycle_cashflow,
+        realised_pnl_source="FILL_RECONCILED",
+        pnl_pct_of_max=round(lifecycle_cashflow / max_risk, 4) if max_risk not in {None, 0} else None,
+        winner=lifecycle_cashflow > 0,
+        status="CLOSED",
+        opening_side=strategy.opening_side,
+        premium_capture=(round(lifecycle_cashflow / initial_cashflow, 4) if initial_cashflow > 0 else None),
+        notes=notes,
+        tags=f"[OTHER-TRADES] [HISTORY-BACKFILL] {OTHER_HISTORY_LIFECYCLE_TAG}",
+        source_account=source_account,
+        legs_json=legs_payload(all_open_legs),
+    )
+
+
+def other_multi_order_history_lifecycles(
+    records: list[dict[str, Any]],
+    source_account: str | None,
+) -> tuple[list[JournalTrade], set[str]]:
+    all_actions = {"sell to open", "buy to open", "sell to close", "buy to close"}
+    groups = history_order_groups(records, all_actions)
+    opening_groups = [
+        group
+        for group in groups
+        if group.fills
+        and len({fill.underlying.upper() for fill in group.fills}) == 1
+        and not {fill.underlying.upper() for fill in group.fills}.intersection(OTHER_TRADES_EXCLUDED_ROOTS)
+        and all(normalize_order_action(fill.action) in {"sell to open", "buy to open"} for fill in group.fills)
+    ]
+    consumed: set[str] = set()
+    lifecycles: list[JournalTrade] = []
+    for opening_group in opening_groups:
+        if opening_group.order_id in consumed or opening_group.executed_at is None:
+            continue
+        strategy = history_initial_strategy(opening_group)
+        if strategy is None:
+            continue
+        active: dict[tuple[str, date, str, float], int] = {}
+        apply_history_group_to_positions(active, opening_group)
+        matched_groups = [opening_group]
+        has_roll = False
+        for group in groups:
+            if (
+                group.order_id == opening_group.order_id
+                or group.order_id in consumed
+                or group.executed_at is None
+                or group.executed_at < opening_group.executed_at
+                or not group.fills
+                or group.fills[0].underlying.upper() != strategy.underlying.upper()
+                or not history_group_closes_active_legs(active, group)
+            ):
+                continue
+            has_roll = has_roll or any(
+                normalize_order_action(fill.action) in {"sell to open", "buy to open"}
+                for fill in group.fills
+            )
+            apply_history_group_to_positions(active, group)
+            matched_groups.append(group)
+            if not active:
+                break
+        multi_expiration = len({leg.expiration for leg in strategy.legs}) > 1
+        if active or (not has_roll and not multi_expiration):
+            continue
+        lifecycles.append(
+            journal_trade_from_other_multi_order_history(strategy, source_account, matched_groups)
+        )
+        consumed.update(group.order_id for group in matched_groups)
+    return lifecycles, consumed
+
+
 def index_zero_dte_open_group(group: HistoryOrderFills) -> bool:
     if not group.fills or group.executed_at is None:
         return False
@@ -6418,18 +6662,27 @@ def other_history_trades_from_records(
     source_account: str | None,
     existing: list[JournalTrade],
 ) -> tuple[list[JournalTrade], int]:
+    lifecycle_trades, consumed_order_ids = other_multi_order_history_lifecycles(records, source_account)
     raw_open_groups = [
         group
         for group in history_order_groups(records, {"sell to open", "buy to open"})
-        if other_trade_history_open_group(group)
+        if other_trade_history_open_group(group) and group.order_id not in consumed_order_ids
     ]
     open_groups = combine_split_iron_condor_open_groups(raw_open_groups)
-    close_groups = history_order_groups(records, {"sell to close", "buy to close"})
+    close_groups = [
+        group
+        for group in history_order_groups(records, {"sell to close", "buy to close"})
+        if group.order_id not in consumed_order_ids
+    ]
     settlements = history_settlement_records(records)
     used_close_order_ids: set[str] = set()
     used_settlement_ids: set[str] = set()
-    trades: list[JournalTrade] = []
-    skipped = 0
+    trades: list[JournalTrade] = [
+        trade
+        for trade in lifecycle_trades
+        if not equivalent_history_trade_exists(trade, existing)
+    ]
+    skipped = len(lifecycle_trades) - len(trades)
     for group in open_groups:
         opened_at = group.executed_at
         if opened_at is None:
@@ -9408,6 +9661,53 @@ def deduplicate_closed_other_trades(trades: list[JournalTrade]) -> list[JournalT
     return selected
 
 
+def lifecycle_component_close_times(trade: JournalTrade) -> set[str]:
+    if OTHER_HISTORY_LIFECYCLE_TAG not in trade.tags:
+        return set()
+    marker = re.search(
+        rf"{re.escape(OTHER_HISTORY_COMPONENT_TIMES_NOTE)}\s*([^;]+)",
+        trade.notes,
+    )
+    return {value for value in marker.group(1).split(",") if value} if marker else set()
+
+
+def journal_leg_contract_keys(trade: JournalTrade) -> set[tuple[str, date, str, float]]:
+    return {
+        (leg.underlying.upper(), leg.expiration, leg.option_type.lower(), round(float(leg.strike), 3))
+        for leg in parse_journal_legs(trade)
+    }
+
+
+def is_replaced_lifecycle_component(trade: JournalTrade, lifecycle: JournalTrade) -> bool:
+    if trade.trade_id == lifecycle.trade_id or trade.symbol.upper() != lifecycle.symbol.upper():
+        return False
+    if trade.source_account != lifecycle.source_account or trade.status not in {"CLOSED", "EXPIRED"}:
+        return False
+    closed_at = history_close_time_key(trade.closed_at)
+    if closed_at not in lifecycle_component_close_times(lifecycle):
+        return False
+    trade_legs = journal_leg_contract_keys(trade)
+    lifecycle_legs = journal_leg_contract_keys(lifecycle)
+    return bool(trade_legs) and trade_legs.issubset(lifecycle_legs)
+
+
+def verified_lifecycle_components(
+    lifecycle: JournalTrade,
+    trades: list[JournalTrade],
+) -> list[JournalTrade]:
+    components = [
+        trade
+        for trade in trades
+        if is_replaced_lifecycle_component(trade, lifecycle)
+    ]
+    if len(components) < 2 or lifecycle.realised_pnl is None:
+        return []
+    if any(trade.realised_pnl is None for trade in components):
+        return []
+    component_pnl = round(sum(float(trade.realised_pnl) for trade in components), 2)
+    return components if component_pnl == round(float(lifecycle.realised_pnl), 2) else []
+
+
 def other_trades_rows(trades: list[JournalTrade], account: str | None = None) -> list[JournalTrade]:
     rows = [
         trade
@@ -9416,6 +9716,29 @@ def other_trades_rows(trades: list[JournalTrade], account: str | None = None) ->
         and (account is None or trade.source_account == account)
     ]
     rows = deduplicate_closed_other_trades(rows)
+    lifecycle_components = {
+        lifecycle.trade_id: verified_lifecycle_components(lifecycle, rows)
+        for lifecycle in rows
+        if OTHER_HISTORY_LIFECYCLE_TAG in lifecycle.tags
+    }
+    verified_lifecycle_ids = {
+        trade_id for trade_id, components in lifecycle_components.items() if components
+    }
+    replaced_component_ids = {
+        component.trade_id
+        for trade_id, components in lifecycle_components.items()
+        if trade_id in verified_lifecycle_ids
+        for component in components
+    }
+    rows = [
+        trade
+        for trade in rows
+        if trade.trade_id not in replaced_component_ids
+        and (
+            OTHER_HISTORY_LIFECYCLE_TAG not in trade.tags
+            or trade.trade_id in verified_lifecycle_ids
+        )
+    ]
     return sorted(rows, key=lambda trade: (trade.opened_at, trade.trade_id))
 
 
