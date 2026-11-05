@@ -193,8 +193,11 @@ the previous page available. Use `--other-port PORT` to change port `8766`, or
 launchctl state.
 
 The persistent service listens on all Mac network interfaces by default. This
-allows both LAN and Tailnet access, but it also means anyone who can reach that
-port can view the local dashboard and press its sync button. Use
+allows both LAN and Tailnet access. Every dashboard server also refuses
+connections unless they come from this Mac, a private LAN address (`10.x`,
+`172.16-31.x`, `192.168.x`) or a Tailscale address (`100.64.0.0/10`), so a
+public address is dropped even if a router forwards the port. Anyone on the
+LAN or Tailnet can still view the dashboard and press its sync button. Use
 `./scripts/install_dashboard_service.sh --host tailscale` to bind only to the
 active Tailscale address, or `--host 127.0.0.1` for this Mac only.
 

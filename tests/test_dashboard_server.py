@@ -10,6 +10,7 @@ from tasty.dashboard_server import (
     DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER,
     DashboardSyncController,
     DashboardSyncResult,
+    client_address_allowed,
     create_dashboard_server,
 )
 
@@ -240,3 +241,18 @@ def test_dashboard_sync_controller_reports_callback_failure():
     assert result["state"] == "error"
     assert result["message"] == "Journal sync failed: RuntimeError. The previous dashboard is still available."
     assert "private broker detail" not in result["message"]
+
+
+def test_dashboard_server_accepts_only_local_lan_and_tailnet_clients(tmp_path):
+    allowed = ["127.0.0.1", "10.0.0.58", "172.16.4.2", "192.168.1.20", "100.99.188.80", "::1", "fd7a:115c:a1e0::1"]
+    refused = ["82.71.1.223", "8.8.8.8", "100.128.0.1", "2001:4860:4860::8888"]
+    assert all(client_address_allowed(address) for address in allowed)
+    assert not any(client_address_allowed(address) for address in refused)
+    assert not client_address_allowed("not-an-ip")
+
+    server = create_dashboard_server(tmp_path / "dashboard.html", tmp_path / "shots", port=0)
+    try:
+        assert server.verify_request(None, ("10.0.0.58", 50000))
+        assert not server.verify_request(None, ("82.71.1.223", 50000))
+    finally:
+        server.server_close()

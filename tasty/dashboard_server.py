@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import secrets
@@ -105,12 +106,34 @@ def screenshot_extension(payload: bytes) -> str | None:
     return None
 
 
+# Tailscale hands out addresses from these ranges; plain is_private does not cover them.
+TAILNET_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+
+
+def client_address_allowed(address: str) -> bool:
+    """Allow this machine, the home LAN, and Tailscale devices; refuse everything else."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_private or any(ip in network for network in TAILNET_NETWORKS)
+
+
 class DashboardServer(ThreadingHTTPServer):
     dashboard_path: Path
     screenshot_dir: Path
     upload_token: str
     render_month: Callable[[str], str] | None
     sync_controller: DashboardSyncController
+
+    def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
+        # Dropped before any response, so refused clients learn nothing about the dashboard.
+        return client_address_allowed(client_address[0])
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
