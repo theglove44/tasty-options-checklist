@@ -4,6 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 import plistlib
+import socket
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,11 +30,25 @@ def test_dashboard_service_plists_have_unique_labels_ports_and_lifecycle_setting
     assert index["StandardErrorPath"] != other["StandardErrorPath"]
 
 
+def free_local_ports(count: int) -> list[str]:
+    # Ask the OS for unused ports so the preflight check never trips on
+    # whatever else happens to be running on this machine.
+    sockets = [socket.socket() for _ in range(count)]
+    try:
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [str(sock.getsockname()[1]) for sock in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
 def test_dashboard_service_installer_dry_run_is_non_mutating_and_validates_ports(tmp_path):
     home = tmp_path / "home"
     env = {**os.environ, "HOME": str(home)}
+    port, other_port = free_local_ports(2)
     result = subprocess.run(
-        [str(INSTALLER), "--dry-run", "--host", "127.0.0.1", "--port", "18765", "--other-port", "18766"],
+        [str(INSTALLER), "--dry-run", "--host", "127.0.0.1", "--port", port, "--other-port", other_port],
         cwd=PROJECT_ROOT,
         env=env,
         text=True,
@@ -46,7 +61,7 @@ def test_dashboard_service_installer_dry_run_is_non_mutating_and_validates_ports
     assert not home.exists()
 
     equal = subprocess.run(
-        [str(INSTALLER), "--dry-run", "--port", "18765", "--other-port", "18765"],
+        [str(INSTALLER), "--dry-run", "--port", port, "--other-port", port],
         cwd=PROJECT_ROOT,
         env=env,
         text=True,
@@ -54,7 +69,7 @@ def test_dashboard_service_installer_dry_run_is_non_mutating_and_validates_ports
         check=False,
     )
     invalid = subprocess.run(
-        [str(INSTALLER), "--dry-run", "--port", "0", "--other-port", "18766"],
+        [str(INSTALLER), "--dry-run", "--port", "0", "--other-port", other_port],
         cwd=PROJECT_ROOT,
         env=env,
         text=True,
