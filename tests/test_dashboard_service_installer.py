@@ -5,6 +5,9 @@ import subprocess
 from pathlib import Path
 import plistlib
 import socket
+import sys
+
+import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +46,7 @@ def free_local_ports(count: int) -> list[str]:
             sock.close()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="installer targets macOS launchd and needs plutil")
 def test_dashboard_service_installer_dry_run_is_non_mutating_and_validates_ports(tmp_path):
     home = tmp_path / "home"
     env = {**os.environ, "HOME": str(home)}
