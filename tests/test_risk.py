@@ -4002,6 +4002,21 @@ def test_different_expiration_does_not_merge_as_adjustment(monkeypatch, tmp_path
     assert journal_db.get_trade(trade.trade_id, db_path).status == "CLOSED"
 
 
+def test_sync_journal_keeps_original_open_date_for_tracked_open_trade(monkeypatch, tmp_path):
+    db_path = tmp_path / "journal.sqlite3"
+    trade = journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8))
+    trade = replace(trade, opened_at="2026-05-08T14:30:00+00:00")
+    journal_db.upsert_trade(trade, db_path)
+    install_sync_journal_fakes(monkeypatch, [gm_iron_condor()], db_path, [])
+
+    asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False, debug_fills=False, debug_adjustments=False)))
+    row = journal_db.get_trade(trade.trade_id, db_path)
+
+    assert row.status == "OPEN"
+    assert row.opened_at == "2026-05-08T14:30:00+00:00"
+    assert row.dte_at_entry == trade.dte_at_entry
+
+
 def test_manual_adjustment_pnl_repair_updates_lifecycle_pnl(tmp_path, monkeypatch):
     db_path = tmp_path / "journal.sqlite3"
     trade = replace(journal_trade_from_strategy(gm_iron_condor(), "acct", date(2026, 5, 8)), status="ADJUSTED", tags="[ADJUSTMENT-PNL-UNKNOWN]")

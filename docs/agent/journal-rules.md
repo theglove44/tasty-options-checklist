@@ -65,6 +65,7 @@ Do not describe planned or desired behavior as current behavior.
 ## Confirmed Behavior
 
 - `sync-journal` upserts currently open grouped strategies, including credit spreads, iron condors, single-leg long/short options, and unknown/complex option groups.
+- `sync-journal` keeps the stored `opened_at` and `dte_at_entry` of an already-tracked open trade. New open trades are stamped with the sync date (first seen), not the broker fill time.
 - `sync-journal` keeps overlapping same-underlying/same-expiration adjusted structures in one lifecycle when retained legs connect the old and current structure.
 - Adjusted journal rows use status `ADJUSTED` and store `ROLL` or `ADJUSTMENT` rows in `trade_events`.
 - `sync-journal` repairs already-split lifecycles by linking `CLOSED` unknown rows to related same-symbol/same-expiration open rows with a `POSSIBLE_ADJUSTMENT` event and no invented P/L.

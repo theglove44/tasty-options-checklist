@@ -7208,8 +7208,13 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     debug_adjustment_blocks: list[str] = []
     existing_lifecycles = journal_db.open_trades(source_account, DB_PATH)
     adjustment_candidates: list[tuple[JournalTrade, OpenStrategy, str, str]] = []
+    tracked_by_id = {existing.trade_id: existing for existing in existing_lifecycles}
     for strategy in strategies:
         trade = journal_trade_from_strategy(strategy, source_account, today)
+        tracked = tracked_by_id.get(trade.trade_id)
+        if tracked and tracked.opened_at:
+            # A rebuilt open strategy is stamped with today's date; keep the first-seen open date instead.
+            trade = replace(trade, opened_at=tracked.opened_at, dte_at_entry=tracked.dte_at_entry)
         lifecycle = find_lifecycle_match(strategy, existing_lifecycles)
         if lifecycle and lifecycle.trade_id != trade.trade_id:
             classification, reason = adjustment_classification(lifecycle, strategy)
