@@ -6105,6 +6105,59 @@ def history_strategy_from_open_group(group: HistoryOrderFills) -> OpenStrategy |
     return history_butterfly_strategy(group) or (strategies[0] if len(strategies) == 1 else None)
 
 
+def combine_multi_order_butterfly_open_groups(
+    groups: list[HistoryOrderFills],
+    close_groups: list[HistoryOrderFills],
+) -> list[HistoryOrderFills]:
+    """Merge an opening order with one later opening order when together they form a butterfly.
+
+    Covers a butterfly built in stages, such as a credit spread later turned into a fly. The merge is
+    skipped if any of the first order's contracts were closed in between, because then they are
+    separate trades.
+    """
+    combined: list[HistoryOrderFills] = []
+    used: set[int] = set()
+    for index, group in enumerate(groups):
+        if index in used:
+            continue
+        if group.executed_at is None or history_butterfly_strategy(group) is not None:
+            combined.append(group)
+            continue
+        first_keys = {history_fill_contract_key(fill) for fill in group.fills}
+        matches: list[tuple[int, HistoryOrderFills]] = []
+        for candidate_index, candidate in enumerate(groups[index + 1 :], start=index + 1):
+            if candidate_index in used or candidate.executed_at is None or candidate.executed_at < group.executed_at:
+                continue
+            merged_group = HistoryOrderFills(
+                order_id=f"{group.order_id}+{candidate.order_id}",
+                executed_at=group.executed_at,
+                fills=(*group.fills, *candidate.fills),
+            )
+            if history_butterfly_strategy(merged_group) is None:
+                continue
+            closed_in_between = any(
+                close.executed_at is not None
+                and group.executed_at <= close.executed_at < candidate.executed_at
+                and any(history_fill_contract_key(fill) in first_keys for fill in close.fills)
+                for close in close_groups
+            )
+            if not closed_in_between:
+                matches.append((candidate_index, merged_group))
+        if len(matches) == 1:
+            candidate_index, merged_group = matches[0]
+            used.add(candidate_index)
+            combined.append(merged_group)
+        else:
+            combined.append(group)
+    return sorted(
+        combined,
+        key=lambda group: (
+            group.executed_at or datetime.min.replace(tzinfo=timezone.utc),
+            group.order_id,
+        ),
+    )
+
+
 def combine_split_iron_condor_open_groups(
     groups: list[HistoryOrderFills],
 ) -> list[HistoryOrderFills]:
@@ -6743,12 +6796,14 @@ def other_history_trades_from_records(
         for group in history_order_groups(records, {"sell to open", "buy to open"})
         if other_trade_history_open_group(group) and group.order_id not in consumed_order_ids
     ]
-    open_groups = combine_split_iron_condor_open_groups(raw_open_groups)
     close_groups = [
         group
         for group in history_order_groups(records, {"sell to close", "buy to close"})
         if group.order_id not in consumed_order_ids
     ]
+    open_groups = combine_multi_order_butterfly_open_groups(
+        combine_split_iron_condor_open_groups(raw_open_groups), close_groups
+    )
     settlements = history_settlement_records(records)
     used_close_order_ids: set[str] = set()
     used_settlement_ids: set[str] = set()

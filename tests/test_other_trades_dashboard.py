@@ -573,6 +573,96 @@ def test_other_history_backfill_imports_symmetric_long_call_butterfly():
     assert trades[0].realised_pnl == -160.0 + 150.0
 
 
+def staged_put_butterfly_records() -> list[dict]:
+    """A 100/95 put credit spread, later turned into a 105/100/95 put butterfly by a second order."""
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "QQQ", symbol, action, price, timestamp, order
+    )
+    return [
+        record("QQQ   260717P00100000", "Sell to Open", 2.00, "2026-07-01T14:00:00+00:00", "spread"),
+        record("QQQ   260717P00095000", "Buy to Open", 0.80, "2026-07-01T14:00:00+00:00", "spread"),
+        record("QQQ   260717P00105000", "Buy to Open", 4.00, "2026-07-03T15:00:00+00:00", "adjust"),
+        record("QQQ   260717P00100000", "Sell to Open", 1.70, "2026-07-03T15:00:00+00:00", "adjust"),
+    ]
+
+
+def test_other_history_backfill_joins_butterfly_built_over_two_orders():
+    record = lambda symbol, action, price: symbol_history_record(
+        "QQQ", symbol, action, price, "2026-07-10T16:00:00+00:00", "close"
+    )
+    records = [
+        *staged_put_butterfly_records(),
+        record("QQQ   260717P00105000", "Sell to Close", 5.10),
+        record("QQQ   260717P00100000", "Buy to Close", 1.20),
+        record("QQQ   260717P00100000", "Buy to Close", 1.20),
+        record("QQQ   260717P00095000", "Sell to Close", 0.10),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    butterfly = trades[0]
+    assert butterfly.strategy_type == "long-put-butterfly"
+    assert butterfly.strikes == "105/100/95P"
+    assert butterfly.opened_at == "2026-07-01T14:00:00+00:00"
+    assert "spread+adjust" in butterfly.notes
+    # Opening cash from both orders: +120 (spread credit) then -230 (adjustment debit).
+    assert butterfly.net_opening_cashflow == -110.0
+    assert butterfly.realised_pnl == -110.0 + (510.0 - 240.0 + 10.0)
+    assert butterfly.max_risk == 110.0
+    assert butterfly.max_profit == 390.0
+
+
+def test_other_history_backfill_closes_staged_butterfly_at_expiration():
+    expired = lambda symbol, record_id: {
+        "raw": {
+            "id": record_id,
+            "symbol": symbol,
+            "quantity": 2 if "00100000" in symbol else 1,
+            "value": 0.0,
+            "net-value": 0.0,
+            "executed-at": "2026-07-17T21:00:00+00:00",
+            "transaction-sub-type": "Expiration",
+            "description": f"Removal of {symbol} due to expiration",
+            "underlying-symbol": "QQQ",
+        }
+    }
+    records = [
+        *staged_put_butterfly_records(),
+        expired("QQQ   260717P00105000", "x105"),
+        expired("QQQ   260717P00100000", "x100"),
+        expired("QQQ   260717P00095000", "x95"),
+    ]
+
+    trades, _ = other_history_trades_from_records(records, "acct", [])
+
+    assert [trade.strategy_type for trade in trades] == ["long-put-butterfly"]
+    assert trades[0].realised_pnl == -110.0
+    assert trades[0].realised_pnl_source == "EXPIRED"
+
+
+def test_other_history_backfill_keeps_spreads_separate_when_first_closed_before_second_opened():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "QQQ", symbol, action, price, timestamp, order
+    )
+    records = [
+        *staged_put_butterfly_records()[:2],
+        record("QQQ   260717P00100000", "Buy to Close", 1.00, "2026-07-02T15:00:00+00:00", "early-close"),
+        record("QQQ   260717P00095000", "Sell to Close", 0.30, "2026-07-02T15:00:00+00:00", "early-close"),
+        *staged_put_butterfly_records()[2:],
+        record("QQQ   260717P00105000", "Sell to Close", 5.10, "2026-07-10T16:00:00+00:00", "close"),
+        record("QQQ   260717P00100000", "Buy to Close", 1.20, "2026-07-10T16:00:00+00:00", "close"),
+    ]
+
+    trades, _ = other_history_trades_from_records(records, "acct", [])
+
+    # The spread closed on its own, so it is not merged into a butterfly with the later order.
+    assert [(trade.strategy_type, trade.strikes, trade.realised_pnl) for trade in trades] == [
+        ("put-credit-spread", "100/95P", 50.0)
+    ]
+
+
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
     csv_path = tmp_path / "transactions.csv"
     csv_path.write_text(
