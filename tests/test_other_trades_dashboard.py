@@ -710,6 +710,58 @@ def test_other_history_backfill_treats_synced_unknown_complex_row_as_same_debit_
     assert skipped == 1
 
 
+def spx_record(symbol: str, action: str, price: float, timestamp: str, order: str) -> dict:
+    return symbol_history_record("SPX", symbol, action, price, timestamp, order)
+
+
+def spx_settlement(symbol: str, subtype: str, value: float, timestamp: str, record_id: str) -> dict:
+    return {
+        "raw": {
+            "id": record_id,
+            "symbol": symbol,
+            "quantity": 1,
+            "value": value,
+            "net-value": value - 5.0 if subtype.startswith("Cash") else value,
+            "executed-at": timestamp,
+            "transaction-sub-type": subtype,
+            "description": f"{subtype} of {symbol}",
+            "underlying-symbol": "SPX",
+        }
+    }
+
+
+def test_other_history_backfill_imports_multi_day_spx_spread_settled_in_cash():
+    records = [
+        spx_record("SPXW  260619P07400000", "Sell to Open", 6.00, "2026-06-12T14:30:00+00:00", "open"),
+        spx_record("SPXW  260619P07395000", "Buy to Open", 4.50, "2026-06-12T14:30:00+00:00", "open"),
+        spx_settlement("SPXW  260619P07400000", "Cash Settled Assignment", -300.0, "2026-06-19T21:00:00+00:00", "assigned"),
+        spx_settlement("SPXW  260619P07395000", "Expiration", 0.0, "2026-06-19T21:00:00+00:00", "expired"),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    spread = trades[0]
+    assert (spread.symbol, spread.strategy_type, spread.strikes, spread.dte_at_entry) == ("SPX", "put-credit-spread", "7400/7395P", 7)
+    assert spread.realised_pnl_source == "CASH_SETTLED"
+    assert spread.realised_pnl == 150.0 - 300.0
+    assert spread.max_risk == 350.0
+
+
+def test_other_history_backfill_leaves_same_day_spx_spreads_to_index_importer():
+    records = [
+        spx_record("SPXW  260612P07400000", "Sell to Open", 2.00, "2026-06-12T14:30:00+00:00", "open"),
+        spx_record("SPXW  260612P07395000", "Buy to Open", 1.00, "2026-06-12T14:30:00+00:00", "open"),
+        spx_record("SPXW  260612P07400000", "Buy to Close", 0.50, "2026-06-12T16:00:00+00:00", "close"),
+        spx_record("SPXW  260612P07395000", "Sell to Close", 0.20, "2026-06-12T16:00:00+00:00", "close"),
+    ]
+
+    trades, _ = other_history_trades_from_records(records, "acct", [])
+
+    assert trades == []
+
+
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
     csv_path = tmp_path / "transactions.csv"
     csv_path.write_text(

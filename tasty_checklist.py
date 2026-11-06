@@ -160,7 +160,8 @@ INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 DASHBOARD_SYNC_LOCK_FILENAME = "dashboard-journal-sync.lock"
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 OTHER_TRADES_DASHBOARD_TITLE = "All Other Trades"
-# Roots imported and shown by the SPX/RUT index importer and dashboard. XSP is imported as an other trade.
+# Index roots whose same-day two-leg spreads have their own importer and dashboard. Their multi-day trades,
+# and all XSP trades, are imported and shown with the other trades.
 OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "RUT", "RUTW"}
 OTHER_TRADES_HISTORY_STRATEGIES = {
     "put-credit-spread",
@@ -6043,7 +6044,7 @@ def other_multi_order_history_lifecycles(
         for group in groups
         if group.fills
         and len({fill.underlying.upper() for fill in group.fills}) == 1
-        and not {fill.underlying.upper() for fill in group.fills}.intersection(OTHER_TRADES_EXCLUDED_ROOTS)
+        and not index_zero_dte_open_group(group)
         and all(normalize_order_action(fill.action) in {"sell to open", "buy to open"} for fill in group.fills)
     ]
     consumed: set[str] = set()
@@ -6107,7 +6108,8 @@ def other_trade_history_open_group(group: HistoryOrderFills) -> bool:
     return (
         len(roots) == 1
         and len(expirations) == 1
-        and not roots.intersection(OTHER_TRADES_EXCLUDED_ROOTS)
+        # Same-day SPX/RUT orders belong to the index 0DTE importer; multi-day SPX/RUT trades are imported here.
+        and not index_zero_dte_open_group(group)
         and all(
             normalize_order_action(fill.action) in {"sell to open", "buy to open"}
             for fill in group.fills
@@ -6972,7 +6974,7 @@ def import_other_history_trades_csv(
 ) -> tuple[int, int, int]:
     if not path.exists():
         raise ValueError(f"transactions CSV not found: {path}")
-    records = stock_option_history_records_from_csv(path, OTHER_TRADES_EXCLUDED_ROOTS)
+    records = stock_option_history_records_from_csv(path)
     existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
     trades, skipped = other_history_trades_from_records(records, source_account, existing)
     imported = sum(1 for trade in trades if journal_db.upsert_trade(trade, DB_PATH))
