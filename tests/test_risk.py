@@ -2650,7 +2650,7 @@ def test_zero_dte_dashboard_adds_matched_transaction_details_tab(tmp_path, monke
 def test_dashboard_transaction_details_tally_cash_settlement_on_broker_net_basis(tmp_path):
     transactions_csv = tmp_path / "cash-settlement.csv"
     write_sample_cash_settlement_csv(transactions_csv)
-    trade = sample_spx_0dte_trade("CASH", "2026-06-17", -390.0)
+    trade = sample_spx_0dte_trade("CASH", "2026-06-17", -380.0)
 
     details = dashboard_trade_details_from_csv(transactions_csv, [trade], date(2026, 6, 9))
 
@@ -2661,9 +2661,9 @@ def test_dashboard_transaction_details_tally_cash_settlement_on_broker_net_basis
     assert detail.gross_pnl == -380.0
     assert detail.transaction_costs == 13.44
     assert detail.net_pnl == -393.44
-    assert detail.dashboard_basis_pnl == -390.0
-    assert detail.dashboard_basis == "ENTRY_GROSS_PLUS_SETTLEMENT_NET"
-    assert detail.dashboard_pnl == -390.0
+    assert detail.dashboard_basis_pnl == -380.0
+    assert detail.dashboard_basis == "GROSS_FILLS"
+    assert detail.dashboard_pnl == -380.0
     assert detail.match_status == "MATCH"
     assert detail.exit_source == "CASH_SETTLEMENT"
 
@@ -2752,7 +2752,7 @@ def test_dashboard_transaction_details_match_api_cash_assignment_with_expired_lo
         sample_spx_0dte_trade(
             "RUT-CASH",
             "2026-06-22",
-            -290.0,
+            -285.0,
             symbol="RUT",
             strategy="call-credit-spread",
         ),
@@ -2773,8 +2773,8 @@ def test_dashboard_transaction_details_match_api_cash_assignment_with_expired_lo
     assert detail.entry_credit == 155.0
     assert detail.exit_cost == 440.0
     assert detail.gross_pnl == -285.0
-    assert detail.dashboard_basis_pnl == -290.0
-    assert detail.dashboard_pnl == -290.0
+    assert detail.dashboard_basis_pnl == -285.0
+    assert detail.dashboard_pnl == -285.0
     assert detail.match_status == "MATCH"
 
 
@@ -3755,6 +3755,23 @@ def test_index_0dte_history_backfill_reconstructs_cash_settled_spread():
     assert trade.max_risk == 65.0
     assert trade.realised_pnl_source == "CASH_SETTLED"
     assert trade.status == "CLOSED"
+
+
+def test_index_0dte_history_backfill_books_cash_settlement_before_fees():
+    records = [
+        spxw_history_record("SPXW  260617C07535000", "Sell to Open", 1, 43.75, "2026-06-17T14:49:30+00:00", "476800001", "SPX"),
+        spxw_history_record("SPXW  260617C07545000", "Buy to Open", 1, 34.40, "2026-06-17T14:49:30+00:00", "476800001", "SPX"),
+        spxw_settlement_record("SPXW  260617C07535000", "Cash Settled Assignment", 1, -5257.0, "2026-06-17T21:00:00Z", "settled-short", "SPX"),
+        spxw_settlement_record("SPXW  260617C07545000", "Cash Settled Exercise", 1, 4237.0, "2026-06-17T21:00:00Z", "settled-long", "SPX"),
+    ]
+    # Broker net-value includes the $5 settlement fee; the gross value does not.
+    records[2]["raw"]["value"] = -5252.0
+    records[3]["raw"]["value"] = 4242.0
+
+    trades, _ = index_0dte_history_trades_from_records(records, "acct", [])
+
+    assert trades[0].net_closing_cashflow == -1010.0
+    assert trades[0].realised_pnl == -75.0
 
 
 def test_index_0dte_history_backfill_reconstructs_expired_worthless_spread():

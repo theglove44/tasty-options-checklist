@@ -487,10 +487,8 @@ def dashboard_trade_details_from_legs(
         if closing_cashflow is None:
             dashboard_basis_pnl = None
             dashboard_basis = "UNRESOLVED"
-        elif exit_source == "CASH_SETTLEMENT":
-            dashboard_basis_pnl = round(lifecycle_opening_cashflow + sum(leg.total for leg in exit_legs), 2)
-            dashboard_basis = "ENTRY_GROSS_PLUS_SETTLEMENT_NET"
         else:
+            # Journal P/L is gross of fees for every exit, including cash settlements.
             dashboard_basis_pnl = gross_pnl
             dashboard_basis = "GROSS_FILLS"
         dashboard_pnl = journal_trade.realised_pnl

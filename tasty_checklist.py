@@ -5666,7 +5666,10 @@ def history_settlement_from_raw(payload: dict[str, Any]) -> HistorySettlement | 
         return None
     try:
         quantity = int(abs(float(raw_history_value(payload, "quantity"))))
-        raw_net_value = raw_history_value(payload, "net-value", "net_value")
+        # Journal P/L is gross of fees, so prefer the gross value; net-value includes the settlement fee.
+        raw_net_value = raw_history_value(payload, "value")
+        if raw_net_value is None:
+            raw_net_value = raw_history_value(payload, "net-value", "net_value")
         if raw_net_value is None and settlement_subtype != "expiration":
             return None
         net_value = round(float(raw_net_value or 0.0), 2)
