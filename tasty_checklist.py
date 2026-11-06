@@ -7721,14 +7721,27 @@ def is_index_zero_dte_dashboard_trade(trade: JournalTrade) -> bool:
     return isinstance(legs, list) and len(legs) == 2 and all(isinstance(leg, dict) for leg in legs)
 
 
+def is_index_zero_dte_dashboard_row(trade: JournalTrade) -> bool:
+    """True when the SPX/RUT 0DTE dashboard shows this trade."""
+    return (
+        trade.symbol.upper() in zero_dte_symbol_aliases("INDEX")
+        and calendar_trade_open_date(trade) is not None
+        and is_index_zero_dte_dashboard_trade(trade)
+    )
+
+
+def is_other_trades_dashboard_row(trade: JournalTrade) -> bool:
+    """Non-index trades, plus index trades the 0DTE dashboard does not show, so every trade appears once."""
+    return trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS or not is_index_zero_dte_dashboard_row(trade)
+
+
 def zero_dte_dashboard_trades(trades: list[JournalTrade], symbol: str = "INDEX") -> list[JournalTrade]:
     targets = zero_dte_symbol_aliases(symbol)
     rows = [
         trade
         for trade in trades
         if trade.symbol.upper() in targets
-        and calendar_trade_open_date(trade) is not None
-        and is_index_zero_dte_dashboard_trade(trade)
+        and is_index_zero_dte_dashboard_row(trade)
     ]
     return sorted(rows, key=zero_dte_performance_sort_key)
 
@@ -9720,7 +9733,7 @@ def other_trades_rows(trades: list[JournalTrade], account: str | None = None) ->
     rows = [
         trade
         for trade in trades
-        if trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS
+        if is_other_trades_dashboard_row(trade)
         and (account is None or trade.source_account == account)
     ]
     rows = deduplicate_closed_other_trades(rows)
@@ -9848,7 +9861,7 @@ def render_other_trades_performance_html(
     <div class="summary performance-summary"><div class="metric"><span>Lifetime Net</span><strong class="{pnl_class(summary.net_pnl)}">{html.escape(format_money(summary.net_pnl))}</strong><small>{summary.known_closed}/{summary.total_closed} known P/L</small></div><div class="metric"><span>{month_start.year} YTD Net</span><strong class="{pnl_class(ytd.net_pnl)}">{html.escape(format_money(ytd.net_pnl))}</strong><small>{ytd.known_closed}/{ytd.total_closed} known P/L</small></div><div class="metric"><span>Profit Factor</span><strong>{html.escape(format_profit_factor(summary.profit_factor))}</strong></div><div class="metric"><span>Max Drawdown / Losing Streak</span><strong>{html.escape(format_money(summary.max_drawdown))} / {summary.losing_streak}</strong></div></div>
     <div class="performance-grid"><div class="table-wrap"><h2>Realised by close month</h2><table><thead><tr><th>Close month</th><th>Known / closed</th><th>Net P/L</th><th>Win rate</th></tr></thead><tbody>{months}</tbody></table></div><div class="table-wrap"><h2>Cumulative realised P/L</h2><table><thead><tr><th>Close date</th><th>Symbol</th><th>P/L</th><th>Cumulative</th></tr></thead><tbody>{''.join(cumulative_rows) or '<tr><td colspan="4">No dated realised P/L.</td></tr>'}</tbody></table><small>{undated} known-P/L closed row(s) without a close date are lifetime-only.</small></div></div>
     <div class="performance-grid"><div class="table-wrap"><h2>Strategy performance</h2><table><thead><tr><th>Strategy</th><th>Known / closed</th><th>Net</th><th>Avg</th><th>Win rate</th><th>PF</th><th>Return / coverage</th><th>Open exposure</th></tr></thead><tbody>{render_performance_group_rows(group_performance(rows, 'strategy'))}</tbody></table></div><div class="table-wrap"><h2>Symbol performance</h2><table><thead><tr><th>Symbol</th><th>Known / closed</th><th>Net</th><th>Avg</th><th>Win rate</th><th>PF</th><th>Return / coverage</th><th>Open exposure</th></tr></thead><tbody>{render_performance_group_rows(group_performance(rows, 'symbol'))}</tbody></table></div></div>
-    <div class="projection"><h2>Account NLV + non-index journal P/L scenario</h2><p>{snapshot_text}. {projection_text}. This is a simple additive scenario, not a forecast; deposits and withdrawals do not affect the P/L trend.</p>{projection_values}</div>
+    <div class="projection"><h2>Account NLV + journal P/L scenario (excluding SPX/RUT 0DTE spreads)</h2><p>{snapshot_text}. {projection_text}. This is a simple additive scenario, not a forecast; deposits and withdrawals do not affect the P/L trend.</p>{projection_values}</div>
   </section>'''
 
 
@@ -9941,7 +9954,7 @@ def render_other_trades_dashboard_html(
     month_start: date,
     snapshot: AccountBalanceSnapshot | None = None,
 ) -> str:
-    eligible_count = sum(trade.symbol.upper() not in OTHER_TRADES_EXCLUDED_ROOTS for trade in trades)
+    eligible_count = sum(is_other_trades_dashboard_row(trade) for trade in trades)
     rows = other_trades_rows(trades)
     duplicate_count = eligible_count - len(rows)
     dashboard = build_other_trades_calendar(rows, month_start)
@@ -10019,7 +10032,7 @@ def render_other_trades_dashboard_html(
   </style>
 </head>
 <body><main>
-  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX, XSP and RUT families · generated {generated_at}</div></div><div class="sync-control"><button type="button" data-sync-journal>Sync journal</button><span data-sync-status aria-live="polite">Checking sync service…</span></div></div>
+  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX/RUT 0DTE spreads, which have their own dashboard · generated {generated_at}</div></div><div class="sync-control"><button type="button" data-sync-journal>Sync journal</button><span data-sync-status aria-live="polite">Checking sync service…</span></div></div>
   <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="year" aria-selected="false">Close-month view</button><button data-tab="performance" aria-selected="false">Performance</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
   <section data-panel="calendar">
     <div class="summary">

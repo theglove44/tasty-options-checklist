@@ -77,10 +77,33 @@ def symbol_history_record(
     return record
 
 
-def test_other_dashboard_excludes_all_requested_index_families():
-    rows = other_trades_rows([trade("SPY"), trade("SPX"), trade("SPXW"), trade("XSP"), trade("RUTW")])
+def zero_dte_index_spread(symbol: str, pnl: float = 125.0) -> JournalTrade:
+    """A same-day two-leg index spread, which belongs on the SPX/RUT 0DTE dashboard."""
+    return replace(
+        trade(symbol, pnl),
+        trade_id=f"zero-dte-{symbol}",
+        expiration="2026-06-03",
+        dte_at_entry=0,
+        legs_json='[{"strike": 500}, {"strike": 495}]',
+    )
 
-    assert [row.symbol for row in rows] == ["SPY"]
+
+def test_other_dashboard_excludes_only_trades_shown_on_index_zero_dte_dashboard():
+    rows = other_trades_rows(
+        [
+            trade("SPY"),
+            zero_dte_index_spread("SPX"),
+            zero_dte_index_spread("RUTW"),
+            zero_dte_index_spread("XSP"),
+            trade("SPXW"),
+            replace(zero_dte_index_spread("SPX"), trade_id="spx-iron-condor", strategy_type="iron-condor"),
+        ]
+    )
+
+    # XSP has no 0DTE dashboard, and multi-day or non-spread index trades are not on it either.
+    assert sorted(row.trade_id for row in rows) == sorted(
+        ["trade-SPY-2026-06-03T14:00:00+00:00", "zero-dte-XSP", "trade-SPXW-2026-06-03T14:00:00+00:00", "spx-iron-condor"]
+    )
 
 
 def test_other_dashboard_collapses_exact_close_duplicates_and_prefers_history_row():
@@ -134,7 +157,7 @@ def test_other_dashboard_annual_view_has_one_net_figure_per_month():
     trades = [
         trade("SPY", 125.0),
         trade("QQQ", -75.0, "2026-07-08T14:00:00+00:00"),
-        trade("SPX", 999.0),
+        zero_dte_index_spread("SPX", 999.0),
         trade("AAPL", None, "2026-07-09T14:00:00+00:00"),
     ]
 
@@ -169,12 +192,12 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     rendered = render_other_trades_dashboard_html([trade("SPY")], date(2026, 6, 1))
 
     assert "All Other Trades" in rendered
-    assert "SPX, XSP and RUT" in rendered
+    assert "except SPX/RUT 0DTE spreads" in rendered
     assert "Win Rate" in rendered
     assert "Avg Premium Capture" in rendered
     assert "Performance" in rendered
     assert "Realised by close month" in rendered
-    assert "Account NLV + non-index journal P/L scenario" in rendered
+    assert "Account NLV + journal P/L scenario (excluding SPX/RUT 0DTE spreads)" in rendered
     assert "No verified broker NLV snapshot" in rendered
     assert "SPY" in rendered
     assert "44 DTE" in rendered
