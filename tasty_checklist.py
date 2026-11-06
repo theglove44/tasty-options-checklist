@@ -171,6 +171,10 @@ OTHER_TRADES_HISTORY_STRATEGIES = {
     "short-call",
     "short-put",
     "short-strangle",
+    "long-call-butterfly",
+    "long-put-butterfly",
+    "call-broken-wing-butterfly",
+    "put-broken-wing-butterfly",
 }
 OTHER_HISTORY_SPLIT_ORDER_MAX_SECONDS = 60
 OTHER_HISTORY_LIFECYCLE_TAG = "[MULTI-ORDER-LIFECYCLE]"
@@ -5809,6 +5813,70 @@ def history_calendar_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
     )
 
 
+def merged_history_opening_legs(group: HistoryOrderFills) -> list[PositionLeg]:
+    """One leg per contract, summing split fills and using the quantity-weighted open price."""
+    merged: dict[tuple[str, date, str, float], tuple[PositionLeg, int, float]] = {}
+    for fill in group.fills:
+        leg = position_leg_from_open_history_fill(fill)
+        key = (leg.underlying.upper(), leg.expiration, leg.option_type, round(leg.strike, 3))
+        first, quantity, notional = merged.get(key, (leg, 0, 0.0))
+        merged[key] = (first, quantity + leg.quantity, notional + (leg.average_open_price or 0.0) * abs(leg.quantity))
+    legs = []
+    for first, quantity, notional in merged.values():
+        if quantity:
+            legs.append(first.model_copy(update={"quantity": quantity, "average_open_price": round(notional / abs(quantity), 4)}))
+    return legs
+
+
+def butterfly_expiry_pnl_range(legs: list[PositionLeg], net_credit: float) -> tuple[float, float]:
+    """Worst and best expiry P/L in dollars; a three-strike payoff is linear between strikes."""
+    strikes = sorted(leg.strike for leg in legs)
+    prices = [0.0, *strikes, strikes[-1] * 2]
+
+    def pnl_at(price: float) -> float:
+        intrinsic = sum(
+            leg.quantity
+            * (max(price - leg.strike, 0.0) if leg.option_type == "call" else max(leg.strike - price, 0.0))
+            for leg in legs
+        )
+        return intrinsic * CONTRACT_MULTIPLIER + net_credit
+
+    values = [pnl_at(price) for price in prices]
+    return min(values), max(values)
+
+
+def history_butterfly_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
+    """Classify a long call/put butterfly opened in one order, including broken-wing (uneven) butterflies."""
+    legs = sorted(merged_history_opening_legs(group), key=lambda leg: leg.strike)
+    if len(legs) != 3 or any(leg.average_open_price is None for leg in legs):
+        return None
+    if len({leg.underlying for leg in legs}) != 1 or len({leg.expiration for leg in legs}) != 1:
+        return None
+    option_types = {leg.option_type for leg in legs}
+    if len(option_types) != 1 or next(iter(option_types)) not in {"call", "put"}:
+        return None
+    lower, middle, upper = legs
+    quantity = lower.quantity
+    if quantity <= 0 or (middle.quantity, upper.quantity) != (-2 * quantity, quantity):
+        return None
+    net_credit = strategy_net_credit(legs)
+    worst, best = butterfly_expiry_pnl_range(legs, net_credit)
+    option_type = lower.option_type
+    symmetric = math.isclose(middle.strike - lower.strike, upper.strike - middle.strike)
+    return OpenStrategy(
+        strategy=f"long-{option_type}-butterfly" if symmetric else f"{option_type}-broken-wing-butterfly",
+        underlying=lower.underlying.upper(),
+        expiration=lower.expiration,
+        quantity=quantity,
+        legs=legs,
+        max_loss=round(max(-worst, 0.0), 2),
+        max_profit=round(max(best, 0.0), 2),
+        net_credit=net_credit,
+        opening_side="DEBIT" if net_credit < 0 else "CREDIT" if net_credit > 0 else "UNKNOWN",
+        created_at=group.executed_at,
+    )
+
+
 def history_initial_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
     strategy = history_strategy_from_open_group(group)
     if strategy is not None and strategy.strategy in OTHER_TRADES_HISTORY_STRATEGIES:
@@ -6032,7 +6100,9 @@ def history_strategy_from_open_group(group: HistoryOrderFills) -> OpenStrategy |
     strategies = group_open_strategies(
         [position_leg_from_open_history_fill(fill) for fill in group.fills]
     )
-    return strategies[0] if len(strategies) == 1 else None
+    if len(strategies) == 1 and strategies[0].strategy != "unknown-complex":
+        return strategies[0]
+    return history_butterfly_strategy(group) or (strategies[0] if len(strategies) == 1 else None)
 
 
 def combine_split_iron_condor_open_groups(
@@ -6536,7 +6606,8 @@ def journal_trade_from_other_history(
         realised_pnl_source=close.source,
         legs_json=journal_leg_payload(strategy),
         opening_side=strategy.opening_side,
-        max_profit=entry_credit_dollars,
+        # A butterfly's best case is its payoff peak, not the opening credit.
+        max_profit=strategy.max_profit if strategy.strategy.endswith("butterfly") else entry_credit_dollars,
         premium_capture=premium_capture_value,
     )
 

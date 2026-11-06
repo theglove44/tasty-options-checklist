@@ -520,6 +520,59 @@ def test_other_history_backfill_imports_cash_settled_xsp_spread_before_fees():
     assert trades[0].realised_pnl == -10.0
 
 
+def test_other_history_backfill_imports_broken_wing_butterfly_with_split_fills():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "SPY", symbol, action, price, timestamp, order
+    )
+    records = [
+        record("SPY   250605P00597000", "Buy to Open", 3.00, "2025-06-04T14:34:45+00:00", "open"),
+        # The two short middle contracts can fill separately within the same order.
+        record("SPY   250605P00596000", "Sell to Open", 2.60, "2025-06-04T14:34:45+00:00", "open"),
+        record("SPY   250605P00596000", "Sell to Open", 2.60, "2025-06-04T14:34:45+00:00", "open"),
+        record("SPY   250605P00593000", "Buy to Open", 1.81, "2025-06-04T14:34:45+00:00", "open"),
+        record("SPY   250605P00597000", "Sell to Close", 1.20, "2025-06-05T15:44:23+00:00", "close"),
+        record("SPY   250605P00596000", "Buy to Close", 0.80, "2025-06-05T15:44:23+00:00", "close"),
+        record("SPY   250605P00596000", "Buy to Close", 0.80, "2025-06-05T15:44:23+00:00", "close"),
+        record("SPY   250605P00593000", "Sell to Close", 0.10, "2025-06-05T15:44:23+00:00", "close"),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    butterfly = trades[0]
+    assert butterfly.strategy_type == "put-broken-wing-butterfly"
+    assert butterfly.strikes == "597/596/593P"
+    # Opened for a $39 credit: worst case below 593 is 2 x $100 - $39, best case at 596 is $100 + $39.
+    assert butterfly.net_opening_cashflow == 39.0
+    assert butterfly.max_risk == 161.0
+    assert butterfly.max_profit == 139.0
+    assert butterfly.realised_pnl == 39.0 + (120.0 - 160.0 + 10.0)
+
+
+def test_other_history_backfill_imports_symmetric_long_call_butterfly():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "AMD", symbol, action, price, timestamp, order
+    )
+    records = [
+        record("AMD   260805C00552500", "Buy to Open", 12.00, "2026-08-04T16:18:21+00:00", "open"),
+        record("AMD   260805C00562500", "Sell to Open", 6.50, "2026-08-04T16:18:21+00:00", "open"),
+        record("AMD   260805C00562500", "Sell to Open", 6.50, "2026-08-04T16:18:21+00:00", "open"),
+        record("AMD   260805C00572500", "Buy to Open", 2.60, "2026-08-04T16:18:21+00:00", "open"),
+        record("AMD   260805C00552500", "Sell to Close", 11.00, "2026-08-05T19:34:06+00:00", "close"),
+        record("AMD   260805C00562500", "Buy to Close", 5.00, "2026-08-05T19:34:06+00:00", "close"),
+        record("AMD   260805C00562500", "Buy to Close", 5.00, "2026-08-05T19:34:06+00:00", "close"),
+        record("AMD   260805C00572500", "Sell to Close", 0.50, "2026-08-05T19:34:06+00:00", "close"),
+    ]
+
+    trades, _ = other_history_trades_from_records(records, "acct", [])
+
+    assert [trade.strategy_type for trade in trades] == ["long-call-butterfly"]
+    assert trades[0].max_risk == 160.0
+    assert trades[0].max_profit == 840.0
+    assert trades[0].realised_pnl == -160.0 + 150.0
+
+
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
     csv_path = tmp_path / "transactions.csv"
     csv_path.write_text(
