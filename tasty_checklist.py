@@ -175,6 +175,8 @@ OTHER_TRADES_HISTORY_STRATEGIES = {
     "long-put-butterfly",
     "call-broken-wing-butterfly",
     "put-broken-wing-butterfly",
+    "call-debit-spread",
+    "put-debit-spread",
 }
 OTHER_HISTORY_SPLIT_ORDER_MAX_SECONDS = 60
 OTHER_HISTORY_LIFECYCLE_TAG = "[MULTI-ORDER-LIFECYCLE]"
@@ -5845,6 +5847,42 @@ def butterfly_expiry_pnl_range(legs: list[PositionLeg], net_credit: float) -> tu
     return min(values), max(values)
 
 
+def history_debit_spread_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
+    """Classify a call or put debit vertical opened in one order (long the more expensive strike)."""
+    legs = merged_history_opening_legs(group)
+    if len(legs) != 2 or any(leg.average_open_price is None for leg in legs):
+        return None
+    if len({leg.underlying for leg in legs}) != 1 or len({leg.expiration for leg in legs}) != 1:
+        return None
+    if len({leg.option_type for leg in legs}) != 1 or legs[0].option_type not in {"call", "put"}:
+        return None
+    long = next((leg for leg in legs if leg.quantity > 0), None)
+    short = next((leg for leg in legs if leg.quantity < 0), None)
+    if long is None or short is None or long.quantity != -short.quantity:
+        return None
+    option_type = long.option_type
+    if (option_type == "call" and not long.strike < short.strike) or (option_type == "put" and not long.strike > short.strike):
+        return None
+    net_credit = strategy_net_credit(legs)
+    if net_credit >= 0:
+        return None
+    quantity = long.quantity
+    debit = -net_credit
+    width_value = abs(long.strike - short.strike) * CONTRACT_MULTIPLIER * quantity
+    return OpenStrategy(
+        strategy=f"{option_type}-debit-spread",
+        underlying=long.underlying.upper(),
+        expiration=long.expiration,
+        quantity=quantity,
+        legs=sorted(legs, key=lambda leg: leg.strike),
+        max_loss=round(debit, 2),
+        max_profit=round(max(width_value - debit, 0.0), 2),
+        net_credit=net_credit,
+        opening_side="DEBIT",
+        created_at=group.executed_at,
+    )
+
+
 def history_butterfly_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
     """Classify a long call/put butterfly opened in one order, including broken-wing (uneven) butterflies."""
     legs = sorted(merged_history_opening_legs(group), key=lambda leg: leg.strike)
@@ -6102,7 +6140,11 @@ def history_strategy_from_open_group(group: HistoryOrderFills) -> OpenStrategy |
     )
     if len(strategies) == 1 and strategies[0].strategy != "unknown-complex":
         return strategies[0]
-    return history_butterfly_strategy(group) or (strategies[0] if len(strategies) == 1 else None)
+    return (
+        history_butterfly_strategy(group)
+        or history_debit_spread_strategy(group)
+        or (strategies[0] if len(strategies) == 1 else None)
+    )
 
 
 def combine_multi_order_butterfly_open_groups(
@@ -6459,9 +6501,11 @@ def history_other_trade_id(source_account: str | None, open_order_id: str, strat
 
 
 def same_history_trade_structure(left: JournalTrade, right: JournalTrade) -> bool:
+    # Live sync records structures it cannot classify (e.g. an open debit spread) as unknown-complex;
+    # the same legs imported later from history are the same trade, not a new one.
     return (
         left.expiration == right.expiration
-        and left.strategy_type == right.strategy_type
+        and (left.strategy_type == right.strategy_type or "unknown-complex" in {left.strategy_type, right.strategy_type})
         and left.strikes == right.strikes
         and abs(left.quantity) == abs(right.quantity)
         and right.symbol.upper() in zero_dte_symbol_aliases(left.symbol)
@@ -6622,7 +6666,9 @@ def journal_trade_from_other_history(
         if entry_debit_dollars is not None
         else None
     )
-    max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+    # Debit spreads and butterflies carry their own payoff-based risk and profit.
+    payoff_defined = strategy.strategy.endswith(("butterfly", "debit-spread"))
+    max_risk = strategy.max_loss if payoff_defined else strategy_width_risk(strategy, entry_credit_dollars)
     premium_capture_value = (
         round(close.realised_pnl / entry_credit_dollars, 4)
         if entry_credit_dollars not in {None, 0}
@@ -6659,8 +6705,7 @@ def journal_trade_from_other_history(
         realised_pnl_source=close.source,
         legs_json=journal_leg_payload(strategy),
         opening_side=strategy.opening_side,
-        # A butterfly's best case is its payoff peak, not the opening credit.
-        max_profit=strategy.max_profit if strategy.strategy.endswith("butterfly") else entry_credit_dollars,
+        max_profit=strategy.max_profit if payoff_defined else entry_credit_dollars,
         premium_capture=premium_capture_value,
     )
 

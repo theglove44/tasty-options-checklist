@@ -657,10 +657,57 @@ def test_other_history_backfill_keeps_spreads_separate_when_first_closed_before_
 
     trades, _ = other_history_trades_from_records(records, "acct", [])
 
-    # The spread closed on its own, so it is not merged into a butterfly with the later order.
+    # The credit spread closed on its own, so the later debit spread stays a separate trade, not a butterfly.
     assert [(trade.strategy_type, trade.strikes, trade.realised_pnl) for trade in trades] == [
-        ("put-credit-spread", "100/95P", 50.0)
+        ("put-credit-spread", "100/95P", 50.0),
+        ("put-debit-spread", "105/100P", 160.0),
     ]
+
+
+def test_other_history_backfill_imports_call_debit_spread_with_debit_risk():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "META", symbol, action, price, timestamp, order
+    )
+    records = [
+        record("META  261120C00707500", "Buy to Open", 12.40, "2026-10-28T14:30:00+00:00", "open"),
+        record("META  261120C00710000", "Sell to Open", 11.30, "2026-10-28T14:30:00+00:00", "open"),
+        record("META  261120C00707500", "Sell to Close", 15.00, "2026-10-30T15:00:00+00:00", "close"),
+        record("META  261120C00710000", "Buy to Close", 13.20, "2026-10-30T15:00:00+00:00", "close"),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    spread = trades[0]
+    assert spread.strategy_type == "call-debit-spread"
+    assert spread.strikes == "707.5/710C"
+    assert spread.opening_side == "DEBIT"
+    assert spread.entry_debit == 1.1
+    # Risk is the $110 debit paid, not the $250 width; best case is width minus debit.
+    assert spread.max_risk == 110.0
+    assert spread.max_profit == 140.0
+    assert spread.realised_pnl == -110.0 + 180.0
+
+
+def test_other_history_backfill_treats_synced_unknown_complex_row_as_same_debit_spread():
+    record = lambda symbol, action, price, timestamp, order: symbol_history_record(
+        "META", symbol, action, price, timestamp, order
+    )
+    records = [
+        record("META  261120C00707500", "Buy to Open", 12.40, "2026-10-28T14:30:00+00:00", "open"),
+        record("META  261120C00710000", "Sell to Open", 11.30, "2026-10-28T14:30:00+00:00", "open"),
+        record("META  261120C00707500", "Sell to Close", 15.00, "2026-10-30T15:00:00+00:00", "close"),
+        record("META  261120C00710000", "Buy to Close", 13.20, "2026-10-30T15:00:00+00:00", "close"),
+    ]
+    imported, _ = other_history_trades_from_records(records, "acct", [])
+    # Live sync saw the open spread first and could only record it as unknown-complex.
+    synced = replace(imported[0], trade_id="synced-meta", strategy_type="unknown-complex", tags="[REVIEW]")
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [synced])
+
+    assert trades == []
+    assert skipped == 1
 
 
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
