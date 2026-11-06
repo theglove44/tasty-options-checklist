@@ -486,6 +486,40 @@ def test_other_history_backfill_keeps_cross_expiration_calendar_as_one_lifecycle
     assert other_trades_rows([lifecycle]) == [lifecycle]
 
 
+def test_other_history_backfill_imports_cash_settled_xsp_spread_before_fees():
+    record = lambda symbol, action, price, order: symbol_history_record(
+        "XSP", symbol, action, price, "2026-06-03T14:00:00+00:00", order
+    )
+    settlement = lambda symbol, subtype, value, net_value, record_id: {
+        "raw": {
+            "id": record_id,
+            "symbol": symbol,
+            "quantity": 1,
+            "value": value,
+            "net-value": net_value,
+            "executed-at": "2026-06-03T21:00:00+00:00",
+            "transaction-sub-type": subtype,
+            "description": f"{subtype} of {symbol}",
+            "underlying-symbol": "XSP",
+        }
+    }
+    records = [
+        record("XSP   260603C00600000", "Sell to Open", 2.00, "open"),
+        record("XSP   260603C00601000", "Buy to Open", 1.50, "open"),
+        settlement("XSP   260603C00600000", "Cash Settled Assignment", -60.0, -65.0, "assigned"),
+        settlement("XSP   260603C00601000", "Expiration", 0.0, 0.0, "expired"),
+    ]
+
+    trades, skipped = other_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    assert trades[0].symbol == "XSP"
+    assert trades[0].strategy_type == "call-credit-spread"
+    assert trades[0].realised_pnl_source == "CASH_SETTLED"
+    assert trades[0].realised_pnl == -10.0
+
+
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
     csv_path = tmp_path / "transactions.csv"
     csv_path.write_text(

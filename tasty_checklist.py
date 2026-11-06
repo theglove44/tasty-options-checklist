@@ -160,7 +160,8 @@ INDEX_0DTE_DASHBOARD_REFRESH_SECONDS = 30
 DASHBOARD_SYNC_LOCK_FILENAME = "dashboard-journal-sync.lock"
 INDEX_0DTE_DASHBOARD_STRATEGIES = {"put-credit-spread", "call-credit-spread"}
 OTHER_TRADES_DASHBOARD_TITLE = "All Other Trades"
-OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "XSP", "XSPW", "RUT", "RUTW"}
+# Roots imported and shown by the SPX/RUT index importer and dashboard. XSP is imported as an other trade.
+OTHER_TRADES_EXCLUDED_ROOTS = {"SPX", "SPXW", "RUT", "RUTW"}
 OTHER_TRADES_HISTORY_STRATEGIES = {
     "put-credit-spread",
     "call-credit-spread",
@@ -11878,7 +11879,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog="""Daily workflow:
   toc dashboard     Sync latest trades, then open the dashboard
-  toc other         Sync, backfill, and open all non-SPX/XSP/RUT trades
+  toc other         Sync, backfill, and open all trades except SPX/RUT 0DTE spreads
   toc sync          Sync latest account activity into the journal
   toc m             Review open positions and alerts
   toc journal       Review open and closed trades
@@ -12134,7 +12135,7 @@ More detail:
         "--other-history-backfill-days",
         type=int,
         default=0,
-        help="Backfill closed non-SPX/XSP/RUT option trades from account history; set 0 to disable.",
+        help="Backfill closed non-SPX/RUT option trades (XSP included) from account history; set 0 to disable.",
     )
     sync_p.add_argument(
         "--other-dashboard-output",
@@ -12354,7 +12355,7 @@ More detail:
     other_quick_dashboard_p = sub.add_parser(
         "other-dashboard",
         aliases=["other"],
-        help="Sync, backfill, and open the dashboard for every trade except SPX, XSP and RUT.",
+        help="Sync, backfill, and open the dashboard for every trade except SPX/RUT 0DTE spreads.",
     )
     other_quick_dashboard_p.add_argument("--month", help="Month to open as YYYY-MM. Defaults to the current month.")
     other_quick_dashboard_p.add_argument("--account", help="Tastytrade account number when an explicit account is required.")
