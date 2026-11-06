@@ -3774,6 +3774,31 @@ def test_index_0dte_history_backfill_books_cash_settlement_before_fees():
     assert trades[0].realised_pnl == -75.0
 
 
+def test_index_0dte_history_backfill_imports_cash_settled_put_debit_spread():
+    records = [
+        spxw_history_record("SPXW  250821P06390000", "Buy to Open", 1, 14.65, "2025-08-21T14:13:12+00:00", "476900001", "SPX"),
+        spxw_history_record("SPXW  250821P06385000", "Sell to Open", 1, 12.35, "2025-08-21T14:13:12+00:00", "476900001", "SPX"),
+        spxw_settlement_record("SPXW  250821P06385000", "Cash Settled Assignment", 1, -1488.0, "2025-08-21T21:00:00Z", "settled-short", "SPX"),
+        spxw_settlement_record("SPXW  250821P06390000", "Cash Settled Exercise", 1, 1978.0, "2025-08-21T21:00:00Z", "settled-long", "SPX"),
+    ]
+    records[2]["raw"]["value"] = -1483.0
+    records[3]["raw"]["value"] = 1983.0
+
+    trades, skipped = index_0dte_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.strategy_type == "put-debit-spread"
+    assert trade.strikes == "6390/6385P"
+    assert trade.opening_side == "DEBIT"
+    # $230 debit on a $5 wide spread: risk is the debit, best case is $500 - $230.
+    assert trade.max_risk == 230.0
+    assert trade.max_profit == 270.0
+    assert trade.realised_pnl == 270.0
+    assert trade.realised_pnl_source == "CASH_SETTLED"
+
+
 def test_index_0dte_history_backfill_reconstructs_expired_worthless_spread():
     records = [
         spxw_history_record("SPXW  260617P07300000", "Sell to Open", 1, 1.20, "2026-06-17T15:05:00+00:00", "476800002", "SPX"),

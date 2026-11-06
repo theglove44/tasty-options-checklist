@@ -6584,8 +6584,11 @@ def journal_trade_from_index_0dte_history(
         if lifecycle_opening_cashflow is None
         else lifecycle_opening_cashflow
     )
-    max_risk = strategy_width_risk(strategy, entry_credit_dollars)
-    max_profit = entry_credit_dollars
+    if strategy.strategy.endswith("debit-spread"):
+        max_risk, max_profit = strategy.max_loss, strategy.max_profit
+    else:
+        max_risk = strategy_width_risk(strategy, entry_credit_dollars)
+        max_profit = entry_credit_dollars
     notes = f"{strategy.underlying} 0DTE history backfill; open order {open_order_id}; close order {close_order_id}"
     tags = f"[{strategy.underlying}-0DTE] [INDEX-0DTE] [HISTORY-BACKFILL]"
     if butterfly_adjustment:
@@ -6722,16 +6725,29 @@ def index_0dte_history_trades_from_records(
     used_settlement_ids: set[str] = set()
     trades: list[JournalTrade] = []
     skipped = 0
+    credit_strategies = {"put-credit-spread", "call-credit-spread", "iron-condor"}
+
+    def credit_strategy(group: HistoryOrderFills) -> OpenStrategy | None:
+        strategies = group_open_strategies([position_leg_from_open_history_fill(fill) for fill in group.fills])
+        return strategies[0] if len(strategies) == 1 and strategies[0].strategy in credit_strategies else None
+
+    # An order that turns a credit spread into a butterfly is often itself a debit spread; it belongs to
+    # that spread's lifecycle and must not also be imported as a trade of its own.
+    adjustment_order_ids = {
+        adjustment.order_id
+        for group in open_groups
+        if (spread := credit_strategy(group)) is not None
+        and (adjustment := history_butterfly_adjustment(group, spread, open_groups)) is not None
+    }
     for group in open_groups:
         opened_at = group.executed_at
-        if opened_at is None:
+        if opened_at is None or group.order_id in adjustment_order_ids:
             skipped += 1
             continue
-        strategies = group_open_strategies([position_leg_from_open_history_fill(fill) for fill in group.fills])
-        if len(strategies) != 1 or strategies[0].strategy not in {"put-credit-spread", "call-credit-spread", "iron-condor"}:
+        strategy = credit_strategy(group) or history_debit_spread_strategy(group)
+        if strategy is None:
             skipped += 1
             continue
-        strategy = strategies[0]
         butterfly_adjustment = history_butterfly_adjustment(group, strategy, open_groups)
         lifecycle_strategy = strategy
         lifecycle_opening_cashflow = strategy_net_credit(strategy.legs)

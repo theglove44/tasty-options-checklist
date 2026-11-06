@@ -728,6 +728,21 @@ def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
     assert records[0]["raw"]["price"] == 2.0
 
 
+def test_stock_option_csv_parses_thousands_separators_in_money_columns(tmp_path):
+    csv_path = tmp_path / "transactions.csv"
+    csv_path.write_text(
+        "Date,Type,Sub Type,Action,Symbol,Instrument Type,Description,Value,Quantity,Average Price,Commissions,Fees,Multiplier,Root Symbol,Underlying Symbol,Expiration Date,Strike Price,Call or Put,Order #,Total,Currency\n"
+        '2025-08-21T22:00:00+0100,Receive Deliver,Cash Settled Assignment,,SPXW  250821P06385000,Equity Option,,"-1,483.00",1,,--,-5.00,100,SPXW,SPX,8/21/25,6385,PUT,,"-1,488.00",USD\n',
+        encoding="utf-8",
+    )
+
+    records = stock_option_history_records_from_csv(csv_path)
+
+    assert records[0]["raw"]["value"] == -1483.0
+    assert records[0]["raw"]["net-value"] == -1488.0
+    assert checklist_module.history_settlement_from_raw(records[0]["raw"]).net_value == -1483.0
+
+
 def test_other_dashboard_imports_stock_option_csv_idempotently(monkeypatch, tmp_path):
     csv_path = tmp_path / "transactions.csv"
     header = "Date,Type,Sub Type,Action,Symbol,Instrument Type,Description,Value,Quantity,Average Price,Commissions,Fees,Multiplier,Root Symbol,Underlying Symbol,Expiration Date,Strike Price,Call or Put,Order #,Total,Currency\n"

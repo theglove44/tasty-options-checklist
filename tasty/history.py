@@ -146,8 +146,9 @@ def stock_option_history_records_from_csv(
                         "order-id": row.get("Order #"),
                         "quantity": row.get("Quantity"),
                         "price": _csv_option_price(row),
-                        "value": row.get("Value"),
-                        "net-value": row.get("Total"),
+                        # CSV money columns use thousands separators ("-1,483.00"); store plain numbers.
+                        "value": _csv_number(row.get("Value")),
+                        "net-value": _csv_number(row.get("Total")),
                         "commission": row.get("Commissions"),
                         "fees": row.get("Fees"),
                     }
