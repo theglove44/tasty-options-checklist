@@ -3799,6 +3799,33 @@ def test_index_0dte_history_backfill_imports_cash_settled_put_debit_spread():
     assert trade.realised_pnl_source == "CASH_SETTLED"
 
 
+def test_index_0dte_history_backfill_labels_shared_short_strike_condor_as_iron_fly():
+    records = [
+        spxw_history_record("SPXW  260604P07545000", "Sell to Open", 1, 9.00, "2026-06-04T14:11:04+00:00", "fly-open", "SPX"),
+        spxw_history_record("SPXW  260604P07535000", "Buy to Open", 1, 5.00, "2026-06-04T14:11:04+00:00", "fly-open", "SPX"),
+        spxw_history_record("SPXW  260604C07545000", "Sell to Open", 1, 8.75, "2026-06-04T14:11:04+00:00", "fly-open", "SPX"),
+        spxw_history_record("SPXW  260604C07555000", "Buy to Open", 1, 4.00, "2026-06-04T14:11:04+00:00", "fly-open", "SPX"),
+        spxw_history_record("SPXW  260604P07545000", "Buy to Close", 1, 10.00, "2026-06-04T16:57:13+00:00", "fly-close", "SPX"),
+        spxw_history_record("SPXW  260604P07535000", "Sell to Close", 1, 4.00, "2026-06-04T16:57:13+00:00", "fly-close", "SPX"),
+        spxw_history_record("SPXW  260604C07545000", "Buy to Close", 1, 6.00, "2026-06-04T16:57:13+00:00", "fly-close", "SPX"),
+        spxw_history_record("SPXW  260604C07555000", "Sell to Close", 1, 1.25, "2026-06-04T16:57:13+00:00", "fly-close", "SPX"),
+    ]
+
+    trades, skipped = index_0dte_history_trades_from_records(records, "acct", [])
+
+    assert skipped == 0
+    assert [(trade.strategy_type, trade.strikes) for trade in trades] == [("iron-fly", "7545/7535P 7545/7555C")]
+    # $875 credit on a $10 wide fly.
+    assert trades[0].max_risk == 125.0
+    assert trades[0].realised_pnl == 875.0 - 1075.0
+
+    # A closed row live sync recorded as an iron condor is the same trade, not a new one.
+    synced = replace(trades[0], trade_id="synced-fly", strategy_type="iron-condor")
+    again, skipped_again = index_0dte_history_trades_from_records(records, "acct", [synced])
+    assert again == []
+    assert skipped_again == 1
+
+
 def test_index_0dte_history_backfill_reconstructs_expired_worthless_spread():
     records = [
         spxw_history_record("SPXW  260617P07300000", "Sell to Open", 1, 1.20, "2026-06-17T15:05:00+00:00", "476800002", "SPX"),

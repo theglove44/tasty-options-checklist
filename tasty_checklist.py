@@ -1275,7 +1275,7 @@ def is_long_option_strategy(strategy: OpenStrategy) -> bool:
 
 
 def is_credit_strategy(strategy_type: str) -> bool:
-    return strategy_type in {"put-credit-spread", "call-credit-spread", "iron-condor", "short-call", "short-put", "short-strangle"}
+    return strategy_type in {"put-credit-spread", "call-credit-spread", "iron-condor", "iron-fly", "short-call", "short-put", "short-strangle"}
 
 
 def strategy_width_risk(strategy: OpenStrategy, entry_credit: float | None) -> float | None:
@@ -1296,6 +1296,16 @@ def strategy_width_risk(strategy: OpenStrategy, entry_credit: float | None) -> f
     if entry_credit is None:
         return round(gross_width_risk, 2)
     return round(max(gross_width_risk - entry_credit, 0), 2)
+
+
+def history_strategy_type(strategy: OpenStrategy) -> str:
+    """Journal label for an imported strategy: an iron condor whose short put and short call share a strike is an iron fly."""
+    if strategy.strategy == "iron-condor":
+        short_puts = {leg.strike for leg in strategy.legs if leg.option_type == "put" and leg.quantity < 0}
+        short_calls = {leg.strike for leg in strategy.legs if leg.option_type == "call" and leg.quantity < 0}
+        if len(short_puts) == 1 and short_puts == short_calls:
+            return "iron-fly"
+    return strategy.strategy
 
 
 def strategy_strikes(strategy: OpenStrategy) -> str:
@@ -4930,9 +4940,10 @@ def compatible_strategy_family(old_strategy: str, new_strategy: str) -> bool:
     if old_strategy == new_strategy:
         return True
     compatible = {
-        "iron-condor": {"put-credit-spread", "call-credit-spread", "unknown-complex"},
-        "put-credit-spread": {"iron-condor", "unknown-complex"},
-        "call-credit-spread": {"iron-condor", "unknown-complex"},
+        "iron-condor": {"iron-fly", "put-credit-spread", "call-credit-spread", "unknown-complex"},
+        "iron-fly": {"iron-condor", "put-credit-spread", "call-credit-spread", "unknown-complex"},
+        "put-credit-spread": {"iron-condor", "iron-fly", "unknown-complex"},
+        "call-credit-spread": {"iron-condor", "iron-fly", "unknown-complex"},
     }
     return new_strategy in compatible.get(old_strategy, set())
 
@@ -4940,7 +4951,7 @@ def compatible_strategy_family(old_strategy: str, new_strategy: str) -> bool:
 def related_strategy_family(old_strategy: str, new_strategy: str) -> bool:
     if compatible_strategy_family(old_strategy, new_strategy):
         return True
-    defined_risk = {"iron-condor", "put-credit-spread", "call-credit-spread", "unknown-complex"}
+    defined_risk = {"iron-condor", "iron-fly", "put-credit-spread", "call-credit-spread", "unknown-complex"}
     return old_strategy in defined_risk and new_strategy in defined_risk
 
 
@@ -5994,7 +6005,7 @@ def journal_trade_from_other_multi_order_history(
         opened_at=opened_at.isoformat(timespec="seconds"),
         closed_at=closed_at,
         symbol=strategy.underlying,
-        strategy_type=strategy.strategy,
+        strategy_type=history_strategy_type(strategy),
         expiration=strategy.expiration.isoformat(),
         dte_at_entry=max((strategy.expiration - opened_at.date()).days, 0),
         quantity=strategy.quantity,
@@ -6505,7 +6516,12 @@ def same_history_trade_structure(left: JournalTrade, right: JournalTrade) -> boo
     # the same legs imported later from history are the same trade, not a new one.
     return (
         left.expiration == right.expiration
-        and (left.strategy_type == right.strategy_type or "unknown-complex" in {left.strategy_type, right.strategy_type})
+        and (
+            left.strategy_type == right.strategy_type
+            or "unknown-complex" in {left.strategy_type, right.strategy_type}
+            # Live sync labels an iron fly as an iron condor; history import labels it iron-fly.
+            or {left.strategy_type, right.strategy_type} == {"iron-condor", "iron-fly"}
+        )
         and left.strikes == right.strikes
         and abs(left.quantity) == abs(right.quantity)
         and right.symbol.upper() in zero_dte_symbol_aliases(left.symbol)
@@ -6621,7 +6637,7 @@ def journal_trade_from_index_0dte_history(
         opened_at=opened_at.isoformat(timespec="seconds"),
         closed_at=close.closed_at,
         symbol=strategy.underlying,
-        strategy_type=strategy.strategy,
+        strategy_type=history_strategy_type(strategy),
         expiration=strategy.expiration.isoformat(),
         dte_at_entry=0,
         quantity=strategy.quantity,
@@ -6683,7 +6699,7 @@ def journal_trade_from_other_history(
         opened_at=opened_at.isoformat(timespec="seconds"),
         closed_at=close.closed_at,
         symbol=strategy.underlying,
-        strategy_type=strategy.strategy,
+        strategy_type=history_strategy_type(strategy),
         expiration=strategy.expiration.isoformat(),
         dte_at_entry=dte,
         quantity=strategy.quantity,
