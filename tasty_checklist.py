@@ -9738,6 +9738,13 @@ def other_trades_rows(trades: list[JournalTrade], account: str | None = None) ->
         if trade_id in verified_lifecycle_ids
         for component in components
     }
+    # A lifecycle with no standalone rows to replace cannot double count, so it is shown as-is.
+    standalone_lifecycle_ids = {
+        lifecycle.trade_id
+        for lifecycle in rows
+        if lifecycle.trade_id in lifecycle_components
+        and not any(is_replaced_lifecycle_component(trade, lifecycle) for trade in rows)
+    }
     rows = [
         trade
         for trade in rows
@@ -9745,6 +9752,7 @@ def other_trades_rows(trades: list[JournalTrade], account: str | None = None) ->
         and (
             OTHER_HISTORY_LIFECYCLE_TAG not in trade.tags
             or trade.trade_id in verified_lifecycle_ids
+            or trade.trade_id in standalone_lifecycle_ids
         )
     ]
     return sorted(rows, key=lambda trade: (trade.opened_at, trade.trade_id))

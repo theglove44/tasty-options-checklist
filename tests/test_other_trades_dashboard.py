@@ -459,6 +459,8 @@ def test_other_history_backfill_keeps_cross_expiration_calendar_as_one_lifecycle
         ),
     ]
     assert other_trades_rows([*components, lifecycle]) == [lifecycle]
+    # With no standalone rows to replace, the lifecycle is the only record and must still show.
+    assert other_trades_rows([lifecycle]) == [lifecycle]
 
 
 def test_stock_option_csv_filters_indexes_futures_and_non_trade_rows(tmp_path):
