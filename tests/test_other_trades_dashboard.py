@@ -219,7 +219,10 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "Win Rate" in rendered
     assert "Avg Premium Capture" in rendered
     assert "Performance" in rendered
-    assert "Realised by close month" in rendered
+    assert "Net by close month" in rendered
+    assert "What the numbers are saying" in rendered
+    assert "Strategy scorecard" in rendered
+    assert 'id="perf-data"' in rendered
     assert "Account NLV + journal P/L scenario (excluding SPX/RUT 0DTE spreads)" in rendered
     assert "No verified broker NLV snapshot" in rendered
     assert "SPY" in rendered
@@ -1011,3 +1014,62 @@ def test_other_dashboard_calendar_places_trades_on_close_date_and_matches_close_
     assert april.days[date(2026, 4, 15)].trade_count == 0
     assert april.trade_count == 2
     assert month_total == other_trades_monthly_net(rows, 2026)[date(2026, 4, 1)] == -360.0
+
+
+def test_holding_period_weekday_and_average_hold_helpers():
+    from journal.stats import entry_weekday, holding_bucket, holding_days
+
+    same_day = trade("SPY", 50.0, "2026-06-03T14:00:00+00:00")  # a Wednesday
+    held = replace(trade("QQQ", -20.0, "2026-06-01T14:00:00+00:00"), closed_at="2026-06-11T14:00:00+00:00")
+    still_open = trade("IWM", None)
+
+    assert holding_days(same_day) == 0
+    assert holding_bucket(same_day) == "0-1d"
+    assert holding_bucket(held) == "8-21d"
+    assert holding_bucket(still_open) is None
+    assert entry_weekday(same_day) == "Wed"
+    assert performance_block([same_day, held]).average_hold_days == 5.0
+
+
+def test_performance_payload_splits_periods_and_flags_leaks_and_edges():
+    from tasty_checklist import other_trades_performance_payload
+
+    def closed(symbol, pnl, day, strategy):
+        stamp = f"{day}T14:00:00+00:00"
+        return replace(trade(symbol, pnl, stamp), strategy_type=strategy, trade_id=f"{symbol}-{day}-{pnl}")
+
+    # 10 iron flies losing money (leak) and 10 put spreads that rarely lose (edge).
+    flies = [closed("SPY", 40.0 if i < 5 else -90.0, f"2025-03-{i + 1:02d}", "iron-fly") for i in range(10)]
+    spreads = [closed("AAPL", 60.0 if i < 9 else -50.0, f"2026-10-{i + 1:02d}", "put-credit-spread") for i in range(10)]
+    open_trade = replace(trade("NVDA", None), max_risk=None, strategy_type="short-put")
+
+    payload = other_trades_performance_payload(flies + spreads + [open_trade], date(2026, 11, 16))
+    periods = payload["periods"]
+
+    assert periods["all"]["summary"]["n"] == 20
+    assert periods["ytd"]["summary"]["n"] == 10
+    assert periods["last90"]["summary"]["net"] == 490.0
+    assert periods["ytd"]["months"][0]["month"] == "2026-01"
+    assert len(periods["ytd"]["months"]) == 11
+    assert periods["all"]["equity"][-1][1] == periods["all"]["summary"]["net"]
+    insights = periods["all"]["insights"]
+    assert insights[0]["kind"] == "leak" and insights[0]["subject"] == "Iron fly"
+    assert insights[0]["text"] == "is losing -$250 over 10 trades"
+    assert "avg loss $90 vs avg win $40" in insights[0]["detail"]
+    assert any(item["kind"] == "edge" and item["subject"] == "Put credit spread" for item in insights)
+    assert insights[-1]["kind"] == "info"
+    assert payload["open"] == [{
+        "symbol": "NVDA", "strategy": "Short put", "expiration": "2026-07-17", "risk": None, "risk_text": "Undefined",
+    }]
+
+
+def test_compact_strategy_chart_pools_rarely_traded_strategies():
+    from tasty_checklist import compact_strategy_payload
+
+    rows = [replace(trade(f"S{i}", 10.0), trade_id=f"main-{i}") for i in range(6)]
+    rows += [replace(trade("A", 30.0), strategy_type="long-call", trade_id="a"), replace(trade("B", -5.0), strategy_type="short-call", trade_id="b")]
+
+    compact = compact_strategy_payload(rows)
+
+    assert [row["label"] for row in compact] == ["Put credit spread", "Other (small samples)"]
+    assert compact[1]["n"] == 2 and compact[1]["net"] == 25.0

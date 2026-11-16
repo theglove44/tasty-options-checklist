@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
@@ -44,6 +45,7 @@ class PerformanceBlock:
     open_risk_covered: int
     max_drawdown: float
     losing_streak: int
+    average_hold_days: float | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,36 @@ def dte_bucket(dte: int | None) -> str:
     if dte <= 30:
         return "8-30"
     return "31+"
+
+
+HOLDING_BUCKETS = ("0-1d", "2-7d", "8-21d", "22-45d", "45d+")
+
+
+def holding_days(trade: JournalTrade) -> int | None:
+    opened_on, closed_on = _parse_date(trade.opened_at), close_date(trade)
+    if opened_on is None or closed_on is None:
+        return None
+    return max((closed_on - opened_on).days, 0)
+
+
+def holding_bucket(trade: JournalTrade) -> str | None:
+    days = holding_days(trade)
+    if days is None:
+        return None
+    if days <= 1:
+        return "0-1d"
+    if days <= 7:
+        return "2-7d"
+    if days <= 21:
+        return "8-21d"
+    if days <= 45:
+        return "22-45d"
+    return "45d+"
+
+
+def entry_weekday(trade: JournalTrade) -> str | None:
+    opened_on = _parse_date(trade.opened_at)
+    return opened_on.strftime("%a") if opened_on else None
 
 
 def _parse_date(value: str | None) -> date | None:
@@ -150,6 +182,7 @@ def performance_block(trades: list[JournalTrade]) -> PerformanceBlock:
             max_streak = max(max_streak, streak)
         else:
             streak = 0
+    held = [days for trade in known if (days := holding_days(trade)) is not None]
     active = [trade for trade in trades if trade.status in OPEN_STATUSES and not is_marker_excluded(trade)]
     open_risk = [float(trade.max_risk) for trade in active if trade.max_risk is not None and trade.max_risk > 0]
     return PerformanceBlock(
@@ -163,6 +196,7 @@ def performance_block(trades: list[JournalTrade]) -> PerformanceBlock:
         capital_covered=len(covered), open_lifecycles=len(active),
         known_open_risk=round(sum(open_risk), 2), open_risk_covered=len(open_risk),
         max_drawdown=round(drawdown, 2), losing_streak=max_streak,
+        average_hold_days=mean(held) if held else None,
     )
 
 
@@ -171,6 +205,18 @@ def group_performance(trades: list[JournalTrade], key: str) -> dict[str, Perform
     for trade in trades:
         label = (trade.strategy_type if key == "strategy" else trade.symbol.upper()) or "UNKNOWN"
         groups.setdefault(label, []).append(trade)
+    return {label: performance_block(items) for label, items in sorted(groups.items())}
+
+
+def group_performance_by(
+    trades: list[JournalTrade], key: Callable[[JournalTrade], str | None]
+) -> dict[str, PerformanceBlock]:
+    """Group trades by any label; trades whose label is None are left out."""
+    groups: dict[str, list[JournalTrade]] = {}
+    for trade in trades:
+        label = key(trade)
+        if label is not None:
+            groups.setdefault(label, []).append(trade)
     return {label: performance_block(items) for label, items in sorted(groups.items())}
 
 

@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Literal
 
 from dotenv import load_dotenv
@@ -67,9 +68,15 @@ from journal.history_lifecycle_matches_preview import (
 from journal.history_lifecycle_preview import build_history_lifecycle_previews
 from journal.models import AccountBalanceSnapshot, JournalTrade, TradeEvent
 from journal.stats import (
+    HOLDING_BUCKETS,
+    PerformanceBlock,
     account_projection,
-    close_month_performance,
-    group_performance,
+    close_date,
+    dte_bucket,
+    entry_weekday,
+    group_performance_by,
+    holding_bucket,
+    is_marker_excluded,
     performance_block,
     realized_trades,
     close_order_key,
@@ -10054,37 +10061,436 @@ def dashboard_account_for_rows(rows: list[JournalTrade], selected_account: str |
     return next(iter(accounts)) if len(accounts) == 1 and None not in accounts else None
 
 
-def render_performance_group_rows(groups: dict[str, Any]) -> str:
-    return "".join(
-        f"<tr><td><strong>{html.escape(label)}</strong></td><td>{block.known_closed}/{block.total_closed}</td>"
-        f'<td class="{pnl_class(block.net_pnl)}">{html.escape(format_money(block.net_pnl))}</td>'
-        f"<td>{html.escape(format_money(block.average_pnl))}</td><td>{html.escape(format_percent(block.win_rate))}</td>"
-        f"<td>{html.escape(format_profit_factor(block.profit_factor))}</td><td>{html.escape(format_percent(block.return_on_capital))}<small>{block.capital_covered}/{block.known_closed} capital basis</small></td>"
-        f"<td>{block.open_lifecycles}<small>{block.open_risk_covered} known risk · {html.escape(format_money(block.known_open_risk))}</small></td></tr>"
-        for label, block in groups.items()
-    )
+OTHER_PERFORMANCE_CSS = """
+    .perf { --profit-fill:#3d9f72; --loss-fill:#d6564a; --profit-soft:#e3f3ea; --loss-soft:#fbe9e7; --accent-soft:#e8eef5; --soft-line:#e4e1d8 }
+    .perf h2 { font-size:.92rem } .perf h3 { margin:14px 0 6px; font-size:.72rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em }
+    .perf-toolbar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:12px } .perf-toolbar > span { color:var(--muted); font-size:.78rem }
+    .perf-seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; background:var(--surface); padding:2px }
+    .perf-seg button { border:0; background:transparent; padding:6px 11px; border-radius:6px; font:inherit; font-size:.82rem; font-weight:700; color:var(--muted); cursor:pointer }
+    .perf-seg button[aria-pressed="true"] { background:var(--accent); color:#fff }
+    .perf-kpis { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; margin-bottom:12px }
+    .perf-kpi { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:10px 14px }
+    .perf-kpi > span { display:block; font-size:.76rem; color:var(--muted); font-weight:650 }
+    .perf-kpi strong { display:block; font-size:1.4rem; font-variant-numeric:tabular-nums; margin-top:2px } .perf-kpi small { margin-top:1px }
+    .perf-grid { display:grid; gap:12px; margin-bottom:12px } .perf-g21 { grid-template-columns:2fr 1fr } .perf-g111 { grid-template-columns:repeat(3,minmax(0,1fr)) }
+    .perf-card { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px 14px; min-width:0 }
+    .perf-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:8px } .perf-head small { margin:0; text-align:right }
+    .perf svg { display:block; width:100%; overflow:visible } .perf svg text { font-size:11px; fill:var(--muted); font-variant-numeric:tabular-nums }
+    .perf-insights { list-style:none; margin:0; padding:0; display:grid; gap:8px }
+    .perf-insights li { display:grid; grid-template-columns:22px 1fr; gap:8px; padding:8px 10px; border-radius:8px; font-size:.84rem }
+    .perf-insights li.leak { background:var(--loss-soft) } .perf-insights li.edge { background:var(--profit-soft) } .perf-insights li.info { background:var(--accent-soft) }
+    .perf-insights i { font-style:normal; font-weight:800; width:20px; height:20px; border-radius:50%; display:grid; place-items:center; font-size:.75rem; color:#fff }
+    .perf-insights .leak i { background:var(--loss) } .perf-insights .edge i { background:var(--profit) } .perf-insights .info i { background:var(--accent) }
+    .perf-rank { display:grid; gap:3px }
+    .perf-row { display:grid; grid-template-columns:minmax(92px,1.1fr) 2fr 60px; gap:8px; align-items:center; font-size:.8rem; padding:2px 4px; border-radius:5px }
+    .perf-row:hover { background:#f5f3ee } .perf-row > span:first-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis } .perf-row em { font-style:normal; color:#98a2b3; font-size:.72rem; margin-left:4px }
+    .perf-row b { text-align:right; font-variant-numeric:tabular-nums } .perf-row.thin { opacity:.55 }
+    .perf-bar { position:relative; height:12px; display:block } .perf-bar::before { content:""; position:absolute; left:50%; top:-2px; bottom:-2px; width:1px; background:var(--line) }
+    .perf-bar i { position:absolute; top:1px; height:10px } .perf-bar i.p { left:50%; background:var(--profit-fill); border-radius:0 4px 4px 0 } .perf-bar i.n { right:50%; background:var(--loss-fill); border-radius:4px 0 0 4px }
+    .perf-note { margin:6px 0 0; font-size:.72rem; color:#98a2b3 } .perf-split { display:grid; grid-template-columns:1fr 1fr; gap:14px } .perf-split h3 { margin-top:0 }
+    .perf-open { display:grid; gap:6px; font-size:.82rem } .perf-open div { display:flex; justify-content:space-between; gap:8px; padding:6px 8px; background:#faf9f6; border-radius:6px } .perf-open small { display:inline; margin:0 }
+    .perf-open .total { background:var(--accent-soft) }
+    .perf-details { margin-bottom:12px } .perf-details summary { display:flex; align-items:baseline; gap:12px; cursor:pointer; list-style:none } .perf-details summary::-webkit-details-marker { display:none }
+    .perf-details summary::before { content:"▸"; color:var(--accent) } .perf-details[open] summary::before { content:"▾" } .perf-details summary small { margin:0 }
+    .perf-details[open] summary { margin-bottom:10px }
+    .perf-search { padding:6px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; font-size:.82rem; margin-bottom:8px }
+    .perf-scroll { max-height:560px; overflow:auto; border:1px solid var(--soft-line); border-radius:8px }
+    .perf table { min-width:760px; font-variant-numeric:tabular-nums; font-size:.82rem }
+    .perf th { text-align:right; position:sticky; top:0; cursor:pointer; user-select:none; white-space:nowrap; padding:7px 8px } .perf th[aria-sort] { color:var(--accent) }
+    .perf td { text-align:right; padding:6px 8px; border-top:1px solid var(--soft-line); vertical-align:middle } .perf th:first-child, .perf td:first-child { text-align:left }
+    .perf tr.thin td { color:#98a2b3 } .perf td .perf-bar { display:inline-block; width:64px; vertical-align:middle; margin-left:6px }
+    .perf-tip { position:fixed; pointer-events:none; z-index:50; background:#1f2933; color:#fff; padding:7px 9px; border-radius:6px; font-size:.76rem; line-height:1.35; opacity:0; max-width:260px; font-variant-numeric:tabular-nums }
+    .perf-tip b { display:block }
+    .perf-empty { color:var(--muted); font-size:.82rem; padding:12px 0 }
+    @media(max-width:1100px) { .perf-kpis { grid-template-columns:repeat(3,1fr) } .perf-g21,.perf-g111 { grid-template-columns:1fr } }
+    @media(max-width:560px) { .perf-kpis { grid-template-columns:repeat(2,1fr) } .perf-split { grid-template-columns:1fr } }
+"""
+
+OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
+  const panel = document.querySelector('[data-panel="performance"]');
+  const DATA = JSON.parse(document.getElementById('perf-data').textContent);
+  const $ = (s, r=panel) => r.querySelector(s), $$ = (s, r=panel) => [...r.querySelectorAll(s)];
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const money = v => v == null ? '—' : (v < 0 ? '−$' : v > 0 ? '+$' : '$') + Math.abs(Math.round(v)).toLocaleString('en-US');
+  const plain = v => v == null ? '—' : '$' + Math.abs(Math.round(v)).toLocaleString('en-US');
+  const pct = v => v == null ? '—' : Math.round(v * 100) + '%';
+  const pf = v => v == null ? '—' : v === 'inf' ? '∞' : v.toFixed(2);
+  const cls = v => v > 0 ? 'profit' : v < 0 ? 'loss' : '';
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, parent) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); parent && parent.appendChild(n); return n; };
+  const color = { profit:'#3d9f72', loss:'#d6564a', lossText:'#b42318', accent:'#2f5d8c', soft:'#e8eef5', line:'#e4e1d8', ink:'#1f2933' };
+  const tip = document.createElement('div'); tip.className = 'perf-tip'; document.body.appendChild(tip);
+  const showTip = (e, html) => { tip.innerHTML = html; tip.style.opacity = 1; tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px'; tip.style.top = (e.clientY + 14) + 'px'; };
+  const hideTip = () => { tip.style.opacity = 0; };
+  const hover = (node, html) => { node.addEventListener('mousemove', e => showTip(e, html)); node.addEventListener('mouseleave', hideTip); };
+  const empty = (host, text='No closed trades with known P/L in this period.') => { host.innerHTML = `<div class="perf-empty">${text}</div>`; };
+  // The page reloads itself on a timer, so the chosen period and open scorecards live in the URL.
+  const params = new URLSearchParams(location.search);
+  let period = DATA.periods[params.get('perf')] ? params.get('perf') : 'all';
+  const P = () => DATA.periods[period];
+  const remember = () => {
+    const url = new URL(location.href), open = $$('[data-perf-details]').filter(d => d.open).map(d => d.dataset.perfDetails);
+    url.searchParams.set('perf', period); url.searchParams.set('perfOpen', open.join(','));
+    history.replaceState(null, '', url);
+  };
+  (params.get('perfOpen') || '').split(',').forEach(name => { const d = name && $(`[data-perf-details="${name}"]`); if (d) d.open = true; });
+
+  function kpis() {
+    const s = P().summary, wipes = s.aw && s.al ? Math.abs(s.al) / s.aw : null;
+    const tiles = [
+      ['Net P/L', `<strong class="${cls(s.net)}">${money(s.net)}</strong>`, `${s.n} closed trades${s.roc != null ? ' · ' + (s.roc * 100).toFixed(1) + '% on risk' : ''}`],
+      ['Win rate', `<strong>${pct(s.win)}</strong>`, s.breakeven != null ? `Needs ${pct(s.breakeven)} to break even` : 'Break-even needs wins and losses'],
+      ['Avg win / avg loss', `<strong><span class="profit">${plain(s.aw)}</span> / <span class="loss">${plain(s.al)}</span></strong>`, wipes ? `One loss wipes ${wipes.toFixed(1)} wins` : '—'],
+      ['Profit factor', `<strong>${pf(s.pf)}</strong>`, '$ won per $1 lost'],
+      ['Expectancy', `<strong class="${cls(s.avg)}">${money(s.avg)}</strong>`, 'Average per closed trade'],
+      ['Max drawdown', `<strong class="${s.dd < 0 ? 'loss' : ''}">${money(s.dd)}</strong>`, `Longest losing run ${s.streak} · avg hold ${s.hold ?? '—'} days`],
+    ];
+    $('[data-perf-kpis]').innerHTML = tiles.map(([label, value, note]) => `<div class="perf-kpi"><span>${label}</span>${value}<small>${note}</small></div>`).join('');
+    const unknown = s.closed - s.n, notes = [];
+    if (unknown) notes.push(`${unknown} closed row(s) have unknown P/L and are left out`);
+    if (P().undated) notes.push(`${P().undated} known-P/L row(s) without a close date count in totals but not the charts`);
+    $('[data-perf-coverage]').textContent = notes.join(' · ');
+  }
+
+  function insights() {
+    $('[data-perf-insights]').innerHTML = P().insights.map(item =>
+      `<li class="${esc(item.kind)}"><i>${item.kind === 'leak' ? '!' : item.kind === 'edge' ? '✓' : 'i'}</i><div><b>${esc(item.subject)}</b> ${esc(item.text)}<small>${esc(item.detail)}</small></div></li>`).join('');
+  }
+
+  function equity(host, height) {
+    const pts = P().equity, n = pts.length; host.innerHTML = '';
+    if (n < 2) return empty(host, 'Need at least two dated closed trades to draw a curve.');
+    const W = host.clientWidth || 800, padL = 50, padR = 10, eqH = height * .68, gap = 18, ddH = height - eqH - gap - 18;
+    const svg = el('svg', { viewBox:`0 0 ${W} ${height}`, height, role:'img', 'aria-label':'Equity curve and drawdown' }, host);
+    const x = i => padL + i / (n - 1) * (W - padL - padR);
+    let peak = 0; const dd = pts.map(p => { peak = Math.max(peak, p[1]); return p[1] - peak; });
+    const minDD = Math.min(0, ...dd), maxE = Math.max(0, ...pts.map(p => p[1])), minE = Math.min(0, ...pts.map(p => p[1]));
+    const span = (maxE - minE) || 1, y = v => 6 + (maxE - v) / span * (eqH - 6);
+    const step = [100, 250, 500, 1000, 2500, 5000, 10000].find(s => span / s <= 5) || 25000;
+    for (let v = Math.ceil(minE / step) * step; v <= maxE; v += step) {
+      el('line', { x1:padL, x2:W - padR, y1:y(v), y2:y(v), stroke:color.line }, svg);
+      el('text', { x:padL - 6, y:y(v) + 4, 'text-anchor':'end' }, svg).textContent = money(v).replace('+', '');
+    }
+    let d = ''; pts.forEach((p, i) => { d += (i ? 'L' : 'M') + x(i).toFixed(1) + ',' + y(p[1]).toFixed(1); });
+    el('path', { d:`${d}L${x(n - 1)},${y(0)}L${x(0)},${y(0)}Z`, fill:color.soft, opacity:.7 }, svg);
+    el('path', { d, fill:'none', stroke:color.accent, 'stroke-width':2, 'stroke-linejoin':'round' }, svg);
+    const last = pts[n - 1];
+    el('circle', { cx:x(n - 1), cy:y(last[1]), r:4, fill:color.accent, stroke:'#fff', 'stroke-width':2 }, svg);
+    el('text', { x:x(n - 1) - 6, y:y(last[1]) - 9, 'text-anchor':'end', style:`font-weight:700;fill:${color.ink}` }, svg).textContent = money(last[1]);
+    const top = eqH + gap, yd = v => top + (minDD ? v / minDD : 0) * ddH;
+    el('line', { x1:padL, x2:W - padR, y1:top, y2:top, stroke:color.line }, svg);
+    let dp = `M${x(0)},${top}`; dd.forEach((v, i) => { dp += `L${x(i).toFixed(1)},${yd(v).toFixed(1)}`; }); dp += `L${x(n - 1)},${top}Z`;
+    el('path', { d:dp, fill:color.loss, opacity:.35 }, svg);
+    el('text', { x:padL + 4, y:top + 12, style:'font-size:10px' }, svg).textContent = 'DRAWDOWN';
+    el('text', { x:padL - 6, y:top + ddH + 4, 'text-anchor':'end' }, svg).textContent = money(minDD);
+    if (minDD < 0) { const wi = dd.indexOf(minDD), right = x(wi) > W * .7;
+      el('text', { x:x(wi) + (right ? -6 : 6), y:yd(minDD) + 2, 'text-anchor':right ? 'end' : 'start', style:`fill:${color.lossText};font-weight:700` }, svg).textContent = `Worst ${money(minDD)} · ${pts[wi][0]}`; }
+    el('text', { x:padL, y:top + ddH + 16 }, svg).textContent = pts[0][0];
+    el('text', { x:W - padR, y:top + ddH + 16, 'text-anchor':'end' }, svg).textContent = pts[n - 1][0];
+    const cross = el('line', { y1:0, y2:top + ddH, stroke:color.ink, 'stroke-dasharray':'3 3', opacity:0 }, svg);
+    const hit = el('rect', { x:padL, y:0, width:W - padL - padR, height:top + ddH, fill:'transparent' }, svg);
+    hit.addEventListener('mousemove', e => {
+      const r = svg.getBoundingClientRect(), mx = (e.clientX - r.left) * W / r.width;
+      const i = Math.max(0, Math.min(n - 1, Math.round((mx - padL) / (W - padL - padR) * (n - 1)))), p = pts[i];
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('opacity', .5);
+      showTip(e, `<b>${esc(p[0])} · ${esc(p[2])}</b>${esc(p[3])}<br>Trade ${money(p[4])}<br>Cumulative ${money(p[1])}<br>Below peak ${money(dd[i])}`);
+    });
+    hit.addEventListener('mouseleave', () => { cross.setAttribute('opacity', 0); hideTip(); });
+  }
+
+  function months(host) {
+    const m = P().months; host.innerHTML = '';
+    if (!m.length) return empty(host);
+    const H = 190, W = host.clientWidth || 400, padL = 46, padB = 18, max = Math.max(1, ...m.map(row => Math.abs(row.net)));
+    const svg = el('svg', { viewBox:`0 0 ${W} ${H}`, height:H, role:'img', 'aria-label':'Net P/L by close month' }, host);
+    const mid = (H - padB) / 2, s = v => v / max * (mid - 6), bw = (W - padL) / m.length;
+    el('line', { x1:padL, x2:W, y1:mid, y2:mid, stroke:color.line }, svg);
+    [max, -max].forEach(v => { el('text', { x:padL - 6, y:mid - s(v) + 4, 'text-anchor':'end' }, svg).textContent = money(v); });
+    const every = Math.ceil(m.length / 8);
+    m.forEach((row, i) => {
+      const h = Math.abs(s(row.net)), w = Math.max(2, Math.min(28, bw * .64)), x0 = padL + i * bw + (bw - w) / 2;
+      if (row.n) el('rect', { x:x0, y:row.net >= 0 ? mid - h : mid, width:w, height:Math.max(h, 1), rx:3, fill:row.net >= 0 ? color.profit : color.loss }, svg);
+      const name = new Date(row.month + '-01T12:00:00').toLocaleDateString('en-GB', { month:'short', year:'2-digit' });
+      if (i % every === 0) el('text', { x:x0 + w / 2, y:H - 4, 'text-anchor':'middle' }, svg).textContent = name;
+      hover(el('rect', { x:padL + i * bw, y:0, width:bw, height:H - padB, fill:'transparent' }, svg),
+        `<b>${name}</b>Net ${money(row.net)}<br>${row.n} trades${row.n ? ' · ' + pct(row.win) + ' win · PF ' + pf(row.pf) : ''}`);
+    });
+  }
+
+  function hist(host) {
+    const pnls = P().pnls; host.innerHTML = '';
+    if (!pnls.length) return empty(host);
+    const step = 25, lo = Math.floor(Math.min(0, ...pnls) / step) * step, hi = Math.ceil(Math.max(step, ...pnls) / step) * step + step;
+    const nb = (hi - lo) / step, bins = Array(nb).fill(0); pnls.forEach(p => bins[Math.min(nb - 1, Math.floor((p - lo) / step))]++);
+    const H = 190, W = host.clientWidth || 400, padB = 18, max = Math.max(...bins), bw = W / nb, y = v => (H - padB) - v / max * (H - padB - 16);
+    const svg = el('svg', { viewBox:`0 0 ${W} ${H}`, height:H, role:'img', 'aria-label':'Distribution of trade P/L' }, host);
+    bins.forEach((c, i) => { if (!c) return; const from = lo + i * step;
+      el('rect', { x:i * bw + 1, y:y(c), width:Math.max(1, bw - 2), height:(H - padB) - y(c), rx:2, fill:from >= 0 ? color.profit : color.loss }, svg);
+      hover(el('rect', { x:i * bw, y:0, width:bw, height:H - padB, fill:'transparent' }, svg), `<b>${money(from)} to ${money(from + step)}</b>${c} trade${c === 1 ? '' : 's'}`); });
+    const xv = v => (v - lo) / (hi - lo) * W;
+    el('line', { x1:0, x2:W, y1:H - padB, y2:H - padB, stroke:color.line }, svg);
+    const tick = [50, 100, 200, 250, 500, 1000, 2500].find(t => (hi - lo) / t <= 6) || 5000;
+    for (let v = Math.ceil(lo / tick) * tick; v <= hi; v += tick) el('text', { x:Math.max(16, Math.min(W - 16, xv(v))), y:H - 4, 'text-anchor':'middle' }, svg).textContent = money(v);
+    const s = P().summary;
+    [[s.al, 'Avg loss', color.lossText], [s.aw, 'Avg win', '#0b7a4b']].forEach(([v, label, c], k) => { if (v == null) return;
+      el('line', { x1:xv(v), x2:xv(v), y1:10, y2:H - padB, stroke:c, 'stroke-dasharray':'3 3' }, svg);
+      el('text', { x:xv(v) + (k ? 4 : -4), y:8, 'text-anchor':k ? 'start' : 'end', style:`fill:${c};font-weight:700` }, svg).textContent = `${label} ${money(v)}`; });
+  }
+
+  function rank(host, rows, { min=0, max } = {}) {
+    if (!rows.length) return empty(host);
+    const top = max || Math.max(1, ...rows.map(r => Math.abs(r.net)));
+    host.innerHTML = rows.map(r => `<div class="perf-row${r.n < min ? ' thin' : ''}"><span>${esc(r.label)}<em>${r.n}</em></span><span class="perf-bar"><i class="${r.net >= 0 ? 'p' : 'n'}" style="width:${Math.abs(r.net) / top * 50}%"></i></span><b class="${cls(r.net)}">${money(r.net)}</b></div>`).join('');
+    $$('.perf-row', host).forEach((row, i) => { const r = rows[i];
+      hover(row, `<b>${esc(r.label)}</b>${r.n} trades · ${pct(r.win)} win<br>Avg win ${plain(r.aw)} · avg loss ${plain(r.al)}<br>PF ${pf(r.pf)} · ${r.roc == null ? '—' : (r.roc * 100).toFixed(1) + '%'} on risk`); });
+  }
+
+  const columns = [['label', 'Name'], ['n', 'Trades'], ['net', 'Net P/L'], ['win', 'Win %'], ['breakeven', 'Break-even win %'], ['avg', 'Avg / trade'], ['aw', 'Avg win'], ['al', 'Avg loss'], ['pf', 'Profit factor'], ['roc', 'Return on risk'], ['hold', 'Avg hold (d)']];
+  const sorts = { strategy:{ key:'net', dir:-1 }, symbol:{ key:'net', dir:-1 } };
+  function table(name) {
+    const host = $(`[data-perf-table="${name}"]`), st = sorts[name], filter = name === 'symbol' ? $('[data-perf-symbol-search]').value.trim().toLowerCase() : '';
+    const all = P().groups[name], top = Math.max(1, ...all.map(r => Math.abs(r.net)));
+    const value = (r, k) => k === 'pf' ? (r.pf === 'inf' ? Infinity : r.pf) : r[k];
+    const rows = all.filter(r => r.label.toLowerCase().includes(filter)).sort((a, b) => {
+      const av = value(a, st.key), bv = value(b, st.key);
+      if (av == null || bv == null) return av == null ? (bv == null ? 0 : 1) : -1;
+      return (av > bv ? 1 : av < bv ? -1 : 0) * st.dir; });
+    if (!all.length) return empty(host);
+    host.innerHTML = `<table><thead><tr>${columns.map(([k, t]) => `<th data-key="${k}"${st.key === k ? ` aria-sort="${st.dir > 0 ? 'ascending' : 'descending'}"` : ''}>${t}${st.key === k ? (st.dir > 0 ? ' ↑' : ' ↓') : ''}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
+      const below = r.breakeven != null && r.win != null && r.win < r.breakeven;
+      return `<tr class="${r.n < 5 ? 'thin' : ''}"><td>${esc(r.label)}</td><td>${r.n}</td><td class="${cls(r.net)}"><b>${money(r.net)}</b><span class="perf-bar"><i class="${r.net >= 0 ? 'p' : 'n'}" style="width:${Math.abs(r.net) / top * 50}%"></i></span></td><td>${pct(r.win)}</td><td class="${r.breakeven == null ? '' : below ? 'loss' : 'profit'}">${pct(r.breakeven)}</td><td class="${cls(r.avg)}">${money(r.avg)}</td><td>${plain(r.aw)}</td><td>${plain(r.al)}</td><td class="${typeof r.pf === 'number' && r.pf < 1 ? 'loss' : ''}">${pf(r.pf)}</td><td class="${cls(r.roc)}">${r.roc == null ? '—' : (r.roc * 100).toFixed(1) + '%'}</td><td>${r.hold ?? '—'}</td></tr>`; }).join('')}</tbody></table>`;
+    $$('th', host).forEach(th => th.addEventListener('click', () => { const k = th.dataset.key; sorts[name] = { key:k, dir:st.key === k ? -st.dir : (k === 'label' ? 1 : -1) }; table(name); }));
+  }
+
+  function openRisk() {
+    const rows = DATA.open, host = $('[data-perf-open]');
+    if (!rows.length) return empty(host, 'No open trades.');
+    const known = rows.filter(r => r.risk != null).reduce((a, r) => a + r.risk, 0), unknown = rows.filter(r => r.risk == null).length;
+    host.innerHTML = rows.map(r => `<div><span><b>${esc(r.symbol)}</b> ${esc(r.strategy)} <small>exp ${esc(r.expiration)}</small></span><span>${esc(r.risk_text)}</span></div>`).join('')
+      + `<div class="total"><b>Total known risk</b><b>${plain(known)}${unknown ? ` + ${unknown} undefined/unknown` : ''}</b></div>`;
+  }
+
+  function draw() {
+    if (panel.hidden) return;
+    const p = P(), groups = p.groups, symbols = groups.symbol;
+    $$('[data-perf-period]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.perfPeriod === period)));
+    kpis(); insights();
+    equity($('[data-perf-chart="equity"]'), 330); months($('[data-perf-chart="months"]')); hist($('[data-perf-chart="hist"]'));
+    rank($('[data-perf-rank="strategy"]'), p.strategy_compact);
+    rank($('[data-perf-rank="dte"]'), groups.dte, { min:5 }); rank($('[data-perf-rank="hold"]'), groups.hold, { min:5 }); rank($('[data-perf-rank="weekday"]'), groups.weekday, { min:5 });
+    const top = Math.max(1, ...symbols.map(r => Math.abs(r.net)));
+    rank($('[data-perf-rank="symbol-best"]'), symbols.filter(r => r.net > 0).slice(0, 7), { max:top });
+    rank($('[data-perf-rank="symbol-worst"]'), symbols.filter(r => r.net < 0).reverse().slice(0, 7), { max:top });
+    $('[data-perf-symbol-count]').textContent = `${symbols.length} traded · best and worst 7`;
+    table('strategy'); table('symbol'); openRisk();
+  }
+
+  $$('[data-perf-period]').forEach(button => button.addEventListener('click', () => {
+    period = button.dataset.perfPeriod; remember(); draw();
+  }));
+  $$('[data-perf-details]').forEach(d => d.addEventListener('toggle', remember));
+  $('[data-perf-symbol-search]').addEventListener('input', () => table('symbol'));
+  new MutationObserver(draw).observe(panel, { attributes:true, attributeFilter:['hidden'] });
+  let resizeTimer; addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(draw, 150); });
+  draw();
+})();"""
 
 
-def render_other_trades_performance_html(
-    rows: list[JournalTrade], month_start: date, snapshot: AccountBalanceSnapshot | None,
-) -> str:
-    summary = performance_block(rows)
-    monthly = close_month_performance(rows, month_start.year)
-    ytd_rows = [trade for trade in rows if (closed := journal_date(trade.closed_at)) and closed.year == month_start.year]
-    ytd = performance_block(ytd_rows)
-    projection = account_projection(rows, snapshot.net_liquidating_value if snapshot else None, date.today())
-    months = "".join(
-        f'<tr><td>{month:%b %Y}</td><td>{block.known_closed}/{block.total_closed}</td><td class="{pnl_class(block.net_pnl)}">{html.escape(format_money(block.net_pnl))}</td><td>{html.escape(format_percent(block.win_rate))}</td></tr>'
-        for month, block in monthly.items()
-    )
-    known_closed = [trade for trade in realized_trades(rows) if trade.realised_pnl is not None]
-    undated = sum(1 for trade in known_closed if journal_date(trade.closed_at) is None)
+OTHER_PERFORMANCE_DTE_ORDER = ("0DTE", "1-7", "8-30", "31+", "UNKNOWN")
+OTHER_PERFORMANCE_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+OTHER_PERFORMANCE_GROUP_LABELS = {
+    "0DTE": "0 DTE", "1-7": "1–7 DTE", "8-30": "8–30 DTE", "31+": "31+ DTE", "UNKNOWN": "Unknown",
+    "0-1d": "0–1 days", "2-7d": "2–7 days", "8-21d": "8–21 days", "22-45d": "22–45 days", "45d+": "45+ days",
+    "OTHER": "Other (small samples)",
+}
+# Groups smaller than this are too noisy to call an edge or a leak.
+OTHER_PERFORMANCE_INSIGHT_MIN_TRADES = 10
+OTHER_PERFORMANCE_COMPACT_MIN_TRADES = 5
+
+
+def format_dollars(value: float) -> str:
+    """Unsigned amount, for sizes such as an average loss or a risk figure."""
+    return f"${abs(value):,.0f}"
+
+
+def performance_group_label(key: str, group: str) -> str:
+    if key in OTHER_PERFORMANCE_GROUP_LABELS:
+        return OTHER_PERFORMANCE_GROUP_LABELS[key]
+    return key.replace("-", " ").capitalize() if group == "strategy" else key
+
+
+def breakeven_win_rate(block: PerformanceBlock) -> float | None:
+    if not block.average_winner or not block.average_loser:
+        return None
+    loss = abs(block.average_loser)
+    return loss / (block.average_winner + loss)
+
+
+def performance_block_payload(block: PerformanceBlock) -> dict[str, object]:
+    profit_factor = block.profit_factor
+    return {
+        "n": block.known_closed,
+        "closed": block.total_closed,
+        "net": block.net_pnl,
+        "win": block.win_rate,
+        "avg": block.average_pnl,
+        "aw": block.average_winner,
+        "al": block.average_loser,
+        "pf": None if profit_factor is None else "inf" if math.isinf(profit_factor) else round(profit_factor, 2),
+        "roc": block.return_on_capital,
+        "roc_covered": block.capital_covered,
+        "dd": block.max_drawdown,
+        "streak": block.losing_streak,
+        "hold": None if block.average_hold_days is None else round(block.average_hold_days, 1),
+        "breakeven": breakeven_win_rate(block),
+    }
+
+
+def performance_group_payload(
+    trades: list[JournalTrade], group: str, key: Callable[[JournalTrade], str | None], order: tuple[str, ...] | None = None,
+) -> list[dict[str, object]]:
+    blocks = {label: block for label, block in group_performance_by(trades, key).items() if block.known_closed}
+    labels = [label for label in order if label in blocks] if order else sorted(blocks, key=lambda label: -blocks[label].net_pnl)
+    return [{"key": label, "label": performance_group_label(label, group), **performance_block_payload(blocks[label])} for label in labels]
+
+
+def compact_strategy_payload(trades: list[JournalTrade]) -> list[dict[str, object]]:
+    """Strategy chart rows, with rarely traded strategies pooled so the chart stays short."""
+    blocks = group_performance_by(trades, lambda trade: trade.strategy_type or "UNKNOWN")
+    small = {label for label, block in blocks.items() if 0 < block.known_closed < OTHER_PERFORMANCE_COMPACT_MIN_TRADES}
+    pooled = lambda trade: "OTHER" if (trade.strategy_type or "UNKNOWN") in small else (trade.strategy_type or "UNKNOWN")
+    return performance_group_payload(trades, "strategy", pooled if len(small) > 1 else lambda trade: trade.strategy_type or "UNKNOWN")
+
+
+def performance_insights(groups: dict[str, list[dict[str, object]]], summary: PerformanceBlock) -> list[dict[str, str]]:
+    """Plain-English call-outs: the biggest leaks and edges among groups with enough trades."""
+    group_names = {"strategy": "", "dte": "", "hold": "holding period", "weekday": "entry day"}
+    candidates = [
+        (name, row) for name in group_names for row in groups[name]
+        if row["n"] >= OTHER_PERFORMANCE_INSIGHT_MIN_TRADES
+    ]
+    leaks = sorted(
+        (item for item in candidates if item[1]["pf"] not in (None, "inf") and item[1]["pf"] < 1.05),
+        key=lambda item: item[1]["net"],
+    )[:3]
+    edges = sorted(
+        (item for item in candidates if item[1]["pf"] == "inf" or (item[1]["pf"] is not None and item[1]["pf"] >= 2)),
+        key=lambda item: -item[1]["net"],
+    )[:2]
+    insights: list[dict[str, str]] = []
+    for name, row in leaks:
+        verb = "is losing" if row["net"] < 0 else "is only breaking even at"
+        insights.append({
+            "kind": "leak",
+            "subject": f"{row['label']}" + (f" ({group_names[name]})" if group_names[name] else ""),
+            "text": f"{verb} {format_money(row['net'])} over {row['n']} trades",
+            "detail": f"{format_percent(row['win'])} win rate, but avg loss {format_dollars(row['al'] or 0)} vs avg win "
+            f"{format_dollars(row['aw'] or 0)} · profit factor {row['pf']}",
+        })
+    for name, row in edges:
+        insights.append({
+            "kind": "edge",
+            "subject": f"{row['label']}" + (f" ({group_names[name]})" if group_names[name] else ""),
+            "text": f"made {format_money(row['net'])} over {row['n']} trades",
+            "detail": f"{format_percent(row['win'])} win · profit factor {format_profit_factor(math.inf if row['pf'] == 'inf' else row['pf'])}"
+            f" · {format_percent(row['roc'])} on risk",
+        })
+    breakeven = breakeven_win_rate(summary)
+    if breakeven is not None and summary.win_rate is not None:
+        margin = summary.win_rate - breakeven
+        verdict = (
+            "so the high win rate is what carries the profit." if margin >= 0.05
+            else "so there's very little room: a few more losses and this turns negative." if margin >= 0
+            else "so the losses outweigh the wins: cut loss size or win more often."
+        )
+        insights.append({
+            "kind": "info",
+            "subject": f"{format_percent(summary.win_rate)} win rate",
+            "text": f"vs {format_percent(breakeven)} needed to break even",
+            "detail": f"Your average loss ({format_dollars(summary.average_loser)}) is "
+            f"{abs(summary.average_loser) / summary.average_winner:.1f}× your average win ({format_dollars(summary.average_winner)}), "
+            + verdict,
+        })
+    if not insights:
+        insights.append({"kind": "info", "subject": "Not enough trades yet", "text": "", "detail": f"Call-outs need groups with {OTHER_PERFORMANCE_INSIGHT_MIN_TRADES}+ closed trades."})
+    return insights
+
+
+def performance_months_payload(trades: list[JournalTrade], start: date | None, end: date | None) -> list[dict[str, object]]:
+    blocks = group_performance_by(trades, lambda trade: close_date(trade).strftime("%Y-%m") if close_date(trade) else None)
+    if not blocks and start is None:
+        return []
+    first = start or date.fromisoformat(min(blocks) + "-01")
+    last = end or date.fromisoformat(max(blocks) + "-01")
+    months: list[dict[str, object]] = []
+    cursor = first.replace(day=1)
+    while cursor <= last:
+        block = blocks.get(f"{cursor:%Y-%m}")
+        months.append({"month": f"{cursor:%Y-%m}", "n": block.known_closed if block else 0, "net": block.net_pnl if block else 0.0,
+                       "win": block.win_rate if block else None, "pf": performance_block_payload(block)["pf"] if block else None})
+        cursor = shift_dashboard_month(cursor, 1)
+    return months
+
+
+def performance_period_payload(
+    trades: list[JournalTrade], label: str, month_start: date | None, month_end: date | None,
+) -> dict[str, object]:
+    summary = performance_block(trades)
+    known = [trade for trade in realized_trades(trades) if trade.realised_pnl is not None]
     cumulative = 0.0
-    cumulative_rows = []
-    for trade in sorted(known_closed, key=close_order_key):
+    equity: list[list[object]] = []
+    for trade in sorted((trade for trade in known if close_date(trade)), key=close_order_key):
         cumulative += float(trade.realised_pnl)
-        if journal_date(trade.closed_at):
-            cumulative_rows.append(f"<tr><td>{journal_date(trade.closed_at):%d %b %Y}</td><td>{html.escape(trade.symbol.upper())}</td><td>{html.escape(format_money(trade.realised_pnl))}</td><td>{html.escape(format_money(cumulative))}</td></tr>")
+        equity.append([close_date(trade).isoformat(), round(cumulative, 2), trade.symbol.upper(),
+                       performance_group_label(trade.strategy_type, "strategy"), round(float(trade.realised_pnl), 2)])
+    groups = {
+        "strategy": performance_group_payload(trades, "strategy", lambda trade: trade.strategy_type or "UNKNOWN"),
+        "symbol": performance_group_payload(trades, "symbol", lambda trade: trade.symbol.upper() or "UNKNOWN"),
+        "dte": performance_group_payload(trades, "dte", lambda trade: dte_bucket(trade.dte_at_entry), OTHER_PERFORMANCE_DTE_ORDER),
+        "hold": performance_group_payload(trades, "hold", holding_bucket, HOLDING_BUCKETS),
+        "weekday": performance_group_payload(trades, "weekday", entry_weekday, OTHER_PERFORMANCE_WEEKDAYS),
+    }
+    return {
+        "label": label,
+        "summary": performance_block_payload(summary),
+        "undated": sum(1 for trade in known if close_date(trade) is None),
+        "equity": equity,
+        "months": performance_months_payload(trades, month_start, month_end),
+        "pnls": [round(float(trade.realised_pnl), 2) for trade in known],
+        "groups": groups,
+        "strategy_compact": compact_strategy_payload(trades),
+        "insights": performance_insights(groups, summary),
+    }
+
+
+def other_trades_performance_payload(rows: list[JournalTrade], today: date) -> dict[str, object]:
+    closed_on = lambda trade: close_date(trade)
+    year_rows = [trade for trade in rows if (day := closed_on(trade)) and day.year == today.year]
+    recent_start = today - timedelta(days=90)
+    recent_rows = [trade for trade in rows if (day := closed_on(trade)) and recent_start <= day <= today]
+    open_rows = [trade for trade in rows if trade.status in {"OPEN", "ADJUSTED", "REVIEW"} and not is_marker_excluded(trade)]
+    return {
+        "periods": {
+            "all": performance_period_payload(rows, "All time", None, None),
+            "ytd": performance_period_payload(year_rows, f"{today.year} YTD", date(today.year, 1, 1), today.replace(day=1)),
+            "last90": performance_period_payload(recent_rows, "Last 90 days", recent_start.replace(day=1), today.replace(day=1)),
+        },
+        "open": [
+            {
+                "symbol": trade.symbol.upper(),
+                "strategy": performance_group_label(trade.strategy_type, "strategy"),
+                "expiration": trade.expiration,
+                "risk": trade.max_risk,
+                "risk_text": format_dollars(trade.max_risk) if trade.max_risk is not None
+                else "Undefined" if other_trade_has_undefined_risk(trade) else "Unknown",
+            }
+            for trade in sorted(open_rows, key=lambda trade: trade.expiration)
+        ],
+    }
+
+
+def render_other_trades_projection_html(rows: list[JournalTrade], snapshot: AccountBalanceSnapshot | None) -> str:
+    projection = account_projection(rows, snapshot.net_liquidating_value if snapshot else None, date.today())
     snapshot_text = f"Verified NLV ${snapshot.net_liquidating_value:,.2f} captured {html.escape(snapshot.captured_at)}" if snapshot else "No verified broker NLV snapshot"
     projection_coverage = (
         f"Window {projection.window_start:%b %Y}–{projection.window_end:%b %Y} · "
@@ -10093,16 +10499,49 @@ def render_other_trades_performance_html(
     )
     projection_text = (
         f"{projection_coverage} · known journal P/L {format_money(projection.known_pnl)} · monthly run rate {format_money(projection.monthly_run_rate)}"
-        if projection.available else f"{projection_coverage} · {html.escape(projection.reason or 'Unavailable')}"
+        if projection.available else f"{projection_coverage} · {html.escape((projection.reason or 'Unavailable').rstrip('.'))}"
     )
     projection_values = "" if not projection.available else (
         f"<div class=\"projection-values\"><span>3 mo <strong>{html.escape(format_money(projection.horizon_3))}</strong></span><span>6 mo <strong>{html.escape(format_money(projection.horizon_6))}</strong></span><span>12 mo <strong>{html.escape(format_money(projection.horizon_12))}</strong></span></div>"
     )
-    return f'''<section data-panel="performance" hidden>
-    <div class="summary performance-summary"><div class="metric"><span>Lifetime Net</span><strong class="{pnl_class(summary.net_pnl)}">{html.escape(format_money(summary.net_pnl))}</strong><small>{summary.known_closed}/{summary.total_closed} known P/L</small></div><div class="metric"><span>{month_start.year} YTD Net</span><strong class="{pnl_class(ytd.net_pnl)}">{html.escape(format_money(ytd.net_pnl))}</strong><small>{ytd.known_closed}/{ytd.total_closed} known P/L</small></div><div class="metric"><span>Profit Factor</span><strong>{html.escape(format_profit_factor(summary.profit_factor))}</strong></div><div class="metric"><span>Max Drawdown / Losing Streak</span><strong>{html.escape(format_money(summary.max_drawdown))} / {summary.losing_streak}</strong></div></div>
-    <div class="performance-grid"><div class="table-wrap"><h2>Realised by close month</h2><table><thead><tr><th>Close month</th><th>Known / closed</th><th>Net P/L</th><th>Win rate</th></tr></thead><tbody>{months}</tbody></table></div><div class="table-wrap"><h2>Cumulative realised P/L</h2><table><thead><tr><th>Close date</th><th>Symbol</th><th>P/L</th><th>Cumulative</th></tr></thead><tbody>{''.join(cumulative_rows) or '<tr><td colspan="4">No dated realised P/L.</td></tr>'}</tbody></table><small>{undated} known-P/L closed row(s) without a close date are lifetime-only.</small></div></div>
-    <div class="performance-grid"><div class="table-wrap"><h2>Strategy performance</h2><table><thead><tr><th>Strategy</th><th>Known / closed</th><th>Net</th><th>Avg</th><th>Win rate</th><th>PF</th><th>Return / coverage</th><th>Open exposure</th></tr></thead><tbody>{render_performance_group_rows(group_performance(rows, 'strategy'))}</tbody></table></div><div class="table-wrap"><h2>Symbol performance</h2><table><thead><tr><th>Symbol</th><th>Known / closed</th><th>Net</th><th>Avg</th><th>Win rate</th><th>PF</th><th>Return / coverage</th><th>Open exposure</th></tr></thead><tbody>{render_performance_group_rows(group_performance(rows, 'symbol'))}</tbody></table></div></div>
-    <div class="projection"><h2>Account NLV + journal P/L scenario (excluding SPX/RUT 0DTE spreads)</h2><p>{snapshot_text}. {projection_text}. This is a simple additive scenario, not a forecast; deposits and withdrawals do not affect the P/L trend.</p>{projection_values}</div>
+    return (
+        '<div class="projection"><h2>Account NLV + journal P/L scenario (excluding SPX/RUT 0DTE spreads)</h2>'
+        f"<p>{snapshot_text}. {projection_text}. This is a simple additive scenario, not a forecast; deposits and withdrawals do not affect the P/L trend.</p>{projection_values}</div>"
+    )
+
+
+def render_other_trades_performance_html(
+    rows: list[JournalTrade], snapshot: AccountBalanceSnapshot | None, today: date | None = None,
+) -> str:
+    today = today or date.today()
+    payload = other_trades_performance_payload(rows, today)
+    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    period_buttons = "".join(
+        f'<button type="button" data-perf-period="{key}" aria-pressed="{str(key == "all").lower()}">{html.escape(str(period["label"]))}</button>'
+        for key, period in payload["periods"].items()
+    )
+    return f'''<section data-panel="performance" class="perf" hidden>
+    <div class="perf-toolbar"><div class="perf-seg" role="group" aria-label="Performance period">{period_buttons}</div><span data-perf-coverage></span></div>
+    <div class="perf-kpis" data-perf-kpis></div>
+    <div class="perf-grid perf-g21">
+      <div class="perf-card"><div class="perf-head"><h2>Equity curve &amp; drawdown</h2><small>Cumulative realised P/L by close date · hover for each trade</small></div><div data-perf-chart="equity"></div></div>
+      <div class="perf-card"><div class="perf-head"><h2>What the numbers are saying</h2><small>Groups with {OTHER_PERFORMANCE_INSIGHT_MIN_TRADES}+ closed trades</small></div><ul class="perf-insights" data-perf-insights></ul></div>
+    </div>
+    <div class="perf-grid perf-g111">
+      <div class="perf-card"><div class="perf-head"><h2>Net by close month</h2><small>Hover for trades and win rate</small></div><div data-perf-chart="months"></div></div>
+      <div class="perf-card"><div class="perf-head"><h2>By strategy</h2><small>Net P/L · trades</small></div><div class="perf-rank" data-perf-rank="strategy"></div><p class="perf-note">Strategies with fewer than {OTHER_PERFORMANCE_COMPACT_MIN_TRADES} trades are pooled as Other.</p></div>
+      <div class="perf-card"><div class="perf-head"><h2>By DTE at entry</h2><small>Net P/L · trades</small></div><div class="perf-rank" data-perf-rank="dte"></div><h3>By holding period</h3><div class="perf-rank" data-perf-rank="hold"></div></div>
+    </div>
+    <div class="perf-grid perf-g111">
+      <div class="perf-card"><div class="perf-head"><h2>Win/loss size</h2><small>Each trade's P/L, $25 buckets</small></div><div data-perf-chart="hist"></div></div>
+      <div class="perf-card"><div class="perf-head"><h2>Symbols</h2><small data-perf-symbol-count></small></div><div class="perf-split"><div><h3>Best</h3><div class="perf-rank" data-perf-rank="symbol-best"></div></div><div><h3>Worst</h3><div class="perf-rank" data-perf-rank="symbol-worst"></div></div></div></div>
+      <div class="perf-card"><div class="perf-head"><h2>By entry weekday</h2><small>Net P/L · trades</small></div><div class="perf-rank" data-perf-rank="weekday"></div><h3>Open risk now</h3><div class="perf-open" data-perf-open></div></div>
+    </div>
+    <details class="perf-card perf-details" data-perf-details="strategy"><summary><h2>Strategy scorecard</h2><small>Every strategy · click a column to sort</small></summary><div class="perf-scroll" data-perf-table="strategy"></div></details>
+    <details class="perf-card perf-details" data-perf-details="symbol"><summary><h2>Symbol scorecard</h2><small>Every symbol · click a column to sort</small></summary><input class="perf-search" type="search" placeholder="Filter symbols…" aria-label="Filter symbols" data-perf-symbol-search><div class="perf-scroll" data-perf-table="symbol"></div></details>
+    {render_other_trades_projection_html(rows, snapshot)}
+    <script type="application/json" id="perf-data">{payload_json}</script>
+    <script>{OTHER_PERFORMANCE_SCRIPT}</script>
   </section>'''
 
 
@@ -10257,12 +10696,13 @@ def render_other_trades_dashboard_html(
     .month-summary {{ min-height:132px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);text-decoration:none }}
     .month-summary span {{ color:var(--muted);font-size:.82rem;font-weight:800;text-transform:uppercase }} .month-summary strong {{ font-size:1.75rem }} .month-summary em {{ font-style:normal;color:var(--muted);font-size:.9rem;font-weight:700 }} .month-summary small {{ margin-top:0;font-weight:600 }}
     .month-summary.profit {{ border-color:#9bd7bc;background:#f2fbf6 }} .month-summary.loss {{ border-color:#f4aaa5;background:#fff5f4 }} .month-summary:hover {{ box-shadow:0 3px 12px rgba(31,41,51,.12) }}
-    .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }} .performance-grid {{ display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0 }} .table-wrap h2 {{ padding:12px 12px 0;font-size:1rem }} .projection {{ border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:14px;margin-top:12px }} .projection p {{ color:var(--muted);line-height:1.45 }} .projection-values {{ display:flex;gap:24px }} .projection-values span {{ color:var(--muted) }} .projection-values strong {{ color:var(--ink);display:block;font-size:1.25rem }}
+    .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }} .table-wrap h2 {{ padding:12px 12px 0;font-size:1rem }} .projection {{ border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:14px;margin-top:12px }} .projection p {{ color:var(--muted);line-height:1.45 }} .projection-values {{ display:flex;gap:24px }} .projection-values span {{ color:var(--muted) }} .projection-values strong {{ color:var(--ink);display:block;font-size:1.25rem }}
     select {{ display:block;margin-top:4px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font:inherit }}
     table {{ width:100%;min-width:1120px;border-collapse:collapse;font-size:.86rem }} th {{ padding:10px;background:#ebe7dc;text-align:left;font-size:.72rem;text-transform:uppercase }}
     td {{ padding:11px 10px;border-top:1px solid var(--line);vertical-align:top }} td>strong {{ display:block }} .status {{ font-size:.7rem;font-weight:800;background:#eef2f6;border-radius:999px;padding:4px 8px }}
     .history-count {{ margin-left:auto;color:var(--accent);font-weight:800 }} [hidden] {{ display:none!important }}
-    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary,.year-grid,.performance-grid {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
+    @media(max-width:720px) {{ main {{ width:calc(100vw - 20px) }} .topbar {{ display:block }} .summary,.year-grid {{ grid-template-columns:repeat(2,1fr) }} .filters {{ flex-wrap:wrap }} }}
+    {OTHER_PERFORMANCE_CSS}
   </style>
 </head>
 <body><main>
@@ -10287,7 +10727,7 @@ def render_other_trades_dashboard_html(
     <nav class="nav"><a href="?month={previous_year}-01&amp;view=year">← {previous_year}</a><h2>{month_start.year} realised close-month net P/L</h2><a href="?month={next_year}-01&amp;view=year">{next_year} →</a></nav>
     <div class="year-grid">{year_months}</div>
   </section>
-  {render_other_trades_performance_html(rows, month_start, snapshot)}
+  {render_other_trades_performance_html(rows, snapshot)}
   <section data-panel="history" hidden>
     <div class="filters"><label>Symbol<select id="symbol-filter"><option value="ALL">All symbols</option>{symbol_options}</select></label><label>Strategy<select id="strategy-filter"><option value="ALL">All strategies</option>{strategy_options}</select></label><strong class="history-count"><span id="visible-count">{len(rows)}</span> trades</strong></div>
     <div class="table-wrap"><table><thead><tr><th>Opened / closed</th><th>Symbol / strategy</th><th>Expiration</th><th>Strikes</th><th>Opening / risk</th><th>P/L / return</th><th>Capture / source</th><th>Status</th></tr></thead><tbody id="history-body">{history_rows}</tbody></table></div>
