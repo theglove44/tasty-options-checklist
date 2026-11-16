@@ -10311,7 +10311,8 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   const OPTIONS = INITIAL.filter_options || null;
   const token = document.documentElement.dataset.uploadToken || '';
   // Not the literal placeholder: the server swaps every copy of it in the page, this script included.
-  const served = !!token && !token.startsWith('__');
+  // Built in pieces so the server's placeholder rewrite leaves this comparison alone.
+  const served = !!token && token !== ['__INDEX', '0DTE', 'UPLOAD', 'TOKEN__'].join('_');
   const labels = Object.fromEntries(DIMS.map(([d]) => [d, new Map(((OPTIONS || {})[d] || []).map(o => [o.key, o.label]))]));
   const tidy = (d, keys) => ((OPTIONS || {})[d] || []).map(o => o.key).filter(k => keys.includes(k));
   const copy = f => Object.fromEntries(DIMS.map(([d]) => [d, [...f[d]]]));
@@ -10322,7 +10323,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   const msgHost = $('[data-perf-filter-msg]'), chipsHost = $('[data-perf-chips]'), clearButton = $('[data-perf-clear]');
   const message = (text, error=false) => { msgHost.textContent = text; msgHost.classList.toggle('error', error); };
   const describe = (f, d) => { const keys = f[d];
-    return keys.length > 4 ? `${keys.length} ${d === 'symbol' ? 'symbols' : d === 'strategy' ? 'strategies' : 'DTE buckets'}` : keys.map(k => labels[d].get(k) || k).join(' or '); };
+    return keys.length > 3 ? `${keys.length} ${d === 'symbol' ? 'symbols' : d === 'strategy' ? 'strategies' : 'DTE buckets'}` : keys.map(k => labels[d].get(k) || k).join(' or '); };
 
   function filteredLine() {
     const host = $('[data-perf-filtered]'), parts = DIMS.filter(([d]) => applied[d].length).map(([d]) => describe(applied, d));
@@ -10334,13 +10335,13 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
     : status === 404 ? "This dashboard server doesn't support filters yet."
     : status === 400 ? `Filter not accepted${body && body.error ? ': ' + body.error : ''}.`
     : status ? `Server error (${status}).` : "Couldn't reach the dashboard server.";
-  let requestId = 0, controller = null, pending = null;
+  let requestId = 0, controller = null, pending = null, loadedOnce = false;
   async function load() {
     clearTimeout(pending); controller && controller.abort();
     const id = ++requestId, want = copy(chosen);
     if (!DIMS.some(([d]) => want[d].length) && !DIMS.some(([d]) => (INITIAL.filters || {})[d]?.length)) {
       // Back to no filters: the page's own embedded data is already the unfiltered answer.
-      DATA = INITIAL; applied = want; panel.removeAttribute('aria-busy'); message(''); return draw();
+      DATA = INITIAL; applied = want; loadedOnce = true; panel.removeAttribute('aria-busy'); message(''); return draw();
     }
     const query = new URLSearchParams(); DIMS.forEach(([d]) => want[d].forEach(k => query.append(d, k)));
     controller = new AbortController(); panel.setAttribute('aria-busy', 'true'); message('Updating…');
@@ -10350,15 +10351,19 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
       status = response.status; body = await response.json().catch(() => null);
       if (id !== requestId) return;
       if (!response.ok || !body || !body.periods) throw new Error();
-      DATA = body; applied = want; if (!DATA.periods[period]) period = 'all';
+      DATA = body; applied = want; loadedOnce = true; if (!DATA.periods[period]) period = 'all';
       panel.removeAttribute('aria-busy'); message(''); draw();
     } catch (error) {
       if (id !== requestId || (error && error.name === 'AbortError')) return;
-      chosen = copy(applied); remember(); renderChips(); panel.removeAttribute('aria-busy');
-      message(`${status >= 200 && status < 300 ? 'Unexpected reply from the server.' : failure(status, body)} Showing the previous results.`, true);
+      panel.removeAttribute('aria-busy');
+      const reason = status >= 200 && status < 300 ? 'Unexpected reply from the server.' : failure(status, body);
+      // Straight after a reload nothing is applied yet: keep the saved filters so the next refresh retries them.
+      if (!loadedOnce) return message(`${reason} Showing unfiltered numbers until the next refresh.`, true);
+      chosen = copy(applied); remember(); renderChips();
+      message(`${reason} Showing the previous results.`, true);
     }
   }
-  const changed = (wait=0) => { remember(); renderChips(); clearTimeout(pending); pending = setTimeout(load, wait); };
+  const changed = (wait=0) => { remember(); renderChips(); clearTimeout(pending); controller && controller.abort(); pending = setTimeout(load, wait); };
 
   const chip = (d, name, text, key, title='') => `<span class="perf-chip"${title ? ` title="${esc(title)}"` : ''}><span><b>${name}:</b> ${esc(text)}</span><button type="button" data-chip-dim="${d}"${key == null ? '' : ` data-chip-key="${esc(key)}"`} aria-label="Remove ${name} filter ${esc(text)}">×</button></span>`;
   function renderChips() {
@@ -10948,7 +10953,9 @@ def render_other_trades_dashboard_html(
     const renderSync=(result)=>{{const state=result.state||'error';syncStatus.dataset.state=state;syncStatus.textContent=result.message||'Sync status unavailable.';syncButton.disabled=!result.available||state==='running';if(state==='running'){{clearTimeout(syncTimer);syncTimer=setTimeout(refreshSync,1000);return;}}let reload=false;try{{reload=sessionStorage.getItem('other-dashboard-sync-pending')==='1';sessionStorage.removeItem('other-dashboard-sync-pending')}}catch(error){{}}if(reload&&(state==='success'||state==='warning'))window.location.reload();}};
     const refreshSync=async()=>{{if(!token||token.startsWith('__')){{renderSync({{available:false,state:'unavailable',message:'Open the served dashboard to sync.'}});return;}}try{{const response=await fetch('/api/sync-journal/status',{{headers:{{'X-Dashboard-Token':token}},cache:'no-store'}}),result=await response.json();if(!response.ok)throw new Error(result.error||'Sync status unavailable.');renderSync(result)}}catch(error){{renderSync({{available:false,state:'error',message:error.message||'Sync service unavailable.'}})}}}};
     syncButton.addEventListener('click',async()=>{{syncButton.disabled=true;syncStatus.dataset.state='running';syncStatus.textContent='Starting journal sync…';try{{const response=await fetch('/api/sync-journal',{{method:'POST',headers:{{'X-Dashboard-Token':token}}}}),result=await response.json();if(!response.ok&&response.status!==409)throw new Error(result.error||result.message||'Sync could not start.');try{{sessionStorage.setItem('other-dashboard-sync-pending','1')}}catch(error){{}}renderSync(result)}}catch(error){{renderSync({{available:true,state:'error',message:error.message||'Sync could not start.'}})}}}});
-    refreshSync();window.setTimeout(()=>window.location.reload(),{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS * 1000});
+    const busy=()=>!!document.querySelector('[id^="perf-pop-"]:not([hidden])')||!!(document.activeElement&&document.activeElement.matches('.perf input'));
+    const reloadWhenIdle=()=>busy()?window.setTimeout(reloadWhenIdle,5000):window.location.reload();
+    refreshSync();window.setTimeout(reloadWhenIdle,{INDEX_0DTE_DASHBOARD_REFRESH_SECONDS * 1000});
   }})();</script>
 </main></body></html>"""
 

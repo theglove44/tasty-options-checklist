@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import secrets
 import threading
@@ -14,6 +15,7 @@ from typing import Callable, Literal
 from urllib.parse import parse_qs, urlparse
 
 
+LOGGER = logging.getLogger(__name__)
 DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
 MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
 MAX_NOTE_BYTES = 16 * 1024
@@ -180,6 +182,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
             except Exception:  # e.g. a locked journal; the page keeps its current numbers
+                LOGGER.exception("Performance data request failed")
                 self.send_json({"error": "Could not read the journal. Try again in a moment."}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             self.send_json(payload)

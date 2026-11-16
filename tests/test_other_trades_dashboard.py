@@ -229,7 +229,8 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "44 DTE" in rendered
     assert "Fill Reconciled" in rendered
     assert '<meta http-equiv="refresh"' not in rendered
-    assert "window.setTimeout(()=>window.location.reload(),30000)" in rendered
+    assert "window.setTimeout(reloadWhenIdle,30000)" in rendered
+    assert "busy()?window.setTimeout(reloadWhenIdle,5000)" in rendered
     assert "url.searchParams.set('symbol',symbol.value)" in rendered
     assert "url.searchParams.set('strategy',strategy.value)" in rendered
     assert "requestedSymbol=params.get('symbol')" in rendered
@@ -1223,6 +1224,8 @@ def test_performance_filter_chips_are_wired_into_the_page():
         assert f"'{param}'" in rendered
     assert "fetch('/api/performance?' + query" in rendered
     assert "'X-Dashboard-Token':token" in rendered
-    # The server rewrites every copy of the placeholder, so the served check must not compare against it.
-    assert "!token.startsWith('__')" in rendered
+    # The server rewrites every copy of the placeholder, so the served check must not contain it verbatim.
+    assert "['__INDEX', '0DTE', 'UPLOAD', 'TOKEN__'].join('_')" in rendered
+    assert "if (!loadedOnce) return message(" in rendered
+    assert "controller && controller.abort(); pending = setTimeout(load, wait)" in rendered
     assert "INITIAL.filter_options" in rendered
