@@ -10463,7 +10463,57 @@ def performance_period_payload(
     }
 
 
-def other_trades_performance_payload(rows: list[JournalTrade], today: date) -> dict[str, object]:
+PERFORMANCE_FILTER_KEYS: dict[str, Callable[[JournalTrade], str]] = {
+    "strategy": lambda trade: trade.strategy_type or "UNKNOWN",
+    "symbol": lambda trade: trade.symbol.upper(),
+    "dte": lambda trade: dte_bucket(trade.dte_at_entry),
+}
+
+
+def normalize_performance_filters(filters: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    """Clean requested filter keys; raises ValueError for a DTE bucket that does not exist."""
+    normalized: dict[str, list[str]] = {}
+    for group in PERFORMANCE_FILTER_KEYS:
+        values = [value.strip() for value in (filters or {}).get(group, []) if value and value.strip()]
+        if group == "symbol":
+            values = [value.upper() for value in values]
+        unknown = [value for value in values if group == "dte" and value not in OTHER_PERFORMANCE_DTE_ORDER]
+        if unknown:
+            raise ValueError(f"Unknown DTE filter {unknown[0]!r}; use one of {', '.join(OTHER_PERFORMANCE_DTE_ORDER)}.")
+        normalized[group] = list(dict.fromkeys(values))
+    return normalized
+
+
+def filter_performance_rows(
+    rows: list[JournalTrade], strategies: set[str], symbols: set[str], dtes: set[str],
+) -> list[JournalTrade]:
+    """OR within a dimension, AND across them; an empty set leaves that dimension unfiltered."""
+    wanted = {"strategy": strategies, "symbol": symbols, "dte": dtes}
+    return [
+        trade for trade in rows
+        if all(not values or PERFORMANCE_FILTER_KEYS[group](trade) in values for group, values in wanted.items())
+    ]
+
+
+def performance_filter_options(rows: list[JournalTrade]) -> dict[str, list[dict[str, object]]]:
+    """Every filter value present in the rows, with its all-time count of closed trades with known P/L."""
+    options: dict[str, list[dict[str, object]]] = {}
+    for group, key in PERFORMANCE_FILTER_KEYS.items():
+        counts = {label: block.known_closed for label, block in group_performance_by(rows, key).items()}
+        if group == "dte":
+            ordered = [label for label in OTHER_PERFORMANCE_DTE_ORDER if label in counts]
+        else:
+            ordered = sorted(counts, key=lambda label: (-counts[label], label))
+        options[group] = [{"key": label, "label": performance_group_label(label, group), "n": counts[label]} for label in ordered]
+    return options
+
+
+def other_trades_performance_payload(
+    rows: list[JournalTrade], today: date, filters: dict[str, list[str]] | None = None,
+) -> dict[str, object]:
+    active = normalize_performance_filters(filters)
+    filter_options = performance_filter_options(rows)
+    rows = filter_performance_rows(rows, set(active["strategy"]), set(active["symbol"]), set(active["dte"]))
     closed_on = lambda trade: close_date(trade)
     year_rows = [trade for trade in rows if (day := closed_on(trade)) and day.year == today.year]
     recent_start = today - timedelta(days=90)
@@ -10486,6 +10536,8 @@ def other_trades_performance_payload(rows: list[JournalTrade], today: date) -> d
             }
             for trade in sorted(open_rows, key=lambda trade: trade.expiration)
         ],
+        "filters": active,
+        "filter_options": filter_options,
     }
 
 
@@ -10755,11 +10807,21 @@ def render_other_trades_dashboard_html(
 </main></body></html>"""
 
 
-def write_other_trades_dashboard(output: Path, account: str | None = None, month: str | None = None) -> Path:
-    month_start = parse_dashboard_month(month)
+def load_other_trades(account: str | None = None) -> list[JournalTrade]:
     trades = journal_db.list_trades({"limit": 100000}, DB_PATH)
     if account is not None:
         trades = [trade for trade in trades if trade.source_account == account]
+    return trades
+
+
+def other_trades_filtered_performance(account: str | None, filters: dict[str, list[str]]) -> dict[str, object]:
+    """Fresh, read-only performance payload for the dashboard's filter endpoint."""
+    return other_trades_performance_payload(other_trades_rows(load_other_trades(account), account), date.today(), filters)
+
+
+def write_other_trades_dashboard(output: Path, account: str | None = None, month: str | None = None) -> Path:
+    month_start = parse_dashboard_month(month)
+    trades = load_other_trades(account)
     rows = other_trades_rows(trades, account)
     snapshot_account = dashboard_account_for_rows(rows, account)
     snapshot = journal_db.latest_account_balance_snapshot(snapshot_account, DB_PATH) if snapshot_account else None
@@ -10810,7 +10872,11 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
 
         try:
             server_args = (output, Path(getattr(args, "screenshot_dir", DEFAULT_OTHER_TRADES_SCREENSHOT_DIR)), port, render_requested_month)
-            server_kwargs: dict[str, Any] = {"host": host}
+            account = getattr(args, "account", None)
+            server_kwargs: dict[str, Any] = {
+                "host": host,
+                "performance_data": lambda filters: other_trades_filtered_performance(account, filters),
+            }
             if sync_dashboard is not None:
                 server_kwargs["sync_dashboard"] = sync_dashboard
             server = create_dashboard_server(*server_args, **server_kwargs)

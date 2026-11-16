@@ -256,3 +256,57 @@ def test_dashboard_server_accepts_only_local_lan_and_tailnet_clients(tmp_path):
         assert not server.verify_request(None, ("82.71.1.223", 50000))
     finally:
         server.server_close()
+
+
+def test_dashboard_server_performance_endpoint(tmp_path):
+    dashboard = tmp_path / "dashboard.html"
+    dashboard.write_text("<html></html>", encoding="utf-8")
+    calls = []
+
+    def performance_data(filters):
+        calls.append(filters)
+        if "bad" in filters["dte"]:
+            raise ValueError("Unknown DTE filter 'bad'.")
+        return {"filters": filters, "periods": {}}
+
+    server = create_dashboard_server(dashboard, tmp_path / "screenshots", 0, performance_data=performance_data)
+    plain = create_dashboard_server(dashboard, tmp_path / "screenshots", 0)
+    threads = [threading.Thread(target=item.serve_forever, daemon=True) for item in (server, plain)]
+    for thread in threads:
+        thread.start()
+
+    def get(target, query, token):
+        headers = {"X-Dashboard-Token": token} if token else {}
+        request = urllib.request.Request(f"http://127.0.0.1:{target.server_port}/api/performance{query}", headers=headers)
+        try:
+            with urllib.request.urlopen(request) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        status, body = get(server, "?strategy=put-credit-spread&strategy=iron-condor&symbol=SPY&dte=0DTE", server.upload_token)
+        assert status == 200
+        assert body["filters"] == {"strategy": ["put-credit-spread", "iron-condor"], "symbol": ["SPY"], "dte": ["0DTE"]}
+
+        status, body = get(server, "", server.upload_token)
+        assert status == 200
+        assert body["filters"] == {"strategy": [], "symbol": [], "dte": []}
+
+        status, body = get(server, "?dte=0DTE", None)
+        assert status == 403 and "error" in body
+        status, body = get(server, "?dte=0DTE", "wrong-token")
+        assert status == 403 and "error" in body
+        assert len(calls) == 2
+
+        status, body = get(server, "?dte=bad", server.upload_token)
+        assert status == 400 and body == {"error": "Unknown DTE filter 'bad'."}
+
+        status, body = get(plain, "", plain.upload_token)
+        assert status == 404
+        assert body == {"error": "Performance data is not available on this dashboard."}
+    finally:
+        for item, thread in zip((server, plain), threads):
+            item.shutdown()
+            item.server_close()
+            thread.join(timeout=2)
