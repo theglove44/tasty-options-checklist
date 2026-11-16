@@ -10013,6 +10013,40 @@ def other_trades_close_monthly_net(trades: list[JournalTrade], year: int) -> dic
     return other_trades_monthly_net(trades, year)
 
 
+def other_trades_monthly_activity(trades: list[JournalTrade], year: int) -> dict[date, tuple[int, int]]:
+    """Positions opened and closed per calendar month, each counted by its own date."""
+    opened = {date(year, month, 1): 0 for month in range(1, 13)}
+    closed = dict(opened)
+    for trade in other_trades_rows(trades):
+        opened_on = journal_date(trade.opened_at)
+        if opened_on is not None and opened_on.year == year:
+            opened[opened_on.replace(day=1)] += 1
+        closed_on = journal_date(trade.closed_at)
+        if trade.status in {"CLOSED", "EXPIRED"} and closed_on is not None and closed_on.year == year:
+            closed[closed_on.replace(day=1)] += 1
+    return {month: (opened[month], closed[month]) for month in opened}
+
+
+def render_other_trades_month_cards(rows: list[JournalTrade], year: int, today: date) -> str:
+    monthly_net = other_trades_close_monthly_net(rows, year)
+    activity = other_trades_monthly_activity(rows, year)
+    cards: list[str] = []
+    ytd = 0.0
+    for month, net in monthly_net.items():
+        ytd = round(ytd + net, 2)
+        opened, closed = activity[month]
+        ytd_text = (
+            f'<em>YTD <b class="{pnl_class(ytd)}">{html.escape(format_monthly_net(ytd))}</b></em>'
+            if month <= today.replace(day=1) else "<em>YTD —</em>"
+        )
+        cards.append(
+            f'<a class="month-summary {pnl_class(net)}" href="?month={month:%Y-%m}&amp;view=calendar">'
+            f"<span>{month:%B}</span><strong>{html.escape(format_monthly_net(net))}</strong>"
+            f"{ytd_text}<small>{opened} opened · {closed} closed</small></a>"
+        )
+    return "".join(cards)
+
+
 def dashboard_account_for_rows(rows: list[JournalTrade], selected_account: str | None) -> str | None:
     if selected_account:
         return selected_account
@@ -10171,7 +10205,6 @@ def render_other_trades_dashboard_html(
     next_month = shift_dashboard_month(month_start, 1)
     previous_year = month_start.year - 1
     next_year = month_start.year + 1
-    monthly_net = other_trades_close_monthly_net(rows, month_start.year)
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     symbols = sorted({trade.symbol.upper() for trade in rows})
     strategies = sorted({trade.strategy_type for trade in rows})
@@ -10191,13 +10224,7 @@ def render_other_trades_dashboard_html(
             f"<small>{sum(day.trade_count for day in week if day.in_month)} trades</small></aside></div>"
         )
     history_rows = "".join(render_other_trade_history_row(trade) for trade in reversed(rows))
-    year_months = "".join(
-        (
-            f'<a class="month-summary {pnl_class(net)}" href="?month={month:%Y-%m}&amp;view=calendar">'
-            f"<span>{month:%B}</span><strong>{html.escape(format_monthly_net(net))}</strong></a>"
-        )
-        for month, net in monthly_net.items()
-    )
+    year_months = render_other_trades_month_cards(rows, month_start.year, date.today())
     return f"""<!doctype html>
 <html lang="en" data-upload-token="{DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER}">
 <head>
@@ -10228,7 +10255,7 @@ def render_other_trades_dashboard_html(
     .profit {{ color:var(--profit) }} .loss {{ color:var(--loss) }} .flat {{ color:var(--flat) }} .unknown,.unknown-note {{ color:var(--warn) }}
     .year-grid {{ display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px }}
     .month-summary {{ min-height:132px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);text-decoration:none }}
-    .month-summary span {{ color:var(--muted);font-size:.82rem;font-weight:800;text-transform:uppercase }} .month-summary strong {{ font-size:1.75rem }}
+    .month-summary span {{ color:var(--muted);font-size:.82rem;font-weight:800;text-transform:uppercase }} .month-summary strong {{ font-size:1.75rem }} .month-summary em {{ font-style:normal;color:var(--muted);font-size:.9rem;font-weight:700 }} .month-summary small {{ margin-top:0;font-weight:600 }}
     .month-summary.profit {{ border-color:#9bd7bc;background:#f2fbf6 }} .month-summary.loss {{ border-color:#f4aaa5;background:#fff5f4 }} .month-summary:hover {{ box-shadow:0 3px 12px rgba(31,41,51,.12) }}
     .filters {{ display:flex;gap:10px;align-items:end;margin-bottom:12px }} label {{ color:var(--muted);font-size:.78rem;font-weight:700 }} .performance-grid {{ display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0 }} .table-wrap h2 {{ padding:12px 12px 0;font-size:1rem }} .projection {{ border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:14px;margin-top:12px }} .projection p {{ color:var(--muted);line-height:1.45 }} .projection-values {{ display:flex;gap:24px }} .projection-values span {{ color:var(--muted) }} .projection-values strong {{ color:var(--ink);display:block;font-size:1.25rem }}
     select {{ display:block;margin-top:4px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font:inherit }}

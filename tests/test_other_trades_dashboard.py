@@ -14,7 +14,9 @@ from tasty_checklist import (
     equivalent_history_trade_exists,
     import_other_history_trades_csv,
     other_history_trades_from_records,
+    other_trades_monthly_activity,
     other_trades_monthly_net,
+    render_other_trades_month_cards,
     other_trades_rows,
     render_other_trades_dashboard_html,
     show_other_trades_dashboard,
@@ -186,6 +188,27 @@ def test_other_dashboard_close_month_totals_do_not_use_opening_month():
 
     assert monthly[date(2026, 1, 1)] == 0.0
     assert monthly[date(2026, 2, 1)] == 125.0
+
+
+def test_other_dashboard_month_cards_show_ytd_and_opened_closed_counts():
+    trades = [
+        replace(trade("SPY", 100.0, "2026-01-05T14:00:00+00:00"), closed_at="2026-02-03T14:00:00+00:00"),
+        trade("QQQ", -40.0, "2026-02-10T14:00:00+00:00"),
+        trade("IWM", None, "2026-02-12T14:00:00+00:00"),
+        trade("DIA", 25.0, "2026-04-02T14:00:00+00:00"),
+    ]
+
+    activity = other_trades_monthly_activity(trades, 2026)
+    cards = render_other_trades_month_cards(trades, 2026, date(2026, 4, 20))
+
+    assert activity[date(2026, 1, 1)] == (1, 0)
+    assert activity[date(2026, 2, 1)] == (2, 2)
+    assert activity[date(2026, 4, 1)] == (1, 1)
+    assert "1 opened · 0 closed" in cards
+    assert "2 opened · 2 closed" in cards
+    assert 'YTD <b class="profit">+$60</b>' in cards
+    assert 'YTD <b class="profit">+$85</b>' in cards
+    assert cards.count("<em>YTD —</em>") == 8
 
 
 def test_other_dashboard_renders_history_and_backfilled_metrics():
