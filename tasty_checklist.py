@@ -10102,13 +10102,32 @@ OTHER_PERFORMANCE_CSS = """
     .perf-tip { position:fixed; pointer-events:none; z-index:50; background:#1f2933; color:#fff; padding:7px 9px; border-radius:6px; font-size:.76rem; line-height:1.35; opacity:0; max-width:260px; font-variant-numeric:tabular-nums }
     .perf-tip b { display:block }
     .perf-empty { color:var(--muted); font-size:.82rem; padding:12px 0 }
+    .perf-filters { display:flex; gap:6px; align-items:center; flex-wrap:wrap } .perf-chips { display:contents } .perf-filter { position:relative }
+    .perf-add { border:1px dashed var(--line); background:var(--surface); color:var(--accent); border-radius:999px; padding:5px 11px; font:inherit; font-size:.8rem; font-weight:700; cursor:pointer }
+    .perf-add:hover:not(:disabled), .perf-add[aria-expanded="true"] { border-style:solid; border-color:var(--accent); background:var(--accent-soft) }
+    .perf-add:disabled { color:var(--muted); cursor:not-allowed; opacity:.6 }
+    .perf-add:focus-visible, .perf-chip button:focus-visible, .perf-clear:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+    .perf-pop { position:absolute; z-index:40; top:calc(100% + 6px); left:0; width:250px; max-width:calc(100vw - 32px); background:var(--surface); border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgba(31,41,51,.14); padding:8px }
+    .perf-pop .perf-search { width:100%; margin-bottom:6px } .perf-pop ul { list-style:none; margin:0; padding:0; max-height:280px; overflow:auto }
+    .perf-pop-head { display:flex; justify-content:space-between; padding:0 6px 4px; font-size:.7rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em }
+    .perf-pop label { display:grid; grid-template-columns:16px 1fr auto; gap:8px; align-items:center; padding:5px 6px; border-radius:5px; font-size:.82rem; font-weight:500; color:var(--ink); cursor:pointer }
+    .perf-pop label:hover, .perf-pop label:focus-within { background:#f5f3ee } .perf-pop input[type=checkbox] { margin:0; accent-color:var(--accent) }
+    .perf-pop label em { font-style:normal; color:#98a2b3; font-size:.74rem; font-variant-numeric:tabular-nums } .perf-pop p { margin:6px; font-size:.78rem; color:var(--muted) }
+    .perf-chip { display:inline-flex; align-items:center; gap:2px; background:var(--accent-soft); color:var(--accent); border-radius:999px; padding:3px 3px 3px 10px; font-size:.8rem; font-weight:700 }
+    .perf-chip b { font-weight:600; color:var(--muted) }
+    .perf-chip button { border:0; background:transparent; color:inherit; width:20px; height:20px; border-radius:50%; font:inherit; font-size:1rem; line-height:1; cursor:pointer } .perf-chip button:hover { background:#d5e0ec }
+    .perf-clear { border:0; background:transparent; color:var(--muted); font:inherit; font-size:.78rem; font-weight:700; text-decoration:underline; cursor:pointer; padding:4px }
+    .perf-filter-msg { font-size:.76rem; color:var(--muted) } .perf-filter-msg.error { color:var(--loss); font-weight:650 }
+    .perf-filtered { flex-basis:100%; font-size:.8rem; font-weight:700; color:var(--accent) } .perf-filtered small { display:inline; margin-left:6px; font-weight:500 }
+    .perf[aria-busy="true"] > :not(.perf-toolbar) { opacity:.5; transition:opacity .15s }
     @media(max-width:1100px) { .perf-kpis { grid-template-columns:repeat(3,1fr) } .perf-g21,.perf-g111 { grid-template-columns:1fr } }
     @media(max-width:560px) { .perf-kpis { grid-template-columns:repeat(2,1fr) } .perf-split { grid-template-columns:1fr } }
 """
 
 OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   const panel = document.querySelector('[data-panel="performance"]');
-  const DATA = JSON.parse(document.getElementById('perf-data').textContent);
+  const INITIAL = JSON.parse(document.getElementById('perf-data').textContent);
+  let DATA = INITIAL;
   const $ = (s, r=panel) => r.querySelector(s), $$ = (s, r=panel) => [...r.querySelectorAll(s)];
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const money = v => v == null ? '—' : (v < 0 ? '−$' : v > 0 ? '+$' : '$') + Math.abs(Math.round(v)).toLocaleString('en-US');
@@ -10123,7 +10142,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   const showTip = (e, html) => { tip.innerHTML = html; tip.style.opacity = 1; tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px'; tip.style.top = (e.clientY + 14) + 'px'; };
   const hideTip = () => { tip.style.opacity = 0; };
   const hover = (node, html) => { node.addEventListener('mousemove', e => showTip(e, html)); node.addEventListener('mouseleave', hideTip); };
-  const empty = (host, text='No closed trades with known P/L in this period.') => { host.innerHTML = `<div class="perf-empty">${text}</div>`; };
+  const empty = (host, text=isFiltered() ? 'No closed trades with known P/L match these filters in this period.' : 'No closed trades with known P/L in this period.') => { host.innerHTML = `<div class="perf-empty">${text}</div>`; };
   // The page reloads itself on a timer, so the chosen period and open scorecards live in the URL.
   const params = new URLSearchParams(location.search);
   let period = DATA.periods[params.get('perf')] ? params.get('perf') : 'all';
@@ -10131,6 +10150,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   const remember = () => {
     const url = new URL(location.href), open = $$('[data-perf-details]').filter(d => d.open).map(d => d.dataset.perfDetails);
     url.searchParams.set('perf', period); url.searchParams.set('perfOpen', open.join(','));
+    DIMS.forEach(([d,, p]) => chosen[d].length ? url.searchParams.set(p, chosen[d].join(',')) : url.searchParams.delete(p));
     history.replaceState(null, '', url);
   };
   (params.get('perfOpen') || '').split(',').forEach(name => { const d = name && $(`[data-perf-details="${name}"]`); if (d) d.open = true; });
@@ -10200,7 +10220,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
 
   function months(host) {
     const m = P().months; host.innerHTML = '';
-    if (!m.length) return empty(host);
+    if (!m.some(row => row.n)) return empty(host);
     const H = 190, W = host.clientWidth || 400, padL = 46, padB = 18, max = Math.max(1, ...m.map(row => Math.abs(row.net)));
     const svg = el('svg', { viewBox:`0 0 ${W} ${H}`, height:H, role:'img', 'aria-label':'Net P/L by close month' }, host);
     const mid = (H - padB) / 2, s = v => v / max * (mid - 6), bw = (W - padL) / m.length;
@@ -10264,7 +10284,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
 
   function openRisk() {
     const rows = DATA.open, host = $('[data-perf-open]');
-    if (!rows.length) return empty(host, 'No open trades.');
+    if (!rows.length) return empty(host, isFiltered() ? 'No open trades match these filters.' : 'No open trades.');
     const known = rows.filter(r => r.risk != null).reduce((a, r) => a + r.risk, 0), unknown = rows.filter(r => r.risk == null).length;
     host.innerHTML = rows.map(r => `<div><span><b>${esc(r.symbol)}</b> ${esc(r.strategy)} <small>exp ${esc(r.expiration)}</small></span><span>${esc(r.risk_text)}</span></div>`).join('')
       + `<div class="total"><b>Total known risk</b><b>${plain(known)}${unknown ? ` + ${unknown} undefined/unknown` : ''}</b></div>`;
@@ -10274,7 +10294,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
     if (panel.hidden) return;
     const p = P(), groups = p.groups, symbols = groups.symbol;
     $$('[data-perf-period]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.perfPeriod === period)));
-    kpis(); insights();
+    kpis(); insights(); filteredLine();
     equity($('[data-perf-chart="equity"]'), 330); months($('[data-perf-chart="months"]')); hist($('[data-perf-chart="hist"]'));
     rank($('[data-perf-rank="strategy"]'), p.strategy_compact);
     rank($('[data-perf-rank="dte"]'), groups.dte, { min:5 }); rank($('[data-perf-rank="hold"]'), groups.hold, { min:5 }); rank($('[data-perf-rank="weekday"]'), groups.weekday, { min:5 });
@@ -10283,6 +10303,126 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
     rank($('[data-perf-rank="symbol-worst"]'), symbols.filter(r => r.net < 0).reverse().slice(0, 7), { max:top });
     $('[data-perf-symbol-count]').textContent = `${symbols.length} traded · best and worst 7`;
     table('strategy'); table('symbol'); openRisk();
+  }
+
+  // Strategy / symbol / DTE filters. The server recomputes the whole payload for a filter set,
+  // so the page only swaps DATA and redraws. Selections live in the URL to survive the reload timer.
+  const DIMS = [['strategy', 'Strategy', 'perfStrategy'], ['symbol', 'Symbol', 'perfSymbol'], ['dte', 'DTE', 'perfDte']];
+  const OPTIONS = INITIAL.filter_options || null;
+  const token = document.documentElement.dataset.uploadToken || '';
+  // Not the literal placeholder: the server swaps every copy of it in the page, this script included.
+  const served = !!token && !token.startsWith('__');
+  const labels = Object.fromEntries(DIMS.map(([d]) => [d, new Map(((OPTIONS || {})[d] || []).map(o => [o.key, o.label]))]));
+  const tidy = (d, keys) => ((OPTIONS || {})[d] || []).map(o => o.key).filter(k => keys.includes(k));
+  const copy = f => Object.fromEntries(DIMS.map(([d]) => [d, [...f[d]]]));
+  const same = (a, b) => DIMS.every(([d]) => a[d].join(',') === b[d].join(','));
+  let applied = Object.fromEntries(DIMS.map(([d]) => [d, tidy(d, (INITIAL.filters || {})[d] || [])]));
+  let chosen = OPTIONS && served ? Object.fromEntries(DIMS.map(([d,, p]) => [d, tidy(d, (params.get(p) || '').split(','))])) : copy(applied);
+  const isFiltered = () => DIMS.some(([d]) => applied[d].length);
+  const msgHost = $('[data-perf-filter-msg]'), chipsHost = $('[data-perf-chips]'), clearButton = $('[data-perf-clear]');
+  const message = (text, error=false) => { msgHost.textContent = text; msgHost.classList.toggle('error', error); };
+  const describe = (f, d) => { const keys = f[d];
+    return keys.length > 4 ? `${keys.length} ${d === 'symbol' ? 'symbols' : d === 'strategy' ? 'strategies' : 'DTE buckets'}` : keys.map(k => labels[d].get(k) || k).join(' or '); };
+
+  function filteredLine() {
+    const host = $('[data-perf-filtered]'), parts = DIMS.filter(([d]) => applied[d].length).map(([d]) => describe(applied, d));
+    host.hidden = !parts.length;
+    host.innerHTML = parts.length ? `Filtered: ${esc(parts.join(' · '))}<small>Every number below covers matching trades only.</small>` : '';
+  }
+
+  const failure = (status, body) => status === 403 ? 'The dashboard rejected the request; reload the page.'
+    : status === 404 ? "This dashboard server doesn't support filters yet."
+    : status === 400 ? `Filter not accepted${body && body.error ? ': ' + body.error : ''}.`
+    : status ? `Server error (${status}).` : "Couldn't reach the dashboard server.";
+  let requestId = 0, controller = null, pending = null;
+  async function load() {
+    clearTimeout(pending); controller && controller.abort();
+    const id = ++requestId, want = copy(chosen);
+    if (!DIMS.some(([d]) => want[d].length) && !DIMS.some(([d]) => (INITIAL.filters || {})[d]?.length)) {
+      // Back to no filters: the page's own embedded data is already the unfiltered answer.
+      DATA = INITIAL; applied = want; panel.removeAttribute('aria-busy'); message(''); return draw();
+    }
+    const query = new URLSearchParams(); DIMS.forEach(([d]) => want[d].forEach(k => query.append(d, k)));
+    controller = new AbortController(); panel.setAttribute('aria-busy', 'true'); message('Updating…');
+    let status = 0, body = null;
+    try {
+      const response = await fetch('/api/performance?' + query, { headers:{ 'X-Dashboard-Token':token }, cache:'no-store', signal:controller.signal });
+      status = response.status; body = await response.json().catch(() => null);
+      if (id !== requestId) return;
+      if (!response.ok || !body || !body.periods) throw new Error();
+      DATA = body; applied = want; if (!DATA.periods[period]) period = 'all';
+      panel.removeAttribute('aria-busy'); message(''); draw();
+    } catch (error) {
+      if (id !== requestId || (error && error.name === 'AbortError')) return;
+      chosen = copy(applied); remember(); renderChips(); panel.removeAttribute('aria-busy');
+      message(`${status >= 200 && status < 300 ? 'Unexpected reply from the server.' : failure(status, body)} Showing the previous results.`, true);
+    }
+  }
+  const changed = (wait=0) => { remember(); renderChips(); clearTimeout(pending); pending = setTimeout(load, wait); };
+
+  const chip = (d, name, text, key, title='') => `<span class="perf-chip"${title ? ` title="${esc(title)}"` : ''}><span><b>${name}:</b> ${esc(text)}</span><button type="button" data-chip-dim="${d}"${key == null ? '' : ` data-chip-key="${esc(key)}"`} aria-label="Remove ${name} filter ${esc(text)}">×</button></span>`;
+  function renderChips() {
+    const parts = [];
+    DIMS.forEach(([d, name]) => {
+      const keys = chosen[d];
+      if (keys.length > 3) parts.push(chip(d, name, `${keys.length} selected`, null, keys.map(k => labels[d].get(k)).join(', ')));
+      else keys.forEach(k => parts.push(chip(d, name, labels[d].get(k) || k, k)));
+    });
+    chipsHost.innerHTML = parts.join(''); clearButton.hidden = !parts.length;
+    if (openDim) syncChecks(openDim);
+  }
+
+  let openDim = null;
+  const pop = d => $(`#perf-pop-${d}`), trigger = d => $(`[data-perf-filter="${d}"] .perf-add`);
+  const syncChecks = d => $$('input[type=checkbox]', pop(d)).forEach(box => { box.checked = chosen[d].includes(box.value); });
+  const visibleBoxes = d => $$('li:not([hidden]) input[type=checkbox]', pop(d));
+  function closePop(focus=false) {
+    if (!openDim) return; const d = openDim; openDim = null;
+    pop(d).hidden = true; trigger(d).setAttribute('aria-expanded', 'false'); if (focus) trigger(d).focus();
+  }
+  function openPop(d) {
+    closePop(); openDim = d; syncChecks(d); pop(d).hidden = false; trigger(d).setAttribute('aria-expanded', 'true');
+    ($('.perf-search', pop(d)) || visibleBoxes(d)[0])?.focus();
+  }
+  if (OPTIONS) {
+    $('[data-perf-filters]').hidden = false;
+    DIMS.forEach(([d, name]) => {
+      const host = pop(d), options = OPTIONS[d] || [];
+      host.innerHTML = (d === 'symbol' ? `<input type="search" class="perf-search" placeholder="Search symbols…" aria-label="Search symbols">` : '')
+        + `<div class="perf-pop-head"><span>${name}</span><span>Closed trades</span></div>`
+        + (options.length ? `<ul>${options.map(o => `<li data-label="${esc(String(o.label).toLowerCase())}"><label><input type="checkbox" value="${esc(o.key)}"><span>${esc(o.label)}</span><em>${o.n}</em></label></li>`).join('')}</ul>` : '')
+        + `<p${options.length ? ' hidden' : ''} data-perf-pop-empty>${options.length ? 'No matches.' : 'Nothing to filter yet.'}</p>`;
+      trigger(d).addEventListener('click', () => openDim === d ? closePop(true) : openPop(d));
+      host.addEventListener('change', e => {
+        if (!e.target.matches('input[type=checkbox]')) return;
+        chosen[d] = tidy(d, e.target.checked ? [...chosen[d], e.target.value] : chosen[d].filter(k => k !== e.target.value));
+        changed(250);
+      });
+      const search = $('.perf-search', host);
+      search && search.addEventListener('input', () => {
+        const q = search.value.trim().toLowerCase(); let shown = 0;
+        $$('li', host).forEach(li => { li.hidden = !li.dataset.label.includes(q); shown += !li.hidden; });
+        $('[data-perf-pop-empty]', host).hidden = shown > 0;
+      });
+      host.addEventListener('keydown', e => {
+        const boxes = [search, ...visibleBoxes(d)].filter(Boolean), i = boxes.indexOf(document.activeElement);
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); boxes[Math.max(0, Math.min(boxes.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus(); }
+        else if (e.key === 'Enter' && e.target === search) { e.preventDefault(); visibleBoxes(d)[0]?.click(); }
+      });
+      $(`[data-perf-filter="${d}"]`).addEventListener('focusout', e => { if (openDim === d && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) closePop(); });
+    });
+    document.addEventListener('mousedown', e => { if (openDim && !$(`[data-perf-filter="${openDim}"]`).contains(e.target)) closePop(); });
+    panel.addEventListener('keydown', e => { if (e.key === 'Escape' && openDim) { e.preventDefault(); closePop(true); } });
+    chipsHost.addEventListener('click', e => {
+      const button = e.target.closest('button[data-chip-dim]'); if (!button) return;
+      const d = button.dataset.chipDim, key = button.dataset.chipKey;
+      chosen[d] = key == null ? [] : chosen[d].filter(k => k !== key);
+      changed(); trigger(d).focus();
+    });
+    clearButton.addEventListener('click', () => { DIMS.forEach(([d]) => { chosen[d] = []; }); changed(); trigger('strategy').focus(); });
+    renderChips();
+    if (!served) { DIMS.forEach(([d]) => { trigger(d).disabled = true; }); message('Filters need the served dashboard, not a saved copy of the page.'); }
+    else if (!same(chosen, applied)) load();
   }
 
   $$('[data-perf-period]').forEach(button => button.addEventListener('click', () => {
@@ -10572,8 +10712,14 @@ def render_other_trades_performance_html(
         f'<button type="button" data-perf-period="{key}" aria-pressed="{str(key == "all").lower()}">{html.escape(str(period["label"]))}</button>'
         for key, period in payload["periods"].items()
     )
+    # The page script fills the popovers and reveals this block only when the payload carries filter_options.
+    filter_controls = "".join(
+        f'<div class="perf-filter" data-perf-filter="{key}"><button type="button" class="perf-add" aria-haspopup="true" aria-expanded="false" '
+        f'aria-controls="perf-pop-{key}">+ {label}</button><div class="perf-pop" id="perf-pop-{key}" role="dialog" aria-label="Filter by {label}" hidden></div></div>'
+        for key, label in (("strategy", "Strategy"), ("symbol", "Symbol"), ("dte", "DTE"))
+    )
     return f'''<section data-panel="performance" class="perf" hidden>
-    <div class="perf-toolbar"><div class="perf-seg" role="group" aria-label="Performance period">{period_buttons}</div><span data-perf-coverage></span></div>
+    <div class="perf-toolbar"><div class="perf-seg" role="group" aria-label="Performance period">{period_buttons}</div><div class="perf-filters" data-perf-filters hidden>{filter_controls}<span class="perf-chips" data-perf-chips></span><button type="button" class="perf-clear" data-perf-clear hidden>Clear all</button><span class="perf-filter-msg" data-perf-filter-msg role="status" aria-live="polite"></span></div><span data-perf-coverage></span><div class="perf-filtered" data-perf-filtered hidden></div></div>
     <div class="perf-kpis" data-perf-kpis></div>
     <div class="perf-grid perf-g21">
       <div class="perf-card"><div class="perf-head"><h2>Equity curve &amp; drawdown</h2><small>Cumulative realised P/L by close date · hover for each trade</small></div><div data-perf-chart="equity"></div></div>

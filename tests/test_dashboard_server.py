@@ -267,6 +267,8 @@ def test_dashboard_server_performance_endpoint(tmp_path):
         calls.append(filters)
         if "bad" in filters["dte"]:
             raise ValueError("Unknown DTE filter 'bad'.")
+        if "LOCKED" in filters["symbol"]:
+            raise RuntimeError("database is locked")
         return {"filters": filters, "periods": {}}
 
     server = create_dashboard_server(dashboard, tmp_path / "screenshots", 0, performance_data=performance_data)
@@ -301,6 +303,9 @@ def test_dashboard_server_performance_endpoint(tmp_path):
 
         status, body = get(server, "?dte=bad", server.upload_token)
         assert status == 400 and body == {"error": "Unknown DTE filter 'bad'."}
+
+        status, body = get(server, "?symbol=LOCKED", server.upload_token)
+        assert status == 500 and body == {"error": "Could not read the journal. Try again in a moment."}
 
         status, body = get(plain, "", plain.upload_token)
         assert status == 404

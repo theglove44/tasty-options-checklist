@@ -179,6 +179,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
+            except Exception:  # e.g. a locked journal; the page keeps its current numbers
+                self.send_json({"error": "Could not read the journal. Try again in a moment."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
             self.send_json(payload)
             return
         if path in {"/", f"/{self.server.dashboard_path.name}"}:

@@ -1208,3 +1208,21 @@ def test_performance_page_embeds_unfiltered_filter_keys():
 
     assert payload["filters"] == {"strategy": [], "symbol": [], "dte": []}
     assert [option["key"] for option in payload["filter_options"]["symbol"]] == ["SPY", "IWM", "QQQ"]
+
+def test_performance_filter_chips_are_wired_into_the_page():
+    rendered = render_other_trades_dashboard_html([trade("SPY")], date(2026, 6, 1))
+
+    assert '<div class="perf-filters" data-perf-filters hidden>' in rendered
+    for key, label in (("strategy", "Strategy"), ("symbol", "Symbol"), ("dte", "DTE")):
+        assert f'data-perf-filter="{key}"' in rendered
+        assert f'aria-controls="perf-pop-{key}">+ {label}</button>' in rendered
+        assert f'id="perf-pop-{key}"' in rendered
+    for hook in ("data-perf-chips", "data-perf-clear", "data-perf-filter-msg", "data-perf-filtered"):
+        assert hook in rendered
+    for param in ("perfStrategy", "perfSymbol", "perfDte"):
+        assert f"'{param}'" in rendered
+    assert "fetch('/api/performance?' + query" in rendered
+    assert "'X-Dashboard-Token':token" in rendered
+    # The server rewrites every copy of the placeholder, so the served check must not compare against it.
+    assert "!token.startsWith('__')" in rendered
+    assert "INITIAL.filter_options" in rendered
