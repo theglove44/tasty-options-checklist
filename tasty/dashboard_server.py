@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
 MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
 MAX_NOTE_BYTES = 16 * 1024
+PERFORMANCE_FILTER_GROUPS = ("strategy", "symbol", "dte")
 SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
 META_REFRESH_PATTERN = re.compile(r"\s*<meta\b[^>]*http-equiv=[\"']refresh[\"'][^>]*>", re.IGNORECASE)
@@ -129,6 +130,7 @@ class DashboardServer(ThreadingHTTPServer):
     screenshot_dir: Path
     upload_token: str
     render_month: Callable[[str], str] | None
+    performance_data: Callable[[dict[str, list[str]]], dict] | None
     sync_controller: DashboardSyncController
 
     def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
@@ -162,6 +164,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Invalid dashboard action token."}, HTTPStatus.FORBIDDEN)
                 return
             self.send_json(self.server.sync_controller.snapshot())
+            return
+        if path == "/api/performance":
+            if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+                self.send_json({"error": "Invalid dashboard action token."}, HTTPStatus.FORBIDDEN)
+                return
+            if self.server.performance_data is None:
+                self.send_json({"error": "Performance data is not available on this dashboard."}, HTTPStatus.NOT_FOUND)
+                return
+            query = parse_qs(parsed_url.query)
+            filters = {group: query.get(group, []) for group in PERFORMANCE_FILTER_GROUPS}
+            try:
+                payload = self.server.performance_data(filters)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self.send_json(payload)
             return
         if path in {"/", f"/{self.server.dashboard_path.name}"}:
             try:
@@ -318,12 +336,14 @@ def create_dashboard_server(
     render_month: Callable[[str], str] | None = None,
     host: str = "127.0.0.1",
     sync_dashboard: Callable[[], DashboardSyncResult] | None = None,
+    performance_data: Callable[[dict[str, list[str]]], dict] | None = None,
 ) -> DashboardServer:
     server = DashboardServer((host, port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
     server.screenshot_dir = screenshot_dir.resolve()
     server.upload_token = secrets.token_urlsafe(32)
     server.render_month = render_month
+    server.performance_data = performance_data
     server.sync_controller = DashboardSyncController(sync_dashboard)
     return server
 

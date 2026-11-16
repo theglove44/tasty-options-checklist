@@ -930,7 +930,7 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
 
     captured = {}
 
-    def fake_create(path, screenshot_dir, port, render_month, host="127.0.0.1", sync_dashboard=None):
+    def fake_create(path, screenshot_dir, port, render_month, host="127.0.0.1", sync_dashboard=None, performance_data=None):
         captured["path"] = path
         captured["port"] = port
         captured["host"] = host
@@ -985,6 +985,65 @@ def test_other_dashboard_passes_background_sync_callback(monkeypatch, tmp_path):
     show_other_trades_dashboard(Namespace(output=str(output), account="acct", month=None, serve=True, port=8766, open=False, dashboard_sync_enabled=True))
 
     assert callable(captured["sync_dashboard"])
+
+
+def test_other_dashboard_performance_callback_reads_journal_fresh_and_scopes_account(monkeypatch, tmp_path):
+    output = tmp_path / "other-dashboard.html"
+    captured = {}
+    journal = [replace(trade("SPY", 100.0), trade_id="a-spy", source_account="acct")]
+    reads = []
+
+    def fake_list_trades(filters, db_path):
+        reads.append(db_path)
+        return list(journal)
+
+    class FakeServer:
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    def fake_create(*args, **kwargs):
+        captured.update(kwargs)
+        return FakeServer()
+
+    monkeypatch.setattr(checklist_module, "write_other_trades_dashboard", lambda path, account=None, month=None: path)
+    monkeypatch.setattr(checklist_module, "create_dashboard_server", fake_create)
+    monkeypatch.setattr(checklist_module.journal_db, "list_trades", fake_list_trades)
+    show_other_trades_dashboard(Namespace(output=str(output), account="acct", month=None, serve=True, port=8766, open=False))
+
+    journal.append(replace(trade("QQQ", 40.0), trade_id="a-qqq", source_account="acct"))
+    journal.append(replace(trade("SPY", 999.0), trade_id="b-spy", source_account="other"))
+    payload = captured["performance_data"]({"symbol": ["SPY"]})
+
+    assert reads == [checklist_module.DB_PATH]
+    assert payload["filters"] == {"strategy": [], "symbol": ["SPY"], "dte": []}
+    assert payload["periods"]["all"]["summary"]["net"] == 100.0
+    assert [option["key"] for option in payload["filter_options"]["symbol"]] == ["QQQ", "SPY"]
+
+
+def test_index_zero_dte_dashboard_has_no_performance_endpoint(monkeypatch, tmp_path):
+    output = tmp_path / "dashboard.html"
+    output.write_text("ok")
+    captured = {}
+
+    class FakeServer:
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    def fake_create(*args, **kwargs):
+        captured.update(kwargs)
+        return FakeServer()
+
+    monkeypatch.setattr(checklist_module, "write_zero_dte_dashboard", lambda args: output)
+    monkeypatch.setattr(checklist_module, "create_dashboard_server", fake_create)
+    checklist_module.show_zero_dte_dashboard(Namespace(serve=True, port=8765, open=False, screenshot_dir=str(tmp_path / "s")))
+
+    assert captured and "performance_data" not in captured
 
 
 def test_dashboard_sync_lock_refuses_contention_and_releases(monkeypatch, tmp_path):
@@ -1073,3 +1132,79 @@ def test_compact_strategy_chart_pools_rarely_traded_strategies():
 
     assert [row["label"] for row in compact] == ["Put credit spread", "Other (small samples)"]
     assert compact[1]["n"] == 2 and compact[1]["net"] == 25.0
+
+
+def performance_filter_rows() -> list[JournalTrade]:
+    return [
+        replace(trade("SPY", 100.0), trade_id="spy-pcs"),
+        replace(trade("SPY", -50.0), trade_id="spy-ic", strategy_type="iron-condor", dte_at_entry=0),
+        replace(trade("QQQ", 40.0), trade_id="qqq-pcs", dte_at_entry=5),
+        replace(trade("IWM", 30.0), trade_id="iwm-ic", strategy_type="iron-condor"),
+        replace(trade("spy", None), trade_id="spy-open"),
+    ]
+
+
+def test_filter_performance_rows_ors_within_and_ands_across_dimensions():
+    rows = performance_filter_rows()
+    ids = lambda items: [item.trade_id for item in items]
+
+    assert ids(checklist_module.filter_performance_rows(rows, set(), set(), set())) == ids(rows)
+    assert ids(checklist_module.filter_performance_rows(rows, {"put-credit-spread", "iron-condor"}, set(), set())) == ids(rows)
+    assert ids(checklist_module.filter_performance_rows(rows, set(), {"SPY", "QQQ"}, set())) == ["spy-pcs", "spy-ic", "qqq-pcs", "spy-open"]
+    assert ids(checklist_module.filter_performance_rows(rows, {"iron-condor"}, {"SPY"}, set())) == ["spy-ic"]
+    assert ids(checklist_module.filter_performance_rows(rows, set(), {"SPY"}, {"31+"})) == ["spy-pcs", "spy-open"]
+    assert checklist_module.filter_performance_rows(rows, {"no-such-strategy"}, set(), set()) == []
+
+
+def test_performance_payload_echoes_filters_and_builds_options_from_unfiltered_rows():
+    rows = performance_filter_rows()
+    unfiltered = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30))
+
+    assert unfiltered["filters"] == {"strategy": [], "symbol": [], "dte": []}
+    assert unfiltered["filter_options"] == {
+        "strategy": [
+            {"key": "iron-condor", "label": "Iron condor", "n": 2},
+            {"key": "put-credit-spread", "label": "Put credit spread", "n": 2},
+        ],
+        "symbol": [
+            {"key": "SPY", "label": "SPY", "n": 2},
+            {"key": "IWM", "label": "IWM", "n": 1},
+            {"key": "QQQ", "label": "QQQ", "n": 1},
+        ],
+        "dte": [
+            {"key": "0DTE", "label": "0 DTE", "n": 1},
+            {"key": "1-7", "label": "1–7 DTE", "n": 1},
+            {"key": "31+", "label": "31+ DTE", "n": 2},
+        ],
+    }
+
+    filtered = checklist_module.other_trades_performance_payload(
+        rows, date(2026, 6, 30), {"symbol": ["spy"], "strategy": ["put-credit-spread"]},
+    )
+    assert filtered["filters"] == {"strategy": ["put-credit-spread"], "symbol": ["SPY"], "dte": []}
+    assert filtered["filter_options"] == unfiltered["filter_options"]
+    assert filtered["periods"]["all"]["summary"]["n"] == 1
+    assert filtered["periods"]["all"]["summary"]["net"] == 100.0
+    assert [item["symbol"] for item in filtered["open"]] == ["SPY"]
+
+    no_open = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30), {"symbol": ["QQQ"]})
+    assert no_open["open"] == []
+
+
+def test_performance_payload_rejects_unknown_dte_bucket():
+    import pytest
+
+    with pytest.raises(ValueError, match="Unknown DTE filter"):
+        checklist_module.other_trades_performance_payload(performance_filter_rows(), date(2026, 6, 30), {"dte": ["2-5"]})
+
+
+def test_performance_page_embeds_unfiltered_filter_keys():
+    import json as json_module
+    import re
+
+    rendered = checklist_module.render_other_trades_performance_html(performance_filter_rows(), None, date(2026, 6, 30))
+    embedded = re.search(r'<script type="application/json" id="perf-data">(.*?)</script>', rendered).group(1)
+    payload = json_module.loads(embedded.replace("<\\/", "</"))
+
+    assert payload["filters"] == {"strategy": [], "symbol": [], "dte": []}
+    assert [option["key"] for option in payload["filter_options"]["symbol"]] == ["SPY", "IWM", "QQQ"]
