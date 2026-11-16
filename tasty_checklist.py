@@ -9980,18 +9980,19 @@ def other_trades_rows(trades: list[JournalTrade], account: str | None = None) ->
 def build_other_trades_calendar(trades: list[JournalTrade], month_start: date) -> ZeroDteCalendar:
     end = month_end(month_start)
     grouped: dict[date, list[JournalTrade]] = {}
+    # Placed on the close date so day, week and month totals match the close-month view.
     for trade in other_trades_rows(trades):
-        opened_on = journal_date(trade.opened_at)
-        if opened_on is not None and month_start <= opened_on <= end:
-            grouped.setdefault(opened_on, []).append(trade)
+        closed_on = journal_date(trade.closed_at)
+        if trade.status in {"CLOSED", "EXPIRED"} and closed_on is not None and month_start <= closed_on <= end:
+            grouped.setdefault(closed_on, []).append(trade)
     cal = calendar.Calendar(firstweekday=calendar.MONDAY)
     weeks: list[tuple[ZeroDteCalendarDay, ...]] = []
     for week in cal.monthdatescalendar(month_start.year, month_start.month):
         days: list[ZeroDteCalendarDay] = []
         for day in week:
             rows = tuple(grouped.get(day, [])) if day.month == month_start.month else ()
-            realised = round(sum(float(trade.realised_pnl or 0) for trade in realized_trades(list(rows))), 2)
-            unknown = sum(1 for trade in realized_trades(list(rows)) if trade.realised_pnl is None)
+            realised = round(sum(float(trade.realised_pnl or 0) for trade in rows), 2)
+            unknown = sum(1 for trade in rows if trade.realised_pnl is None)
             days.append(ZeroDteCalendarDay(day, day.month == month_start.month, rows, realised, unknown))
         weeks.append(tuple(days))
     return ZeroDteCalendar("OTHER", month_start, tuple(weeks))

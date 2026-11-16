@@ -971,3 +971,20 @@ def test_dashboard_sync_lock_refuses_contention_and_releases(monkeypatch, tmp_pa
             assert second is False
     with checklist_module.dashboard_sync_lock() as released:
         assert released is True
+
+
+def test_other_dashboard_calendar_places_trades_on_close_date_and_matches_close_month():
+    opened_march = replace(trade("INTC", -398.0, "2026-03-27T14:00:00+00:00"), closed_at="2026-04-24T15:00:00+00:00")
+    closes_in_may = replace(trade("MRVL", 89.0, "2026-04-23T14:00:00+00:00"), closed_at="2026-05-20T15:00:00+00:00")
+    same_day = trade("XSP", 38.0, "2026-04-10T14:00:00+00:00")
+    still_open = trade("IWM", None, "2026-04-15T14:00:00+00:00")
+    rows = [opened_march, closes_in_may, same_day, still_open]
+
+    april = build_other_trades_calendar(rows, date(2026, 4, 1))
+    month_total = sum(day.realised_pnl for day in april.days.values() if day.in_month)
+
+    assert april.days[date(2026, 4, 24)].realised_pnl == -398.0
+    assert april.days[date(2026, 4, 23)].trade_count == 0
+    assert april.days[date(2026, 4, 15)].trade_count == 0
+    assert april.trade_count == 2
+    assert month_total == other_trades_monthly_net(rows, 2026)[date(2026, 4, 1)] == -360.0
