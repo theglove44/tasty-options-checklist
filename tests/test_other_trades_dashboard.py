@@ -931,7 +931,10 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
 
     captured = {}
 
-    def fake_create(path, screenshot_dir, port, render_month, host="127.0.0.1", sync_dashboard=None, performance_data=None):
+    def fake_create(
+        path, screenshot_dir, port, render_month, host="127.0.0.1",
+        sync_dashboard=None, performance_data=None, performance_report=None,
+    ):
         captured["path"] = path
         captured["port"] = port
         captured["host"] = host
@@ -1044,7 +1047,7 @@ def test_index_zero_dte_dashboard_has_no_performance_endpoint(monkeypatch, tmp_p
     monkeypatch.setattr(checklist_module, "create_dashboard_server", fake_create)
     checklist_module.show_zero_dte_dashboard(Namespace(serve=True, port=8765, open=False, screenshot_dir=str(tmp_path / "s")))
 
-    assert captured and "performance_data" not in captured
+    assert captured and "performance_data" not in captured and "performance_report" not in captured
 
 
 def test_dashboard_sync_lock_refuses_contention_and_releases(monkeypatch, tmp_path):
@@ -1229,3 +1232,149 @@ def test_performance_filter_chips_are_wired_into_the_page():
     assert "if (!loadedOnce) return message(" in rendered
     assert "controller && controller.abort(); pending = setTimeout(load, wait)" in rendered
     assert "INITIAL.filter_options" in rendered
+
+
+def test_performance_payload_includes_calendar_year_periods_loss_severity_and_plan_adherence():
+    rows = [
+        # 2025: 45 DTE winner closed >=21 DTE remaining, and a small <25% max-risk loss.
+        replace(
+            trade("SPY", 60.0, "2025-05-01T14:00:00+00:00"),
+            trade_id="y25-win",
+            closed_at="2025-05-12T14:00:00+00:00",
+            expiration="2025-06-20",
+            dte_at_entry=50,
+            max_risk=300.0,
+        ),
+        replace(
+            trade("QQQ", -45.0, "2025-06-01T14:00:00+00:00"),
+            trade_id="y25-small-loss",
+            closed_at="2025-06-15T14:00:00+00:00",
+            expiration="2025-07-18",
+            dte_at_entry=47,
+            max_risk=300.0,
+        ),
+        # 2026: 45 DTE held past 21 DTE + rolled 3-order iron condor at >=90% max risk, plus a 0DTE loss and a 2-order calendar win.
+        replace(
+            trade("INTC", -280.0, "2026-03-27T14:00:00+00:00"),
+            trade_id="y26-rolled-ic",
+            strategy_type="iron-condor",
+            closed_at="2026-04-28T14:00:00+00:00",
+            expiration="2026-05-15",
+            dte_at_entry=49,
+            max_risk=300.0,
+            tags="[OTHER-TRADES] [MULTI-ORDER-LIFECYCLE]",
+            notes="INTC history lifecycle; orders 101+102+103; lifecycle complete",
+        ),
+        replace(
+            trade("XSP", -150.0, "2026-04-07T14:00:00+00:00"),
+            trade_id="y26-0dte",
+            closed_at="2026-04-07T21:00:00+00:00",
+            expiration="2026-04-07",
+            dte_at_entry=0,
+            max_risk=150.0,
+        ),
+        replace(
+            trade("CRM", 70.0, "2026-05-27T14:00:00+00:00"),
+            trade_id="y26-calendar",
+            strategy_type="put-calendar",
+            closed_at="2026-05-28T14:00:00+00:00",
+            expiration="2026-06-05",
+            dte_at_entry=9,
+            max_risk=120.0,
+            tags="[OTHER-TRADES] [MULTI-ORDER-LIFECYCLE]",
+            notes="CRM history lifecycle; orders 201+202; lifecycle complete",
+        ),
+    ]
+
+    payload = checklist_module.other_trades_performance_payload(rows, date(2026, 11, 28))
+
+    assert [item["key"] for item in payload["year_periods"]] == ["ytd", "y2025"]
+    assert payload["periods"]["y2025"]["label"] == "2025"
+    assert payload["periods"]["y2025"]["summary"]["net"] == 15.0
+    assert payload["periods"]["ytd"]["summary"]["net"] == -360.0
+
+    sev25 = payload["periods"]["y2025"]["loss_severity"]
+    sev26 = payload["periods"]["ytd"]["loss_severity"]
+    assert sev25["severe_n"] == 0 and sev25["covered"] == 1
+    assert sev26["severe_n"] == 2 and sev26["max_n"] == 2 and sev26["max_net"] == -430.0
+
+    plan25 = payload["periods"]["y2025"]["plan_adherence"]
+    plan26 = payload["periods"]["ytd"]["plan_adherence"]
+    assert plan25["dte_21_closed_ge_21"]["n"] == 2 and plan25["dte_21_closed_ge_21"]["net"] == 15.0
+    assert plan26["dte_21_held_lt_21"]["n"] == 1 and plan26["dte_21_held_lt_21"]["net"] == -280.0
+    assert plan26["short_dated"]["n"] == 1 and plan26["short_dated"]["net"] == -150.0
+    # 2-order put-calendar is NOT counted as a rolled defined-risk lifecycle; 3-order iron condor IS.
+    assert plan26["rolled_defined_risk"]["n"] == 1 and plan26["rolled_defined_risk"]["net"] == -280.0
+
+
+def test_performance_yoy_bridge_exact_decomposition_with_breakevens():
+    base = performance_block([
+        replace(trade("A", 60.0), trade_id="b1"),
+        replace(trade("B", 40.0), trade_id="b2"),
+        replace(trade("C", -50.0), trade_id="b3"),
+        replace(trade("D", 0.0), trade_id="b4"),
+    ])
+    curr = performance_block([
+        replace(trade("A", 50.0), trade_id="c1"),
+        replace(trade("B", 50.0), trade_id="c2"),
+        replace(trade("C", -120.0), trade_id="c3"),
+        replace(trade("D", -100.0), trade_id="c4"),
+        replace(trade("E", 0.0), trade_id="c5"),
+    ])
+    bridge = checklist_module.performance_yoy_bridge(
+        checklist_module.performance_block_payload(base),
+        checklist_module.performance_block_payload(curr),
+    )
+
+    assert bridge is not None
+    reconstructed = bridge["base_net"] + bridge["volume"] + bridge["win_rate"] + bridge["avg_win"] + bridge["avg_loss"]
+    assert abs(reconstructed - bridge["curr_net"]) < 0.05
+    assert bridge["avg_loss"] < 0
+
+
+def test_build_other_trades_performance_report_and_dashboard_hooks():
+    rows = [
+        replace(trade("SPY", 100.0, "2025-05-01T14:00:00+00:00"), trade_id="r1", closed_at="2025-05-10T14:00:00+00:00", expiration="2025-06-20", dte_at_entry=50),
+        replace(trade("QQQ", -120.0, "2026-04-01T14:00:00+00:00"), trade_id="r2", closed_at="2026-04-28T14:00:00+00:00", expiration="2026-05-15", dte_at_entry=44),
+    ]
+    snapshot = AccountBalanceSnapshot("acct", "2026-11-28", 3100.0, "2026-11-28T08:00:00+00:00")
+    payload = checklist_module.other_trades_performance_payload(rows, date(2026, 11, 28))
+    report = checklist_module.build_other_trades_performance_report(payload, snapshot=snapshot, period_key="ytd")
+
+    assert report["filename_html"] == "other-trades-performance-report-2026-11-28.html"
+    assert report["filename_md"] == "other-trades-performance-report-2026-11-28.md"
+    assert "Year-over-Year Comparison (2026 YTD vs 2025)" in report["markdown"]
+    assert "P&L Bridge Decomposition" in report["markdown"]
+    assert "30+ DTE closed ≥21 DTE left" in report["markdown"]
+    assert "$3,100.00" in report["markdown"]
+    assert "Year-over-Year Comparison (2026 YTD vs 2025)" in report["html"]
+    assert "P&amp;L Bridge Decomposition" in report["html"]
+
+    rendered = render_other_trades_dashboard_html(rows, date(2026, 11, 1), snapshot)
+    assert 'data-perf-period="y2025"' in rendered
+    assert 'data-perf-yoy' in rendered
+    assert 'data-yoy-curr' in rendered and 'data-yoy-base' in rendered
+    assert 'data-perf-report' in rendered and 'data-perf-report-modal' in rendered
+    assert "fetch('/api/performance-report?' + query" in rendered
+
+
+def test_adjustment_pnl_unknown_long_and_short_markers_are_both_recognised():
+    from journal.stats import has_unknown_adjustment_pnl, is_marker_excluded, stat_block
+
+    short_tag = replace(trade("SPY", None), status="OPEN", tags="[ADJ-PNL-UNKNOWN]", max_risk=250.0)
+    in_place_open = replace(trade("GM", None), status="ADJUSTED", tags="[ADJUSTMENT-PNL-UNKNOWN]", max_risk=300.0)
+    closed_flagged = replace(trade("SPXW", -90.0), status="CLOSED", tags="[REVIEW] [ADJUSTMENT-PNL-UNKNOWN]", max_risk=None)
+
+    assert is_marker_excluded(short_tag) is True
+    # In-place [ADJUSTMENT-PNL-UNKNOWN] stays on the active lifecycle row so open_trades still counts it.
+    assert is_marker_excluded(in_place_open) is False
+    assert has_unknown_adjustment_pnl(short_tag) is True
+    assert has_unknown_adjustment_pnl(in_place_open) is True
+    assert has_unknown_adjustment_pnl(closed_flagged) is True
+
+    summary = stat_block([short_tag, in_place_open, closed_flagged])
+    assert summary.open_trades == 1
+    assert summary.adjusted_trades == 3
+
+    payload = checklist_module.other_trades_performance_payload([closed_flagged], date(2026, 11, 28))
+    assert payload["periods"]["all"]["adj_unknown"] == 1

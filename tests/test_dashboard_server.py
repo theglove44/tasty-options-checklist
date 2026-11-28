@@ -315,3 +315,65 @@ def test_dashboard_server_performance_endpoint(tmp_path):
             item.shutdown()
             item.server_close()
             thread.join(timeout=2)
+
+
+def test_dashboard_server_performance_report_endpoint(tmp_path):
+    dashboard = tmp_path / "dashboard.html"
+    dashboard.write_text("<html></html>", encoding="utf-8")
+    calls = []
+
+    def performance_report(filters, options):
+        calls.append((filters, options))
+        if "bad" in filters["dte"]:
+            raise ValueError("Unknown DTE filter 'bad'.")
+        if "FAIL" in filters["symbol"]:
+            raise RuntimeError("boom")
+        return {
+            "title": "Report",
+            "filename_html": "report.html",
+            "filename_md": "report.md",
+            "html": "<html>ok</html>",
+            "markdown": "# ok\n",
+            "filters": filters,
+            "options": options,
+        }
+
+    server = create_dashboard_server(dashboard, tmp_path / "screenshots", 0, performance_report=performance_report)
+    plain = create_dashboard_server(dashboard, tmp_path / "screenshots", 0)
+    threads = [threading.Thread(target=item.serve_forever, daemon=True) for item in (server, plain)]
+    for thread in threads:
+        thread.start()
+
+    def get(target, query, token):
+        headers = {"X-Dashboard-Token": token} if token else {}
+        request = urllib.request.Request(f"http://127.0.0.1:{target.server_port}/api/performance-report{query}", headers=headers)
+        try:
+            with urllib.request.urlopen(request) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        status, body = get(server, "?period=ytd&fromYear=y2025&toYear=ytd&symbol=SPY", server.upload_token)
+        assert status == 200
+        assert body["html"] == "<html>ok</html>"
+        assert body["filters"] == {"strategy": [], "symbol": ["SPY"], "dte": []}
+        assert body["options"] == {"period": "ytd", "fromYear": "y2025", "toYear": "ytd"}
+
+        status, body = get(server, "", None)
+        assert status == 403 and "error" in body
+
+        status, body = get(server, "?dte=bad", server.upload_token)
+        assert status == 400 and body == {"error": "Unknown DTE filter 'bad'."}
+
+        status, body = get(server, "?symbol=FAIL", server.upload_token)
+        assert status == 500 and body == {"error": "Could not build the performance report. Try again in a moment."}
+
+        status, body = get(plain, "", plain.upload_token)
+        assert status == 404 and body == {"error": "Performance report is not available on this dashboard."}
+        assert len(calls) == 3
+    finally:
+        for item, thread in zip((server, plain), threads):
+            item.shutdown()
+            item.server_close()
+            thread.join(timeout=2)

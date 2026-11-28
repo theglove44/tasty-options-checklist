@@ -46,6 +46,8 @@ class PerformanceBlock:
     max_drawdown: float
     losing_streak: int
     average_hold_days: float | None = None
+    wins: int = 0
+    losses: int = 0
 
 
 @dataclass(frozen=True)
@@ -64,7 +66,10 @@ class AccountProjection:
     horizon_12: float | None = None
 
 
+# Linked-row markers excluded from open-lifecycle counts to prevent double-counting.
+# In-place [ADJUSTMENT-PNL-UNKNOWN] stays on the primary active row and must still count as open.
 MARKER_EXCLUSIONS = ("[POSSIBLE-ADJUSTMENT]", "[ADJ-PNL-UNKNOWN]")
+UNKNOWN_ADJUSTMENT_PNL_TAGS = ("[ADJ-PNL-UNKNOWN]", "[ADJUSTMENT-PNL-UNKNOWN]")
 OPEN_STATUSES = {"OPEN", "ADJUSTED", "REVIEW"}
 REALIZED_STATUSES = {"CLOSED", "EXPIRED"}
 
@@ -82,6 +87,8 @@ def dte_bucket(dte: int | None) -> str:
 
 
 HOLDING_BUCKETS = ("0-1d", "2-7d", "8-21d", "22-45d", "45d+")
+LOSS_RISK_BUCKETS = ("<25%", "25-50%", "50-70%", "70-90%", "90%+")
+UNDEFINED_RISK_STRATEGIES = {"short-call", "short-put", "short-strangle"}
 
 
 def holding_days(trade: JournalTrade) -> int | None:
@@ -89,6 +96,52 @@ def holding_days(trade: JournalTrade) -> int | None:
     if opened_on is None or closed_on is None:
         return None
     return max((closed_on - opened_on).days, 0)
+
+
+def dte_remaining_at_close(trade: JournalTrade) -> int | None:
+    exp_on, closed_on = _parse_date(trade.expiration), close_date(trade)
+    if exp_on is None or closed_on is None:
+        return None
+    return (exp_on - closed_on).days
+
+
+def loss_risk_ratio(trade: JournalTrade) -> float | None:
+    if trade.status not in REALIZED_STATUSES or trade.realised_pnl is None or trade.realised_pnl >= 0:
+        return None
+    basis = capital_basis(trade)
+    if basis is None or basis <= 0:
+        return None
+    return abs(float(trade.realised_pnl)) / basis
+
+
+def loss_risk_bucket(trade: JournalTrade) -> str | None:
+    ratio = loss_risk_ratio(trade)
+    if ratio is None:
+        return None
+    if ratio < 0.25:
+        return "<25%"
+    if ratio < 0.50:
+        return "25-50%"
+    if ratio < 0.70:
+        return "50-70%"
+    if ratio < 0.90:
+        return "70-90%"
+    return "90%+"
+
+
+def is_rolled_defined_risk(trade: JournalTrade) -> bool:
+    if (trade.strategy_type or "") in UNDEFINED_RISK_STRATEGIES:
+        return False
+    notes = trade.notes or ""
+    if "roll" in notes.lower():
+        return True
+    if "[MULTI-ORDER-LIFECYCLE]" not in (trade.tags or ""):
+        return False
+    if "orders " in notes:
+        order_part = notes.split("orders ", 1)[1].split(";", 1)[0].strip()
+        order_ids = [part for part in order_part.split("+") if part.strip()]
+        return len(order_ids) >= 3
+    return False
 
 
 def holding_bucket(trade: JournalTrade) -> str | None:
@@ -147,6 +200,10 @@ def is_marker_excluded(trade: JournalTrade) -> bool:
     return any(marker in trade.tags for marker in MARKER_EXCLUSIONS)
 
 
+def has_unknown_adjustment_pnl(trade: JournalTrade) -> bool:
+    return any(marker in trade.tags for marker in UNKNOWN_ADJUSTMENT_PNL_TAGS)
+
+
 def realized_trades(trades: list[JournalTrade]) -> list[JournalTrade]:
     return [trade for trade in trades if trade.status in REALIZED_STATUSES]
 
@@ -197,6 +254,7 @@ def performance_block(trades: list[JournalTrade]) -> PerformanceBlock:
         known_open_risk=round(sum(open_risk), 2), open_risk_covered=len(open_risk),
         max_drawdown=round(drawdown, 2), losing_streak=max_streak,
         average_hold_days=mean(held) if held else None,
+        wins=len(winners), losses=len(losers),
     )
 
 
@@ -314,11 +372,10 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
             holds.append((closed_at - opened).days)
     captures = [capture for trade in closed if (capture := premium_capture(trade)) is not None]
     debit_returns = [ret for trade in closed if (ret := return_on_debit(trade)) is not None]
-    linked_adjustment_tags = ("[POSSIBLE-ADJUSTMENT]", "[ADJ-PNL-UNKNOWN]")
     adjusted = [
         trade
         for trade in trades
-        if trade.status == "ADJUSTED" or "[POSSIBLE-ADJUSTMENT]" in trade.tags or "[ADJ-PNL-UNKNOWN]" in trade.tags
+        if trade.status == "ADJUSTED" or is_marker_excluded(trade) or has_unknown_adjustment_pnl(trade)
     ]
     return StatBlock(
         trades=len(trades),
@@ -326,7 +383,7 @@ def stat_block(trades: list[JournalTrade]) -> StatBlock:
             1
             for trade in trades
             if trade.status in {"OPEN", "ADJUSTED", "REVIEW"}
-            and not any(tag in trade.tags for tag in linked_adjustment_tags)
+            and not is_marker_excluded(trade)
         ),
         adjusted_trades=len(adjusted),
         closed_trades=sum(1 for trade in trades if trade.status in {"CLOSED", "EXPIRED"}),

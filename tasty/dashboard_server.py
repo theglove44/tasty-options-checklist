@@ -133,6 +133,7 @@ class DashboardServer(ThreadingHTTPServer):
     upload_token: str
     render_month: Callable[[str], str] | None
     performance_data: Callable[[dict[str, list[str]]], dict] | None
+    performance_report: Callable[[dict[str, list[str]], dict[str, str]], dict] | None
     sync_controller: DashboardSyncController
 
     def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
@@ -184,6 +185,31 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except Exception:  # e.g. a locked journal; the page keeps its current numbers
                 LOGGER.exception("Performance data request failed")
                 self.send_json({"error": "Could not read the journal. Try again in a moment."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self.send_json(payload)
+            return
+        if path == "/api/performance-report":
+            if not secrets.compare_digest(self.headers.get("X-Dashboard-Token", ""), self.server.upload_token):
+                self.send_json({"error": "Invalid dashboard action token."}, HTTPStatus.FORBIDDEN)
+                return
+            if self.server.performance_report is None:
+                self.send_json({"error": "Performance report is not available on this dashboard."}, HTTPStatus.NOT_FOUND)
+                return
+            query = parse_qs(parsed_url.query)
+            filters = {group: query.get(group, []) for group in PERFORMANCE_FILTER_GROUPS}
+            options = {
+                key: query.get(key, [""])[0]
+                for key in ("period", "fromYear", "toYear")
+                if query.get(key, [""])[0]
+            }
+            try:
+                payload = self.server.performance_report(filters, options)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            except Exception:
+                LOGGER.exception("Performance report request failed")
+                self.send_json({"error": "Could not build the performance report. Try again in a moment."}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             self.send_json(payload)
             return
@@ -343,6 +369,7 @@ def create_dashboard_server(
     host: str = "127.0.0.1",
     sync_dashboard: Callable[[], DashboardSyncResult] | None = None,
     performance_data: Callable[[dict[str, list[str]]], dict] | None = None,
+    performance_report: Callable[[dict[str, list[str]], dict[str, str]], dict] | None = None,
 ) -> DashboardServer:
     server = DashboardServer((host, port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
@@ -350,6 +377,7 @@ def create_dashboard_server(
     server.upload_token = secrets.token_urlsafe(32)
     server.render_month = render_month
     server.performance_data = performance_data
+    server.performance_report = performance_report
     server.sync_controller = DashboardSyncController(sync_dashboard)
     return server
 
