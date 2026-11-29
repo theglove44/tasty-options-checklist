@@ -1022,7 +1022,7 @@ def test_other_dashboard_performance_callback_reads_journal_fresh_and_scopes_acc
     payload = captured["performance_data"]({"symbol": ["SPY"]})
 
     assert reads == [checklist_module.DB_PATH]
-    assert payload["filters"] == {"strategy": [], "symbol": ["SPY"], "dte": []}
+    assert payload["filters"] == {"strategy": [], "symbol": ["SPY"], "dte": [], "vix": []}
     assert payload["periods"]["all"]["summary"]["net"] == 100.0
     assert [option["key"] for option in payload["filter_options"]["symbol"]] == ["QQQ", "SPY"]
 
@@ -1164,7 +1164,7 @@ def test_performance_payload_echoes_filters_and_builds_options_from_unfiltered_r
     rows = performance_filter_rows()
     unfiltered = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30))
 
-    assert unfiltered["filters"] == {"strategy": [], "symbol": [], "dte": []}
+    assert unfiltered["filters"] == {"strategy": [], "symbol": [], "dte": [], "vix": []}
     assert unfiltered["filter_options"] == {
         "strategy": [
             {"key": "iron-condor", "label": "Iron condor", "n": 2},
@@ -1180,12 +1180,13 @@ def test_performance_payload_echoes_filters_and_builds_options_from_unfiltered_r
             {"key": "1-7", "label": "1–7 DTE", "n": 1},
             {"key": "31+", "label": "31+ DTE", "n": 2},
         ],
+        "vix": [],
     }
 
     filtered = checklist_module.other_trades_performance_payload(
         rows, date(2026, 6, 30), {"symbol": ["spy"], "strategy": ["put-credit-spread"]},
     )
-    assert filtered["filters"] == {"strategy": ["put-credit-spread"], "symbol": ["SPY"], "dte": []}
+    assert filtered["filters"] == {"strategy": ["put-credit-spread"], "symbol": ["SPY"], "dte": [], "vix": []}
     assert filtered["filter_options"] == unfiltered["filter_options"]
     assert filtered["periods"]["all"]["summary"]["n"] == 1
     assert filtered["periods"]["all"]["summary"]["net"] == 100.0
@@ -1210,7 +1211,7 @@ def test_performance_page_embeds_unfiltered_filter_keys():
     embedded = re.search(r'<script type="application/json" id="perf-data">(.*?)</script>', rendered).group(1)
     payload = json_module.loads(embedded.replace("<\\/", "</"))
 
-    assert payload["filters"] == {"strategy": [], "symbol": [], "dte": []}
+    assert payload["filters"] == {"strategy": [], "symbol": [], "dte": [], "vix": []}
     assert [option["key"] for option in payload["filter_options"]["symbol"]] == ["SPY", "IWM", "QQQ"]
 
 def test_performance_filter_chips_are_wired_into_the_page():
@@ -1378,3 +1379,86 @@ def test_adjustment_pnl_unknown_long_and_short_markers_are_both_recognised():
 
     payload = checklist_module.other_trades_performance_payload([closed_flagged], date(2026, 11, 28))
     assert payload["periods"]["all"]["adj_unknown"] == 1
+
+
+def test_vix_history_parsing_regimes_filtering_and_report_integration(tmp_path):
+    import pytest
+    from tasty.vix import (
+        load_vix_history,
+        parse_vix_history_csv,
+        vix_change_bucket,
+        vix_close_on_or_near,
+        vix_regime,
+        vix_series_for_range,
+    )
+
+    csv_text = (
+        "DATE,OPEN,HIGH,LOW,CLOSE\n"
+        "03/27/2026,28.0,31.6,27.5,31.05\n"
+        "04/24/2026,19.1,19.8,18.2,18.71\n"
+        "2026-05-01,16.5,17.2,16.1,16.99\n"
+        "2026-05-15,15.5,16.0,15.0,15.20\n"
+    )
+    cache_file = tmp_path / "vix-history.csv"
+    cache_file.write_text(csv_text, encoding="utf-8")
+    vix_map = load_vix_history(cache_file)
+
+    assert len(vix_map) == 4
+    assert vix_map == parse_vix_history_csv(csv_text)
+    # Weekend fallback (2026-03-28 is Saturday -> Friday 2026-03-27)
+    assert vix_close_on_or_near(vix_map, date(2026, 3, 28)) == 31.05
+    assert vix_regime(14.2) == "<15"
+    assert vix_regime(16.99) == "15-20"
+    assert vix_regime(22.5) == "20-25"
+    assert vix_regime(31.05) == "25+"
+    assert vix_change_bucket(31.05, 18.71) == "CRUSH"
+    assert vix_change_bucket(16.99, 15.20) == "DOWN"
+    assert vix_change_bucket(15.20, 17.50) == "FLAT_UP"
+    assert vix_change_bucket(16.00, 21.00) == "SPIKE"
+    assert len(vix_series_for_range(vix_map, date(2026, 3, 27), date(2026, 5, 15))) == 4
+
+    rows = [
+        replace(
+            trade("INTC", -398.0, "2026-03-27T14:00:00+00:00"),
+            trade_id="high-vix",
+            strategy_type="iron-condor",
+            closed_at="2026-04-24T15:00:00+00:00",
+        ),
+        replace(
+            trade("SPY", 80.0, "2026-05-01T14:00:00+00:00"),
+            trade_id="normal-vix",
+            closed_at="2026-05-15T15:00:00+00:00",
+        ),
+    ]
+    payload = checklist_module.other_trades_performance_payload(rows, date(2026, 11, 29), vix_history=vix_map)
+
+    assert payload["vix_available"] is True
+    assert [opt["key"] for opt in payload["filter_options"]["vix"]] == ["15-20", "25+"]
+    all_period = payload["periods"]["all"]
+    assert all_period["equity"][0][5:] == [31.05, 18.71]
+    assert all_period["equity"][1][5:] == [16.99, 15.2]
+    assert [row["key"] for row in all_period["groups"]["vix"]] == ["15-20", "25+"]
+    assert [row["key"] for row in all_period["groups"]["vix_change"]] == ["CRUSH", "DOWN"]
+    assert all_period["plan_adherence"]["vix_lt_20"]["net"] == 80.0
+    assert all_period["plan_adherence"]["vix_ge_20"]["net"] == -398.0
+
+    filtered = checklist_module.other_trades_performance_payload(
+        rows, date(2026, 11, 29), {"vix": ["25+"]}, vix_history=vix_map,
+    )
+    assert filtered["filters"]["vix"] == ["25+"]
+    assert filtered["periods"]["all"]["summary"]["n"] == 1
+    assert filtered["periods"]["all"]["summary"]["net"] == -398.0
+
+    with pytest.raises(ValueError, match="Unknown VIX filter"):
+        checklist_module.other_trades_performance_payload(rows, date(2026, 11, 29), {"vix": ["99+"]}, vix_history=vix_map)
+
+    report = checklist_module.build_other_trades_performance_report(payload, period_key="all")
+    assert "By Entry VIX Regime" in report["markdown"]
+    assert "VIX 25+ (High Vol)" in report["markdown"]
+    assert "By Entry VIX Regime" in report["html"]
+
+    rendered = checklist_module.render_other_trades_performance_html(rows, None, date(2026, 11, 29), vix_history=vix_map)
+    assert 'data-perf-vix-toggle' in rendered
+    assert 'data-perf-vix-section' in rendered
+    assert 'data-perf-filter="vix"' in rendered
+    assert "'perfVixFilter'" in rendered

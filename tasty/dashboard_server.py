@@ -19,7 +19,7 @@ LOGGER = logging.getLogger(__name__)
 DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER = "__INDEX_0DTE_UPLOAD_TOKEN__"
 MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
 MAX_NOTE_BYTES = 16 * 1024
-PERFORMANCE_FILTER_GROUPS = ("strategy", "symbol", "dte")
+PERFORMANCE_FILTER_GROUPS = ("strategy", "symbol", "dte", "vix")
 SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
 META_REFRESH_PATTERN = re.compile(r"\s*<meta\b[^>]*http-equiv=[\"']refresh[\"'][^>]*>", re.IGNORECASE)

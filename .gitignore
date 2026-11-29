@@ -18,3 +18,4 @@ other-trades-trade-images/
 *.egg-info/
 .DS_Store
 .telegram-alert-state.json
+vix-history.csv

@@ -289,11 +289,11 @@ def test_dashboard_server_performance_endpoint(tmp_path):
     try:
         status, body = get(server, "?strategy=put-credit-spread&strategy=iron-condor&symbol=SPY&dte=0DTE", server.upload_token)
         assert status == 200
-        assert body["filters"] == {"strategy": ["put-credit-spread", "iron-condor"], "symbol": ["SPY"], "dte": ["0DTE"]}
+        assert body["filters"] == {"strategy": ["put-credit-spread", "iron-condor"], "symbol": ["SPY"], "dte": ["0DTE"], "vix": []}
 
         status, body = get(server, "", server.upload_token)
         assert status == 200
-        assert body["filters"] == {"strategy": [], "symbol": [], "dte": []}
+        assert body["filters"] == {"strategy": [], "symbol": [], "dte": [], "vix": []}
 
         status, body = get(server, "?dte=0DTE", None)
         assert status == 403 and "error" in body
@@ -357,7 +357,7 @@ def test_dashboard_server_performance_report_endpoint(tmp_path):
         status, body = get(server, "?period=ytd&fromYear=y2025&toYear=ytd&symbol=SPY", server.upload_token)
         assert status == 200
         assert body["html"] == "<html>ok</html>"
-        assert body["filters"] == {"strategy": [], "symbol": ["SPY"], "dte": []}
+        assert body["filters"] == {"strategy": [], "symbol": ["SPY"], "dte": [], "vix": []}
         assert body["options"] == {"period": "ytd", "fromYear": "y2025", "toYear": "ytd"}
 
         status, body = get(server, "", None)

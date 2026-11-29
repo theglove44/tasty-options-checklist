@@ -130,6 +130,19 @@ from tasty.telegram_alerts import (
     TelegramConfigError,
     send_trade_alerts,
 )
+from tasty.vix import (
+    VIX_CHANGE_LABELS,
+    VIX_CHANGE_ORDER,
+    VIX_REGIME_LABELS,
+    VIX_REGIME_ORDER,
+    VixBar,
+    load_vix_history,
+    refresh_vix_history_cache,
+    vix_change_bucket,
+    vix_close_on_or_near,
+    vix_regime,
+    vix_series_for_range,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -142,6 +155,7 @@ def _configure_data_paths() -> None:
     global DEFAULT_INDEX_0DTE_DASHBOARD_PATH, DEFAULT_INDEX_0DTE_TRANSACTION_CACHE_PATH
     global DEFAULT_INDEX_0DTE_SCREENSHOT_DIR
     global DEFAULT_OTHER_TRADES_DASHBOARD_PATH, DEFAULT_OTHER_TRADES_SCREENSHOT_DIR
+    global DEFAULT_VIX_HISTORY_PATH
 
     private_data_root = os.environ.get("TOC_PRIVATE_DATA_ROOT")
     if private_data_root:
@@ -155,6 +169,7 @@ def _configure_data_paths() -> None:
         DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = PRIVATE_DATA_ROOT / "index-0dte-trade-images"
         DEFAULT_OTHER_TRADES_DASHBOARD_PATH = ARTIFACTS_ROOT / "other-trades-dashboard.html"
         DEFAULT_OTHER_TRADES_SCREENSHOT_DIR = PRIVATE_DATA_ROOT / "other-trades-trade-images"
+        DEFAULT_VIX_HISTORY_PATH = PRIVATE_DATA_ROOT / "vix-history.csv"
     else:
         # Keep the historical relative paths for local commands without a root.
         PRIVATE_DATA_ROOT = PROJECT_ROOT
@@ -165,6 +180,7 @@ def _configure_data_paths() -> None:
         DEFAULT_INDEX_0DTE_SCREENSHOT_DIR = Path("index-0dte-trade-images")
         DEFAULT_OTHER_TRADES_DASHBOARD_PATH = Path("other-trades-dashboard.html")
         DEFAULT_OTHER_TRADES_SCREENSHOT_DIR = Path("other-trades-trade-images")
+        DEFAULT_VIX_HISTORY_PATH = Path("vix-history.csv")
 
 
 _configure_data_paths()
@@ -7538,9 +7554,16 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
             dashboard_status = f"0DTE dashboard update failed {error}"
     other_dashboard_status: str | None = None
+    vix_status: str | None = None
     derived_repairs = repair_derived_journal_trades(source_account)
     other_dashboard_output = getattr(args, "other_dashboard_output", None)
     if other_dashboard_output:
+        try:
+            vix_bars = refresh_vix_history_cache(DEFAULT_VIX_HISTORY_PATH)
+            vix_status = f"VIX history refreshed ({len(vix_bars):,} days)"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
+            vix_status = f"VIX history refresh unavailable {error}; existing cache preserved"
         try:
             other_path = write_other_trades_dashboard(
                 Path(other_dashboard_output), getattr(args, "account", None)
@@ -7573,6 +7596,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         *([dashboard_transaction_status] if dashboard_transaction_status else []),
         *([balance_snapshot_status] if balance_snapshot_status else []),
         *([dashboard_status] if dashboard_status else []),
+        *([vix_status] if vix_status else []),
         *([other_dashboard_status] if other_dashboard_status else []),
         f"portfolio {state.health_status} | risk ${state.open_risk:,.0f}",
         "warning: closed fill reconciliation is best-effort; unknown exits stay NULL",
@@ -10129,6 +10153,9 @@ OTHER_PERFORMANCE_CSS = """
     .perf[aria-busy="true"] > :not(.perf-toolbar) { opacity:.5; transition:opacity .15s }
     .perf-report-btn { margin-left:auto; border:1px solid var(--accent); background:var(--surface); color:var(--accent); border-radius:6px; padding:6px 12px; font:inherit; font-size:.82rem; font-weight:750; cursor:pointer }
     .perf-report-btn:hover:not(:disabled) { background:var(--accent); color:#fff } .perf-report-btn:disabled { opacity:.6; cursor:wait }
+    .perf-vix-toggle { display:inline-flex; align-items:center; gap:5px; font-size:.76rem; font-weight:700; color:var(--warn); cursor:pointer; user-select:none }
+    .perf-vix-toggle input { margin:0; accent-color:var(--warn) }
+    .perf-g11 { grid-template-columns:repeat(2,minmax(0,1fr)) }
     .perf-yoy { margin-bottom:12px }
     .perf-yoy-controls { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:.8rem; color:var(--muted) }
     .perf-yoy-controls select { display:inline-block; margin:0; padding:4px 8px; font-size:.8rem; font-weight:700; color:var(--ink) }
@@ -10157,7 +10184,7 @@ OTHER_PERFORMANCE_CSS = """
     .perf-modal-actions button.primary { border-color:var(--accent); background:var(--accent); color:#fff }
     .perf-modal-actions button:hover { filter:brightness(.96) }
     .perf-modal-frame { flex:1; border:0; width:100%; background:#f6f4ef }
-    @media(max-width:1100px) { .perf-kpis { grid-template-columns:repeat(3,1fr) } .perf-g21,.perf-g111,.perf-yoy-grid { grid-template-columns:1fr } .perf-yoy-kpis { grid-template-columns:repeat(2,1fr) } }
+    @media(max-width:1100px) { .perf-kpis { grid-template-columns:repeat(3,1fr) } .perf-g21,.perf-g111,.perf-g11,.perf-yoy-grid { grid-template-columns:1fr } .perf-yoy-kpis { grid-template-columns:repeat(2,1fr) } }
     @media(max-width:560px) { .perf-kpis,.perf-yoy-kpis { grid-template-columns:repeat(2,1fr) } .perf-split { grid-template-columns:1fr } .perf-report-btn { margin-left:0 } }
 """
 
@@ -10185,12 +10212,14 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   let period = DATA.periods[params.get('perf')] ? params.get('perf') : 'all';
   let yoyCurr = params.get('yoyCurr') || '';
   let yoyBase = params.get('yoyBase') || '';
+  let showVix = params.get('perfVix') !== '0';
   const P = () => DATA.periods[period];
   const remember = () => {
     const url = new URL(location.href), open = $$('[data-perf-details]').filter(d => d.open).map(d => d.dataset.perfDetails);
     url.searchParams.set('perf', period); url.searchParams.set('perfOpen', open.join(','));
     yoyCurr ? url.searchParams.set('yoyCurr', yoyCurr) : url.searchParams.delete('yoyCurr');
     yoyBase ? url.searchParams.set('yoyBase', yoyBase) : url.searchParams.delete('yoyBase');
+    showVix ? url.searchParams.delete('perfVix') : url.searchParams.set('perfVix', '0');
     DIMS.forEach(([d,, p]) => chosen[d].length ? url.searchParams.set(p, chosen[d].join(',')) : url.searchParams.delete(p));
     history.replaceState(null, '', url);
   };
@@ -10222,12 +10251,38 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   function equity(host, height) {
     const pts = P().equity, n = pts.length; host.innerHTML = '';
     if (n < 2) return empty(host, 'Need at least two dated closed trades to draw a curve.');
-    const W = host.clientWidth || 800, padL = 50, padR = 10, eqH = height * .68, gap = 18, ddH = height - eqH - gap - 18;
+    const hasVix = showVix && pts.some(p => p[6] != null);
+    const W = host.clientWidth || 800, padL = 50, padR = hasVix ? 34 : 10, eqH = height * .68, gap = 18, ddH = height - eqH - gap - 18;
     const svg = el('svg', { viewBox:`0 0 ${W} ${height}`, height, role:'img', 'aria-label':'Equity curve and drawdown' }, host);
     const x = i => padL + i / (n - 1) * (W - padL - padR);
     let peak = 0; const dd = pts.map(p => { peak = Math.max(peak, p[1]); return p[1] - peak; });
     const minDD = Math.min(0, ...dd), maxE = Math.max(0, ...pts.map(p => p[1])), minE = Math.min(0, ...pts.map(p => p[1]));
     const span = (maxE - minE) || 1, y = v => 6 + (maxE - v) / span * (eqH - 6);
+    if (hasVix) {
+      const vVals = pts.map(p => p[6]).filter(v => v != null);
+      const minV = 10, maxV = Math.max(35, Math.ceil(Math.max(...vVals) / 5) * 5);
+      const yV = v => 6 + (maxV - v) / (maxV - minV) * (eqH - 6);
+      let inHigh = false, bandStart = 0;
+      pts.forEach((p, i) => {
+        const high = p[6] != null && p[6] >= 20;
+        if (high && !inHigh) { inHigh = true; bandStart = x(i); }
+        if ((!high || i === n - 1) && inHigh) {
+          inHigh = false;
+          el('rect', { x:bandStart, y:6, width:Math.max(x(i) - bandStart, 3), height:eqH - 6, fill:color.loss, opacity:.08 }, svg);
+        }
+      });
+      el('line', { x1:padL, x2:W - padR, y1:yV(20), y2:yV(20), stroke:'#b54708', 'stroke-dasharray':'4 3', opacity:.45 }, svg);
+      [15, 20, maxV].forEach(v => {
+        el('text', { x:W - padR + 5, y:yV(v) + 4, 'text-anchor':'start', style: v === 20 ? 'fill:#b54708;font-weight:700;font-size:10px' : 'fill:#98a2b3;font-size:10px' }, svg).textContent = v;
+      });
+      let dv = '', openSeg = false;
+      pts.forEach((p, i) => {
+        if (p[6] == null) { openSeg = false; return; }
+        dv += (openSeg ? 'L' : 'M') + x(i).toFixed(1) + ',' + yV(p[6]).toFixed(1);
+        openSeg = true;
+      });
+      if (dv) el('path', { d:dv, fill:'none', stroke:'#c26d1f', 'stroke-width':1.5, opacity:.85 }, svg);
+    }
     const step = [100, 250, 500, 1000, 2500, 5000, 10000].find(s => span / s <= 5) || 25000;
     for (let v = Math.ceil(minE / step) * step; v <= maxE; v += step) {
       el('line', { x1:padL, x2:W - padR, y1:y(v), y2:y(v), stroke:color.line }, svg);
@@ -10255,7 +10310,8 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
       const r = svg.getBoundingClientRect(), mx = (e.clientX - r.left) * W / r.width;
       const i = Math.max(0, Math.min(n - 1, Math.round((mx - padL) / (W - padL - padR) * (n - 1)))), p = pts[i];
       cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('opacity', .5);
-      showTip(e, `<b>${esc(p[0])} · ${esc(p[2])}</b>${esc(p[3])}<br>Trade ${money(p[4])}<br>Cumulative ${money(p[1])}<br>Below peak ${money(dd[i])}`);
+      const vixLine = p[5] != null && p[6] != null ? `<br>VIX ${p[5].toFixed(1)} → ${p[6].toFixed(1)} (${p[6] - p[5] >= 0 ? '+' : ''}${(p[6] - p[5]).toFixed(1)})` : p[6] != null ? `<br>Close VIX ${p[6].toFixed(1)}` : '';
+      showTip(e, `<b>${esc(p[0])} · ${esc(p[2])}</b>${esc(p[3])}<br>Trade ${money(p[4])}<br>Cumulative ${money(p[1])}<br>Below peak ${money(dd[i])}${vixLine}`);
     });
     hit.addEventListener('mouseleave', () => { cross.setAttribute('opacity', 0); hideTip(); });
   }
@@ -10469,6 +10525,10 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
       ['Swing entries (8+ DTE)', bp.swing, cp.swing],
       ['Rolled defined-risk', bp.rolled_defined_risk, cp.rolled_defined_risk],
     ];
+    if (DATA.vix_available) {
+      planRows.push(['Entry VIX < 20 (calm/normal)', bp.vix_lt_20, cp.vix_lt_20]);
+      planRows.push(['Entry VIX ≥ 20 (elevated+)', bp.vix_ge_20, cp.vix_ge_20]);
+    }
     $('[data-yoy-plan]').innerHTML = `<table><thead><tr><th>Trade-plan checkpoint</th><th>${esc(base.label)}</th><th>${esc(curr.label)}</th></tr></thead><tbody>${planRows.map(([lbl, a, b]) => `<tr><td>${esc(lbl)}</td><td>${fmtCell(a)}</td><td>${fmtCell(b)}</td></tr>`).join('')}</tbody></table>`;
   }
 
@@ -10476,6 +10536,20 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
     if (panel.hidden) return;
     const p = P(), groups = p.groups, symbols = groups.symbol;
     $$('[data-perf-period]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.perfPeriod === period)));
+    const vixToggle = $('[data-perf-vix-toggle]');
+    if (vixToggle) {
+      vixToggle.hidden = !DATA.vix_available;
+      const box = $('input', vixToggle);
+      if (box) box.checked = showVix;
+    }
+    const vixSection = $('[data-perf-vix-section]');
+    if (vixSection) {
+      vixSection.hidden = !DATA.vix_available;
+      if (DATA.vix_available) {
+        rank($('[data-perf-rank="vix"]'), groups.vix || [], { min:5 });
+        rank($('[data-perf-rank="vix-change"]'), groups.vix_change || [], { min:5 });
+      }
+    }
     kpis(); insights(); filteredLine(); yoySection();
     equity($('[data-perf-chart="equity"]'), 330); months($('[data-perf-chart="months"]')); hist($('[data-perf-chart="hist"]'));
     rank($('[data-perf-rank="strategy"]'), p.strategy_compact);
@@ -10489,7 +10563,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
 
   // Strategy / symbol / DTE filters. The server recomputes the whole payload for a filter set,
   // so the page only swaps DATA and redraws. Selections live in the URL to survive the reload timer.
-  const DIMS = [['strategy', 'Strategy', 'perfStrategy'], ['symbol', 'Symbol', 'perfSymbol'], ['dte', 'DTE', 'perfDte']];
+  const DIMS = [['strategy', 'Strategy', 'perfStrategy'], ['symbol', 'Symbol', 'perfSymbol'], ['dte', 'DTE', 'perfDte'], ['vix', 'VIX', 'perfVixFilter']];
   const OPTIONS = INITIAL.filter_options || null;
   const token = document.documentElement.dataset.uploadToken || '';
   // Not the literal placeholder: the server swaps every copy of it in the page, this script included.
@@ -10505,7 +10579,7 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
   const msgHost = $('[data-perf-filter-msg]'), chipsHost = $('[data-perf-chips]'), clearButton = $('[data-perf-clear]');
   const message = (text, error=false) => { msgHost.textContent = text; msgHost.classList.toggle('error', error); };
   const describe = (f, d) => { const keys = f[d];
-    return keys.length > 3 ? `${keys.length} ${d === 'symbol' ? 'symbols' : d === 'strategy' ? 'strategies' : 'DTE buckets'}` : keys.map(k => labels[d].get(k) || k).join(' or '); };
+    return keys.length > 3 ? `${keys.length} ${d === 'symbol' ? 'symbols' : d === 'strategy' ? 'strategies' : d === 'vix' ? 'VIX regimes' : 'DTE buckets'}` : keys.map(k => labels[d].get(k) || k).join(' or '); };
 
   function filteredLine() {
     const host = $('[data-perf-filtered]'), parts = DIMS.filter(([d]) => applied[d].length).map(([d]) => describe(applied, d));
@@ -10575,6 +10649,8 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
     $('[data-perf-filters]').hidden = false;
     DIMS.forEach(([d, name]) => {
       const host = pop(d), options = OPTIONS[d] || [];
+      const wrap = $(`[data-perf-filter="${d}"]`);
+      if (d === 'vix' && !options.length && wrap) { wrap.hidden = true; return; }
       host.innerHTML = (d === 'symbol' ? `<input type="search" class="perf-search" placeholder="Search symbols…" aria-label="Search symbols">` : '')
         + `<div class="perf-pop-head"><span>${name}</span><span>Closed trades</span></div>`
         + (options.length ? `<ul>${options.map(o => `<li data-label="${esc(String(o.label).toLowerCase())}"><label><input type="checkbox" value="${esc(o.key)}"><span>${esc(o.label)}</span><em>${o.n}</em></label></li>`).join('')}</ul>` : '')
@@ -10678,6 +10754,10 @@ OTHER_PERFORMANCE_SCRIPT = r"""(()=>{
     remember(); yoySection();
   });
 
+  $('[data-perf-vix-toggle] input')?.addEventListener('change', e => {
+    showVix = !!e.target.checked; remember(); equity($('[data-perf-chart="equity"]'), 330);
+  });
+
   $$('[data-perf-period]').forEach(button => button.addEventListener('click', () => {
     period = button.dataset.perfPeriod; remember(); draw();
   }));
@@ -10695,6 +10775,8 @@ OTHER_PERFORMANCE_GROUP_LABELS = {
     "0DTE": "0 DTE", "1-7": "1–7 DTE", "8-30": "8–30 DTE", "31+": "31+ DTE", "UNKNOWN": "Unknown",
     "0-1d": "0–1 days", "2-7d": "2–7 days", "8-21d": "8–21 days", "22-45d": "22–45 days", "45d+": "45+ days",
     "OTHER": "Other (small samples)",
+    **VIX_REGIME_LABELS,
+    **VIX_CHANGE_LABELS,
 }
 # Groups smaller than this are too noisy to call an edge or a leak.
 OTHER_PERFORMANCE_INSIGHT_MIN_TRADES = 10
@@ -10707,9 +10789,25 @@ def format_dollars(value: float) -> str:
 
 
 def performance_group_label(key: str, group: str) -> str:
+    if group == "vix" and key in VIX_REGIME_LABELS:
+        return VIX_REGIME_LABELS[key]
+    if group == "vix_change" and key in VIX_CHANGE_LABELS:
+        return VIX_CHANGE_LABELS[key]
     if key in OTHER_PERFORMANCE_GROUP_LABELS:
         return OTHER_PERFORMANCE_GROUP_LABELS[key]
     return key.replace("-", " ").capitalize() if group == "strategy" else key
+
+
+def trade_entry_vix(trade: JournalTrade, vix_history: dict[date, VixBar] | None) -> float | None:
+    if not vix_history:
+        return None
+    return vix_close_on_or_near(vix_history, journal_date(trade.opened_at))
+
+
+def trade_close_vix(trade: JournalTrade, vix_history: dict[date, VixBar] | None) -> float | None:
+    if not vix_history:
+        return None
+    return vix_close_on_or_near(vix_history, close_date(trade))
 
 
 def breakeven_win_rate(block: PerformanceBlock) -> float | None:
@@ -10784,7 +10882,9 @@ def performance_loss_severity_payload(trades: list[JournalTrade]) -> dict[str, o
     }
 
 
-def performance_plan_adherence_payload(trades: list[JournalTrade]) -> dict[str, object]:
+def performance_plan_adherence_payload(
+    trades: list[JournalTrade], vix_history: dict[date, VixBar] | None = None,
+) -> dict[str, object]:
     known = [trade for trade in realized_trades(trades) if trade.realised_pnl is not None]
     dte30 = [trade for trade in known if trade.dte_at_entry is not None and trade.dte_at_entry >= 30]
     closed_ge_21 = [
@@ -10798,12 +10898,22 @@ def performance_plan_adherence_payload(trades: list[JournalTrade]) -> dict[str, 
     short_dated = [trade for trade in known if dte_bucket(trade.dte_at_entry) in {"0DTE", "1-7"}]
     swing = [trade for trade in known if dte_bucket(trade.dte_at_entry) in {"8-30", "31+"}]
     rolled = [trade for trade in known if is_rolled_defined_risk(trade)]
+    vix_lt_20 = [
+        trade for trade in known
+        if (ev := trade_entry_vix(trade, vix_history)) is not None and ev < 20.0
+    ]
+    vix_ge_20 = [
+        trade for trade in known
+        if (ev := trade_entry_vix(trade, vix_history)) is not None and ev >= 20.0
+    ]
     return {
         "dte_21_closed_ge_21": performance_block_payload(performance_block(closed_ge_21)),
         "dte_21_held_lt_21": performance_block_payload(performance_block(held_lt_21)),
         "short_dated": performance_block_payload(performance_block(short_dated)),
         "swing": performance_block_payload(performance_block(swing)),
         "rolled_defined_risk": performance_block_payload(performance_block(rolled)),
+        "vix_lt_20": performance_block_payload(performance_block(vix_lt_20)),
+        "vix_ge_20": performance_block_payload(performance_block(vix_ge_20)),
     }
 
 
@@ -10851,9 +10961,9 @@ def compact_strategy_payload(trades: list[JournalTrade]) -> list[dict[str, objec
 
 def performance_insights(groups: dict[str, list[dict[str, object]]], summary: PerformanceBlock) -> list[dict[str, str]]:
     """Plain-English call-outs: the biggest leaks and edges among groups with enough trades."""
-    group_names = {"strategy": "", "dte": "", "hold": "holding period", "weekday": "entry day"}
+    group_names = {"strategy": "", "dte": "", "hold": "holding period", "weekday": "entry day", "vix": "entry regime"}
     candidates = [
-        (name, row) for name in group_names for row in groups[name]
+        (name, row) for name in group_names for row in groups.get(name, [])
         if row["n"] >= OTHER_PERFORMANCE_INSIGHT_MIN_TRADES
     ]
     leaks = sorted(
@@ -10920,36 +11030,71 @@ def performance_months_payload(trades: list[JournalTrade], start: date | None, e
 
 
 def performance_period_payload(
-    trades: list[JournalTrade], label: str, month_start: date | None, month_end: date | None,
+    trades: list[JournalTrade],
+    label: str,
+    month_start: date | None,
+    month_end: date | None,
+    vix_history: dict[date, VixBar] | None = None,
 ) -> dict[str, object]:
     summary = performance_block(trades)
     known = [trade for trade in realized_trades(trades) if trade.realised_pnl is not None]
     cumulative = 0.0
     equity: list[list[object]] = []
-    for trade in sorted((trade for trade in known if close_date(trade)), key=close_order_key):
+    dated = sorted((trade for trade in known if close_date(trade)), key=close_order_key)
+    for trade in dated:
         cumulative += float(trade.realised_pnl)
-        equity.append([close_date(trade).isoformat(), round(cumulative, 2), trade.symbol.upper(),
-                       performance_group_label(trade.strategy_type, "strategy"), round(float(trade.realised_pnl), 2)])
+        entry_v = trade_entry_vix(trade, vix_history)
+        close_v = trade_close_vix(trade, vix_history)
+        point: list[object] = [
+            close_date(trade).isoformat(), round(cumulative, 2), trade.symbol.upper(),
+            performance_group_label(trade.strategy_type, "strategy"), round(float(trade.realised_pnl), 2),
+        ]
+        if vix_history:
+            point.extend([
+                round(entry_v, 2) if entry_v is not None else None,
+                round(close_v, 2) if close_v is not None else None,
+            ])
+        equity.append(point)
     groups = {
         "strategy": performance_group_payload(trades, "strategy", lambda trade: trade.strategy_type or "UNKNOWN"),
         "symbol": performance_group_payload(trades, "symbol", lambda trade: trade.symbol.upper() or "UNKNOWN"),
         "dte": performance_group_payload(trades, "dte", lambda trade: dte_bucket(trade.dte_at_entry), OTHER_PERFORMANCE_DTE_ORDER),
         "hold": performance_group_payload(trades, "hold", holding_bucket, HOLDING_BUCKETS),
         "weekday": performance_group_payload(trades, "weekday", entry_weekday, OTHER_PERFORMANCE_WEEKDAYS),
+        "vix": (
+            performance_group_payload(
+                trades, "vix", lambda trade: vix_regime(trade_entry_vix(trade, vix_history)), VIX_REGIME_ORDER,
+            )
+            if vix_history else []
+        ),
+        "vix_change": (
+            performance_group_payload(
+                trades,
+                "vix_change",
+                lambda trade: vix_change_bucket(trade_entry_vix(trade, vix_history), trade_close_vix(trade, vix_history)),
+                VIX_CHANGE_ORDER,
+            )
+            if vix_history else []
+        ),
     }
+    vix_series = (
+        vix_series_for_range(vix_history, close_date(dated[0]), close_date(dated[-1]))
+        if vix_history and dated else []
+    )
     return {
         "label": label,
         "summary": performance_block_payload(summary),
         "undated": sum(1 for trade in known if close_date(trade) is None),
         "adj_unknown": sum(1 for trade in known if has_unknown_adjustment_pnl(trade)),
         "equity": equity,
+        "vix_series": vix_series,
         "months": performance_months_payload(trades, month_start, month_end),
         "pnls": [round(float(trade.realised_pnl), 2) for trade in known],
         "groups": groups,
         "strategy_compact": compact_strategy_payload(trades),
         "insights": performance_insights(groups, summary),
         "loss_severity": performance_loss_severity_payload(trades),
-        "plan_adherence": performance_plan_adherence_payload(trades),
+        "plan_adherence": performance_plan_adherence_payload(trades, vix_history),
     }
 
 
@@ -10958,34 +11103,47 @@ PERFORMANCE_FILTER_KEYS: dict[str, Callable[[JournalTrade], str]] = {
     "symbol": lambda trade: trade.symbol.upper(),
     "dte": lambda trade: dte_bucket(trade.dte_at_entry),
 }
+PERFORMANCE_ALL_FILTER_GROUPS = ("strategy", "symbol", "dte", "vix")
 
 
 def normalize_performance_filters(filters: dict[str, list[str]] | None) -> dict[str, list[str]]:
-    """Clean requested filter keys; raises ValueError for a DTE bucket that does not exist."""
+    """Clean requested filter keys; raises ValueError for a DTE or VIX bucket that does not exist."""
     normalized: dict[str, list[str]] = {}
-    for group in PERFORMANCE_FILTER_KEYS:
+    for group in PERFORMANCE_ALL_FILTER_GROUPS:
         values = [value.strip() for value in (filters or {}).get(group, []) if value and value.strip()]
         if group == "symbol":
             values = [value.upper() for value in values]
-        unknown = [value for value in values if group == "dte" and value not in OTHER_PERFORMANCE_DTE_ORDER]
-        if unknown:
-            raise ValueError(f"Unknown DTE filter {unknown[0]!r}; use one of {', '.join(OTHER_PERFORMANCE_DTE_ORDER)}.")
+        unknown_dte = [value for value in values if group == "dte" and value not in OTHER_PERFORMANCE_DTE_ORDER]
+        if unknown_dte:
+            raise ValueError(f"Unknown DTE filter {unknown_dte[0]!r}; use one of {', '.join(OTHER_PERFORMANCE_DTE_ORDER)}.")
+        unknown_vix = [value for value in values if group == "vix" and value not in VIX_REGIME_ORDER]
+        if unknown_vix:
+            raise ValueError(f"Unknown VIX filter {unknown_vix[0]!r}; use one of {', '.join(VIX_REGIME_ORDER)}.")
         normalized[group] = list(dict.fromkeys(values))
     return normalized
 
 
 def filter_performance_rows(
-    rows: list[JournalTrade], strategies: set[str], symbols: set[str], dtes: set[str],
+    rows: list[JournalTrade],
+    strategies: set[str],
+    symbols: set[str],
+    dtes: set[str],
+    vixes: set[str] | None = None,
+    vix_history: dict[date, VixBar] | None = None,
 ) -> list[JournalTrade]:
     """OR within a dimension, AND across them; an empty set leaves that dimension unfiltered."""
     wanted = {"strategy": strategies, "symbol": symbols, "dte": dtes}
+    vix_wanted = vixes or set()
     return [
         trade for trade in rows
         if all(not values or PERFORMANCE_FILTER_KEYS[group](trade) in values for group, values in wanted.items())
+        and (not vix_wanted or vix_regime(trade_entry_vix(trade, vix_history)) in vix_wanted)
     ]
 
 
-def performance_filter_options(rows: list[JournalTrade]) -> dict[str, list[dict[str, object]]]:
+def performance_filter_options(
+    rows: list[JournalTrade], vix_history: dict[date, VixBar] | None = None,
+) -> dict[str, list[dict[str, object]]]:
     """Every filter value present in the rows, with its all-time count of closed trades with known P/L."""
     options: dict[str, list[dict[str, object]]] = {}
     for group, key in PERFORMANCE_FILTER_KEYS.items():
@@ -10995,14 +11153,33 @@ def performance_filter_options(rows: list[JournalTrade]) -> dict[str, list[dict[
         else:
             ordered = sorted(counts, key=lambda label: (-counts[label], label))
         options[group] = [{"key": label, "label": performance_group_label(label, group), "n": counts[label]} for label in ordered]
+    if vix_history:
+        vix_counts = {
+            label: block.known_closed
+            for label, block in group_performance_by(
+                rows, lambda trade: vix_regime(trade_entry_vix(trade, vix_history)),
+            ).items()
+        }
+        options["vix"] = [
+            {"key": label, "label": performance_group_label(label, "vix"), "n": vix_counts[label]}
+            for label in VIX_REGIME_ORDER
+            if label in vix_counts
+        ]
+    else:
+        options["vix"] = []
     return options
 
 
 def other_trades_performance_payload(
-    rows: list[JournalTrade], today: date, filters: dict[str, list[str]] | None = None,
+    rows: list[JournalTrade],
+    today: date,
+    filters: dict[str, list[str]] | None = None,
+    vix_history: dict[date, VixBar] | None = None,
 ) -> dict[str, object]:
+    if vix_history is None:
+        vix_history = load_vix_history(DEFAULT_VIX_HISTORY_PATH)
     active = normalize_performance_filters(filters)
-    filter_options = performance_filter_options(rows)
+    filter_options = performance_filter_options(rows, vix_history)
     # Keep year buttons stable across filter selections by discovering years from unfiltered rows.
     closed_years = sorted(
         {
@@ -11012,15 +11189,17 @@ def other_trades_performance_payload(
         },
         reverse=True,
     )
-    rows = filter_performance_rows(rows, set(active["strategy"]), set(active["symbol"]), set(active["dte"]))
+    rows = filter_performance_rows(
+        rows, set(active["strategy"]), set(active["symbol"]), set(active["dte"]), set(active["vix"]), vix_history,
+    )
     closed_on = lambda trade: close_date(trade)
     year_rows = [trade for trade in rows if (day := closed_on(trade)) and day.year == today.year]
     recent_start = today - timedelta(days=90)
     recent_rows = [trade for trade in rows if (day := closed_on(trade)) and recent_start <= day <= today]
     open_rows = [trade for trade in rows if trade.status in {"OPEN", "ADJUSTED", "REVIEW"} and not is_marker_excluded(trade)]
     periods: dict[str, dict[str, object]] = {
-        "all": performance_period_payload(rows, "All time", None, None),
-        "ytd": performance_period_payload(year_rows, f"{today.year} YTD", date(today.year, 1, 1), today.replace(day=1)),
+        "all": performance_period_payload(rows, "All time", None, None, vix_history),
+        "ytd": performance_period_payload(year_rows, f"{today.year} YTD", date(today.year, 1, 1), today.replace(day=1), vix_history),
     }
     year_periods: list[dict[str, object]] = []
     if today.year in closed_years or not closed_years:
@@ -11030,11 +11209,12 @@ def other_trades_performance_payload(
             continue
         key = f"y{yr}"
         yr_rows = [trade for trade in rows if (day := closed_on(trade)) and day.year == yr]
-        periods[key] = performance_period_payload(yr_rows, str(yr), date(yr, 1, 1), date(yr, 12, 1))
+        periods[key] = performance_period_payload(yr_rows, str(yr), date(yr, 1, 1), date(yr, 12, 1), vix_history)
         year_periods.append({"year": yr, "key": key, "label": str(yr)})
-    periods["last90"] = performance_period_payload(recent_rows, "Last 90 days", recent_start.replace(day=1), today.replace(day=1))
+    periods["last90"] = performance_period_payload(recent_rows, "Last 90 days", recent_start.replace(day=1), today.replace(day=1), vix_history)
     return {
         "as_of": today.isoformat(),
+        "vix_available": bool(vix_history),
         "periods": periods,
         "year_periods": year_periods,
         "open": [
@@ -11111,7 +11291,7 @@ def build_other_trades_performance_report(
     filters = payload.get("filters") or {}
     filter_parts = [
         f"{dim.title()}: {', '.join(values)}"
-        for dim in ("strategy", "symbol", "dte")
+        for dim in ("strategy", "symbol", "dte", "vix")
         if (values := filters.get(dim))
     ]
     filter_text = " · ".join(filter_parts) if filter_parts else "None (all trades)"
@@ -11203,6 +11383,11 @@ def build_other_trades_performance_report(
             f"| Swing (8+ DTE) | {bp['swing']['n']} trades · {_report_money_text(bp['swing']['net'])} ({_report_pct_text(bp['swing']['win'])}) | {cp['swing']['n']} trades · {_report_money_text(cp['swing']['net'])} ({_report_pct_text(cp['swing']['win'])}) |",
             f"| Rolled defined-risk lifecycles | {bp['rolled_defined_risk']['n']} trades · {_report_money_text(bp['rolled_defined_risk']['net'])} ({_report_pct_text(bp['rolled_defined_risk']['win'])}) | {cp['rolled_defined_risk']['n']} trades · {_report_money_text(cp['rolled_defined_risk']['net'])} ({_report_pct_text(cp['rolled_defined_risk']['win'])}) |",
         ])
+        if payload.get("vix_available"):
+            md.extend([
+                f"| Entry VIX < 20 (calm/normal) | {bp['vix_lt_20']['n']} trades · {_report_money_text(bp['vix_lt_20']['net'])} ({_report_pct_text(bp['vix_lt_20']['win'])}) | {cp['vix_lt_20']['n']} trades · {_report_money_text(cp['vix_lt_20']['net'])} ({_report_pct_text(cp['vix_lt_20']['win'])}) |",
+                f"| Entry VIX ≥ 20 (elevated+) | {bp['vix_ge_20']['n']} trades · {_report_money_text(bp['vix_ge_20']['net'])} ({_report_pct_text(bp['vix_ge_20']['win'])}) | {cp['vix_ge_20']['n']} trades · {_report_money_text(cp['vix_ge_20']['net'])} ({_report_pct_text(cp['vix_ge_20']['win'])}) |",
+            ])
 
     # Insights
     insights = period.get("insights") or []
@@ -11227,9 +11412,9 @@ def build_other_trades_performance_report(
                 f"{_report_plain_dollars(row['aw'])} | {_report_plain_dollars(row['al'])} | {_report_pf_text(row['pf'])} | {_report_pct_text(row['roc'])} |"
             )
 
-    # DTE & Hold
-    for title_label, grp_key in (("By DTE at Entry", "dte"), ("By Holding Period", "hold")):
-        grp_rows = period["groups"][grp_key]
+    # DTE, Hold, and Entry VIX
+    for title_label, grp_key in (("By DTE at Entry", "dte"), ("By Holding Period", "hold"), ("By Entry VIX Regime", "vix"), ("By VIX Change During Hold", "vix_change")):
+        grp_rows = period["groups"].get(grp_key) or []
         if grp_rows:
             md.extend([
                 "",
@@ -11337,6 +11522,8 @@ def build_other_trades_performance_report(
               <tr><td>Short-dated (≤7 DTE)</td><td class="num {_cls(bp['short_dated']['net'])}">{bp['short_dated']['n']} trades · {html.escape(_report_money_text(bp['short_dated']['net']))} ({html.escape(_report_pct_text(bp['short_dated']['win']))})</td><td class="num {_cls(cp['short_dated']['net'])}">{cp['short_dated']['n']} trades · {html.escape(_report_money_text(cp['short_dated']['net']))} ({html.escape(_report_pct_text(cp['short_dated']['win']))})</td></tr>
               <tr><td>Swing (8+ DTE)</td><td class="num {_cls(bp['swing']['net'])}">{bp['swing']['n']} trades · {html.escape(_report_money_text(bp['swing']['net']))} ({html.escape(_report_pct_text(bp['swing']['win']))})</td><td class="num {_cls(cp['swing']['net'])}">{cp['swing']['n']} trades · {html.escape(_report_money_text(cp['swing']['net']))} ({html.escape(_report_pct_text(cp['swing']['win']))})</td></tr>
               <tr><td>Rolled defined-risk lifecycles</td><td class="num {_cls(bp['rolled_defined_risk']['net'])}">{bp['rolled_defined_risk']['n']} trades · {html.escape(_report_money_text(bp['rolled_defined_risk']['net']))} ({html.escape(_report_pct_text(bp['rolled_defined_risk']['win']))})</td><td class="num {_cls(cp['rolled_defined_risk']['net'])}">{cp['rolled_defined_risk']['n']} trades · {html.escape(_report_money_text(cp['rolled_defined_risk']['net']))} ({html.escape(_report_pct_text(cp['rolled_defined_risk']['win']))})</td></tr>
+              {f'''<tr><td>Entry VIX &lt; 20 (calm/normal)</td><td class="num {_cls(bp['vix_lt_20']['net'])}">{bp['vix_lt_20']['n']} trades · {html.escape(_report_money_text(bp['vix_lt_20']['net']))} ({html.escape(_report_pct_text(bp['vix_lt_20']['win']))})</td><td class="num {_cls(cp['vix_lt_20']['net'])}">{cp['vix_lt_20']['n']} trades · {html.escape(_report_money_text(cp['vix_lt_20']['net']))} ({html.escape(_report_pct_text(cp['vix_lt_20']['win']))})</td></tr>
+              <tr><td>Entry VIX ≥ 20 (elevated+)</td><td class="num {_cls(bp['vix_ge_20']['net'])}">{bp['vix_ge_20']['n']} trades · {html.escape(_report_money_text(bp['vix_ge_20']['net']))} ({html.escape(_report_pct_text(bp['vix_ge_20']['win']))})</td><td class="num {_cls(cp['vix_ge_20']['net'])}">{cp['vix_ge_20']['n']} trades · {html.escape(_report_money_text(cp['vix_ge_20']['net']))} ({html.escape(_report_pct_text(cp['vix_ge_20']['win']))})</td></tr>''' if payload.get("vix_available") else ""}
             </tbody>
           </table>
         </section>'''
@@ -11347,6 +11534,11 @@ def build_other_trades_performance_report(
         f"<td class='num'>{html.escape(_report_plain_dollars(r['al']))}</td><td class='num'>{html.escape(_report_pf_text(r['pf']))}</td>"
         f"<td class='num {_cls(r['roc'])}'>{html.escape(_report_pct_text(r['roc']))}</td></tr>"
         for r in strategies
+    )
+    vix_rows_html = "".join(
+        f"<tr><td>{html.escape(str(r['label']))}</td><td class='num'>{r['n']}</td><td class='num {_cls(r['net'])}'><strong>{html.escape(_report_money_text(r['net']))}</strong></td>"
+        f"<td class='num'>{html.escape(_report_pct_text(r['win']))}</td><td class='num'>{html.escape(_report_pf_text(r['pf']))}</td></tr>"
+        for r in (period["groups"].get("vix") or [])
     )
     month_rows_html = "".join(
         f"<tr><td>{html.escape(str(m['month']))}</td><td class='num'>{m['n']}</td><td class='num {_cls(m['net'])}'><strong>{html.escape(_report_money_text(m['net']))}</strong></td>"
@@ -11419,6 +11611,7 @@ def build_other_trades_performance_report(
   {yoy_html}
   {f'<section class="card"><h2>Key Call-outs ({html.escape(str(period["label"]))})</h2><ul class="insights">{insights_html}</ul></section>' if insights_html else ''}
   {f'<section class="card"><h2>Strategy Scorecard ({html.escape(str(period["label"]))})</h2><table><thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Net P/L</th><th class="num">Win %</th><th class="num">Avg Win</th><th class="num">Avg Loss</th><th class="num">PF</th><th class="num">ROC</th></tr></thead><tbody>{strat_rows_html}</tbody></table></section>' if strat_rows_html else ''}
+  {f'<section class="card"><h2>By Entry VIX Regime ({html.escape(str(period["label"]))})</h2><table><thead><tr><th>VIX Regime</th><th class="num">Trades</th><th class="num">Net P/L</th><th class="num">Win %</th><th class="num">PF</th></tr></thead><tbody>{vix_rows_html}</tbody></table></section>' if vix_rows_html else ''}
   {f'<section class="card"><h2>Monthly Breakdown ({html.escape(str(period["label"]))})</h2><table><thead><tr><th>Month</th><th class="num">Trades</th><th class="num">Net P/L</th><th class="num">Win %</th><th class="num">PF</th></tr></thead><tbody>{month_rows_html}</tbody></table></section>' if month_rows_html else ''}
   {open_html}
 </main></body></html>'''
@@ -11456,10 +11649,13 @@ def render_other_trades_projection_html(rows: list[JournalTrade], snapshot: Acco
 
 
 def render_other_trades_performance_html(
-    rows: list[JournalTrade], snapshot: AccountBalanceSnapshot | None, today: date | None = None,
+    rows: list[JournalTrade],
+    snapshot: AccountBalanceSnapshot | None,
+    today: date | None = None,
+    vix_history: dict[date, VixBar] | None = None,
 ) -> str:
     today = today or date.today()
-    payload = other_trades_performance_payload(rows, today)
+    payload = other_trades_performance_payload(rows, today, vix_history=vix_history)
     payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     period_buttons = "".join(
         f'<button type="button" data-perf-period="{key}" aria-pressed="{str(key == "all").lower()}">{html.escape(str(period["label"]))}</button>'
@@ -11469,7 +11665,7 @@ def render_other_trades_performance_html(
     filter_controls = "".join(
         f'<div class="perf-filter" data-perf-filter="{key}"><button type="button" class="perf-add" aria-haspopup="true" aria-expanded="false" '
         f'aria-controls="perf-pop-{key}">+ {label}</button><div class="perf-pop" id="perf-pop-{key}" role="dialog" aria-label="Filter by {label}" hidden></div></div>'
-        for key, label in (("strategy", "Strategy"), ("symbol", "Symbol"), ("dte", "DTE"))
+        for key, label in (("strategy", "Strategy"), ("symbol", "Symbol"), ("dte", "DTE"), ("vix", "VIX"))
     )
     return f'''<section data-panel="performance" class="perf" hidden>
     <div class="perf-toolbar"><div class="perf-seg" role="group" aria-label="Performance period">{period_buttons}</div><div class="perf-filters" data-perf-filters hidden>{filter_controls}<span class="perf-chips" data-perf-chips></span><button type="button" class="perf-clear" data-perf-clear hidden>Clear all</button><span class="perf-filter-msg" data-perf-filter-msg role="status" aria-live="polite"></span></div><button type="button" class="perf-report-btn" data-perf-report>Build report</button><span data-perf-coverage></span><div class="perf-filtered" data-perf-filtered hidden></div></div>
@@ -11487,8 +11683,12 @@ def render_other_trades_performance_html(
       </div>
     </section>
     <div class="perf-grid perf-g21">
-      <div class="perf-card"><div class="perf-head"><h2>Equity curve &amp; drawdown</h2><small>Cumulative realised P/L by close date · hover for each trade</small></div><div data-perf-chart="equity"></div></div>
+      <div class="perf-card"><div class="perf-head"><h2>Equity curve &amp; drawdown</h2><label class="perf-vix-toggle" data-perf-vix-toggle hidden><input type="checkbox" checked> Overlay VIX</label><small>Cumulative realised P/L by close date · hover for each trade</small></div><div data-perf-chart="equity"></div></div>
       <div class="perf-card"><div class="perf-head"><h2>What the numbers are saying</h2><small>Groups with {OTHER_PERFORMANCE_INSIGHT_MIN_TRADES}+ closed trades</small></div><ul class="perf-insights" data-perf-insights></ul></div>
+    </div>
+    <div class="perf-grid perf-g11" data-perf-vix-section hidden>
+      <div class="perf-card"><div class="perf-head"><h2>By entry VIX regime</h2><small>CBOE daily VIX close at trade entry · Net P/L · trades</small></div><div class="perf-rank" data-perf-rank="vix"></div></div>
+      <div class="perf-card"><div class="perf-head"><h2>By VIX change during hold</h2><small>Close VIX minus entry VIX · Net P/L · trades</small></div><div class="perf-rank" data-perf-rank="vix-change"></div></div>
     </div>
     <div class="perf-grid perf-g111">
       <div class="perf-card"><div class="perf-head"><h2>Net by close month</h2><small>Hover for trades and win rate</small></div><div data-perf-chart="months"></div></div>
