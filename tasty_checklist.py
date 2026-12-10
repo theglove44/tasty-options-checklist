@@ -6960,10 +6960,29 @@ def other_history_trades_from_records(
         trade = journal_trade_from_other_history(
             strategy, source_account, group.order_id, close_order_id, opened_at, close
         )
-        if equivalent_history_trade_exists(trade, existing + trades):
-            skipped += 1
-        else:
-            trades.append(trade)
+        equivalent = equivalent_history_trade(trade, existing + trades)
+        if equivalent:
+            if equivalent.realised_pnl is None:
+                # A live-synced row whose position disappeared without a closing fill keeps an
+                # unknown P/L; let the verified history close overwrite that row in place instead
+                # of leaving the trade unreconciled forever.
+                trade = replace(
+                    trade,
+                    trade_id=equivalent.trade_id,
+                    opened_at=equivalent.opened_at,
+                    symbol=equivalent.symbol,
+                    source_account=equivalent.source_account or source_account,
+                    notes=append_note(equivalent.notes, trade.notes),
+                    tags=" ".join([equivalent.tags, trade.tags]).strip(),
+                )
+            else:
+                skipped += 1
+                if settlement_ids:
+                    used_settlement_ids.update(settlement_ids)
+                else:
+                    used_close_order_ids.update(close_order_ids)
+                continue
+        trades.append(trade)
         if settlement_ids:
             used_settlement_ids.update(settlement_ids)
         else:

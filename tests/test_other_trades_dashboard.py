@@ -547,6 +547,84 @@ def test_other_history_backfill_imports_cash_settled_xsp_spread_before_fees():
     assert trades[0].realised_pnl == -10.0
 
 
+def xsp_expiry_settlement_records():
+    record = lambda symbol, action, price, order: symbol_history_record(
+        "XSP", symbol, action, price, "2026-12-07T15:50:48+00:00", order
+    )
+    settlement = lambda symbol, subtype, value, record_id: {
+        "raw": {
+            "id": record_id,
+            "symbol": symbol,
+            "quantity": 1,
+            "value": value,
+            "executed-at": "2026-12-07T22:00:00+00:00",
+            "transaction-sub-type": subtype,
+            "description": f"{subtype} of {symbol}",
+            "underlying-symbol": "XSP",
+        }
+    }
+    return [
+        record("XSP   261207C00722000", "Sell to Open", 2.29, "open"),
+        record("XSP   261207C00723000", "Buy to Open", 1.73, "open"),
+        settlement("XSP   261207C00723000", "Expiration", 0.0, "expired"),
+        settlement("XSP   261207C00722000", "Cash Settled Assignment", -25.0, "assigned"),
+    ]
+
+
+def xsp_unknown_close_live_row(pnl, closed_at="2026-12-10T13:41:49+00:00"):
+    return replace(
+        trade("XSP", pnl=None),
+        trade_id="acct-XSP-call-credit-spread-2026-12-07-722-723C-1",
+        opened_at="2026-12-07",
+        closed_at=closed_at,
+        expiration="2026-12-07",
+        dte_at_entry=0,
+        strikes="722/723C",
+        strategy_type="call-credit-spread",
+        entry_credit=0.56,
+        exit_debit=None,
+        max_risk=44.0,
+        realised_pnl=pnl,
+        pnl_pct_of_max=None,
+        winner=None,
+        status="CLOSED",
+        premium_capture=None,
+        realised_pnl_source="UNKNOWN" if pnl is None else "FILL_RECONCILED",
+        source_account="acct",
+        notes="closed position disappeared; closing fill not found",
+        tags="",
+    )
+
+
+def test_other_history_backfill_supersedes_unknown_close_live_row():
+    live_row = xsp_unknown_close_live_row(pnl=None)
+
+    trades, skipped = other_history_trades_from_records(xsp_expiry_settlement_records(), "acct", [live_row])
+
+    assert skipped == 0
+    assert len(trades) == 1
+    result = trades[0]
+    # The verified history close overwrites the live-synced row in place, keeping its identity.
+    assert result.trade_id == live_row.trade_id
+    assert result.opened_at == "2026-12-07"
+    assert result.realised_pnl == 31.0
+    assert result.realised_pnl_source == "CASH_SETTLED"
+    assert result.closed_at == "2026-12-07T22:00:00+00:00"
+    assert result.status == "CLOSED"
+    assert "closing fill not found" in result.notes
+    assert "history backfill" in result.notes
+    assert "[HISTORY-BACKFILL]" in result.tags
+
+
+def test_other_history_backfill_still_skips_duplicate_with_known_close():
+    live_row = xsp_unknown_close_live_row(pnl=31.0, closed_at="2026-12-07T22:00:00+00:00")
+
+    trades, skipped = other_history_trades_from_records(xsp_expiry_settlement_records(), "acct", [live_row])
+
+    assert trades == []
+    assert skipped == 1
+
+
 def test_other_history_backfill_imports_broken_wing_butterfly_with_split_fills():
     record = lambda symbol, action, price, timestamp, order: symbol_history_record(
         "SPY", symbol, action, price, timestamp, order
