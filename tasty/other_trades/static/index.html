@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en" data-upload-token="__INDEX_0DTE_UPLOAD_TOKEN__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>All Other Trades · Trade Lab</title>
+  <link rel="stylesheet" href="/workspace/assets/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title-row">
+          <h1>All Other Trades</h1>
+          <span class="badge-beta">Trade Lab</span>
+          <span class="scope-pill" data-scope-count>Loading…</span>
+        </div>
+        <p class="subtitle">Read-only options research workspace (excluding SPX/RUT 0DTE spreads) · Gross P/L vs verified after-cost fees</p>
+      </div>
+      <div class="topbar-actions">
+        <a class="ghost-link" href="/legacy">Legacy view</a>
+        <div class="sync-control">
+          <button type="button" class="btn-primary" data-sync-journal>Sync journal</button>
+          <span class="sync-status" data-sync-status aria-live="polite">Checking sync…</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="coverage-strip" aria-label="Data health and coverage" data-coverage-strip>
+      <span class="coverage-label">Data health</span>
+      <div class="coverage-items" data-coverage-items></div>
+    </section>
+
+    <section class="filter-bar" aria-label="Global trade filters" data-filter-bar>
+      <div class="filter-row">
+        <div class="period-seg" role="group" aria-label="Period" data-period-seg></div>
+        <div class="filter-controls">
+          <label class="filter-field">
+            <span>Strategy</span>
+            <select data-filter="strategy"><option value="">All strategies</option></select>
+          </label>
+          <label class="filter-field">
+            <span>Symbol</span>
+            <select data-filter="symbol"><option value="">All symbols</option></select>
+          </label>
+          <label class="filter-field">
+            <span>Entry DTE</span>
+            <select data-filter="dte">
+              <option value="">All DTE</option>
+              <option value="0-7">0–7 DTE</option>
+              <option value="8-21">8–21 DTE</option>
+              <option value="22-45">22–45 DTE</option>
+              <option value="46+">46+ DTE</option>
+              <option value="unknown">Unknown</option>
+            </select>
+          </label>
+          <label class="filter-field">
+            <span>Prior-Close VIX</span>
+            <select data-filter="vix"><option value="">All VIX regimes</option></select>
+          </label>
+          <label class="filter-field">
+            <span>Status</span>
+            <select data-filter="status">
+              <option value="">All statuses</option>
+              <option value="closed">Closed / Expired</option>
+              <option value="open">Open / Active</option>
+            </select>
+          </label>
+          <label class="filter-field filter-search">
+            <span>Search</span>
+            <input type="search" placeholder="Symbol, tag, trade ID…" data-filter="q" autocomplete="off">
+          </label>
+        </div>
+      </div>
+      <div class="active-chips-row" data-active-chips-row hidden>
+        <div class="chip-list" data-active-chips></div>
+        <button type="button" class="btn-clear" data-clear-filters>Clear all</button>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Workspace views">
+      <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
+      <button type="button" role="tab" data-tab="journal" aria-selected="false">Journal</button>
+      <button type="button" role="tab" data-tab="calendar" aria-selected="false">Calendar</button>
+    </nav>
+
+    <div class="error-banner" data-error-banner hidden role="alert"></div>
+
+    <main>
+      <section data-panel="overview">
+        <div class="kpi-grid" data-kpi-grid></div>
+        <div class="card equity-card">
+          <div class="card-head">
+            <div>
+              <h2>Cumulative Realised Gross P/L &amp; Drawdown</h2>
+              <small>Ordered by close date · click any trade point to open the Trade Detail Drawer</small>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><i class="dot dot-equity"></i>Cumulative Gross P/L</span>
+              <span class="legend-item"><i class="dot dot-dd"></i>Drawdown</span>
+            </div>
+          </div>
+          <div class="chart-wrap" data-equity-chart></div>
+        </div>
+
+        <div class="two-col-grid">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>By Strategy (Gross P/L)</h2>
+                <small>Click a strategy row to toggle the global strategy filter</small>
+              </div>
+            </div>
+            <div class="rank-list" data-strategy-rank></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Recent Closed Trades</h2>
+                <small>Click any trade to inspect legs, fills, fees, and timeline</small>
+              </div>
+            </div>
+            <div class="recent-list" data-recent-trades></div>
+          </section>
+        </div>
+      </section>
+
+      <section data-panel="journal" hidden>
+        <div class="card table-card">
+          <div class="card-head">
+            <div>
+              <h2>Trade Journal</h2>
+              <small data-journal-caption>Click any column header to sort · click any row for full trade detail</small>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-sort="opened_at">Opened</th>
+                  <th data-sort="closed_at">Closed</th>
+                  <th data-sort="symbol">Symbol</th>
+                  <th data-sort="strategy_type">Strategy</th>
+                  <th class="num" data-sort="dte_at_entry">DTE</th>
+                  <th class="num" data-sort="hold_days">Hold</th>
+                  <th class="num" data-sort="gross_pnl">Gross P/L</th>
+                  <th class="num" data-sort="fees_total">Fees</th>
+                  <th class="num" data-sort="after_cost_pnl">After-Cost</th>
+                  <th class="num" data-sort="r_multiple">R-Mult</th>
+                  <th class="num" data-sort="entry_vix_prior_close">Entry VIX</th>
+                  <th data-sort="status">Status</th>
+                </tr>
+              </thead>
+              <tbody data-journal-body></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="calendar" hidden>
+        <div class="calendar-nav card">
+          <button type="button" class="btn-nav" data-cal-prev>← Prev</button>
+          <div class="cal-title-block">
+            <h2 data-cal-title>—</h2>
+            <small data-cal-subtitle></small>
+          </div>
+          <button type="button" class="btn-nav" data-cal-next>Next →</button>
+        </div>
+        <div class="calendar-wrap card">
+          <div class="calendar-grid" data-calendar-grid></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="drawer-backdrop" data-drawer-backdrop hidden></div>
+  <aside class="drawer" data-trade-drawer hidden role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title-row">
+          <h2 id="drawer-title" data-drawer-title>Trade Detail</h2>
+          <span class="status-pill" data-drawer-status></span>
+        </div>
+        <p class="drawer-sub" data-drawer-sub></p>
+      </div>
+      <button type="button" class="drawer-close" data-drawer-close aria-label="Close trade detail">✕</button>
+    </div>
+    <div class="drawer-body" data-drawer-body></div>
+  </aside>
+
+  <script type="module" src="/workspace/assets/js/app.js"></script>
+</body>
+</html>

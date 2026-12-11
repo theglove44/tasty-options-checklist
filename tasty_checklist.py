@@ -10742,7 +10742,7 @@ def render_other_trades_dashboard_html(
   </style>
 </head>
 <body><main>
-  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX/RUT 0DTE spreads, which have their own dashboard · generated {generated_at}</div></div><div class="sync-control"><button type="button" data-sync-journal>Sync journal</button><span data-sync-status aria-live="polite">Checking sync service…</span></div></div>
+  <div class="topbar"><div><h1>{html.escape(OTHER_TRADES_DASHBOARD_TITLE)}</h1><div class="subtitle">All journaled option trades except SPX/RUT 0DTE spreads, which have their own dashboard · generated {generated_at} · <a href="/workspace">Open Trade Lab workspace →</a></div></div><div class="sync-control"><button type="button" data-sync-journal>Sync journal</button><span data-sync-status aria-live="polite">Checking sync service…</span></div></div>
   <nav class="tabs"><button data-tab="calendar" aria-selected="true">Calendar</button><button data-tab="year" aria-selected="false">Close-month view</button><button data-tab="performance" aria-selected="false">Performance</button><button data-tab="history" aria-selected="false">Trade history</button></nav>
   <section data-panel="calendar">
     <div class="summary">
@@ -10891,6 +10891,7 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
                 "other_trades_data": lambda resource, trade_id: other_trades_api_payload(
                     DB_PATH, account, resource, trade_id,
                 ),
+                "workspace_dir": PROJECT_ROOT / "tasty" / "other_trades" / "static",
             }
             if sync_dashboard is not None:
                 server_kwargs["sync_dashboard"] = sync_dashboard

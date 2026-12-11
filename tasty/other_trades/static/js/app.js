@@ -1,0 +1,542 @@
+import { renderEquityChart } from "./charts.js";
+import { createTradeDrawer } from "./drawer.js";
+import {
+  escapeHtml,
+  feeStatusLabel,
+  formatDollars,
+  formatMoney,
+  formatPct,
+  formatPf,
+  formatR,
+  formatShortDate,
+  pnlClass,
+  strategyLabel,
+} from "./format.js";
+import {
+  ALLOWED_TABS,
+  applyFilters,
+  buildCalendarWeeks,
+  computeEquitySeries,
+  computeSummary,
+  defaultFilters,
+  discoverPeriods,
+  groupByStrategy,
+  readFiltersFromUrl,
+  resolveCalendarMonth,
+  shiftMonth,
+  TERMINAL_STATUSES,
+  writeFiltersToUrl,
+} from "./state.js";
+
+const token = document.documentElement.dataset.uploadToken || "";
+const drawer = createTradeDrawer({ token });
+
+const state = {
+  allTrades: [],
+  account: null,
+  filters: readFiltersFromUrl(),
+  sort: { key: "closed_at", dir: "desc" },
+  calMonth: null,
+};
+
+const els = {
+  scopeCount: document.querySelector("[data-scope-count]"),
+  coverageItems: document.querySelector("[data-coverage-items]"),
+  periodSeg: document.querySelector("[data-period-seg]"),
+  filterInputs: [...document.querySelectorAll("[data-filter]")],
+  chipsRow: document.querySelector("[data-active-chips-row]"),
+  chipsList: document.querySelector("[data-active-chips]"),
+  clearFilters: document.querySelector("[data-clear-filters]"),
+  tabs: [...document.querySelectorAll("[data-tab]")],
+  panels: [...document.querySelectorAll("[data-panel]")],
+  errorBanner: document.querySelector("[data-error-banner]"),
+  kpiGrid: document.querySelector("[data-kpi-grid]"),
+  equityChart: document.querySelector("[data-equity-chart]"),
+  strategyRank: document.querySelector("[data-strategy-rank]"),
+  recentTrades: document.querySelector("[data-recent-trades]"),
+  journalBody: document.querySelector("[data-journal-body]"),
+  journalCaption: document.querySelector("[data-journal-caption]"),
+  sortHeaders: [...document.querySelectorAll("th[data-sort]")],
+  calPrev: document.querySelector("[data-cal-prev]"),
+  calNext: document.querySelector("[data-cal-next]"),
+  calTitle: document.querySelector("[data-cal-title]"),
+  calSubtitle: document.querySelector("[data-cal-subtitle]"),
+  calGrid: document.querySelector("[data-calendar-grid]"),
+  syncBtn: document.querySelector("[data-sync-journal]"),
+  syncStatus: document.querySelector("[data-sync-status]"),
+};
+
+function populateFilterOptions(trades) {
+  const strategies = [...new Set(trades.map((t) => t.strategy_type).filter(Boolean))].sort();
+  const symbols = [...new Set(trades.map((t) => String(t.symbol || "").toUpperCase()).filter(Boolean))].sort();
+  const vixRegimes = [...new Set(trades.map((t) => t.entry_vix_regime || "Unknown"))].sort();
+
+  const fillSelect = (name, items, allLabel, labelFn = (x) => x) => {
+    const select = document.querySelector(`[data-filter="${name}"]`);
+    if (!select) return;
+    select.innerHTML = `<option value="">${escapeHtml(allLabel)}</option>` +
+      items.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(labelFn(v))}</option>`).join("");
+  };
+
+  fillSelect("strategy", strategies, "All strategies", strategyLabel);
+  fillSelect("symbol", symbols, "All symbols");
+  fillSelect("vix", vixRegimes, "All VIX regimes");
+
+  const periods = discoverPeriods(trades);
+  els.periodSeg.innerHTML = periods
+    .map(
+      (p) =>
+        `<button type="button" data-period="${escapeHtml(p.key)}" aria-pressed="${String(state.filters.period === p.key)}">${escapeHtml(p.label)}</button>`
+    )
+    .join("");
+
+  els.periodSeg.querySelectorAll("[data-period]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filters.period = btn.dataset.period;
+      renderAll(true);
+    });
+  });
+}
+
+function syncFilterControls() {
+  els.periodSeg.querySelectorAll("[data-period]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.period === state.filters.period));
+  });
+  for (const input of els.filterInputs) {
+    const key = input.dataset.filter;
+    if (input.value !== (state.filters[key] || "")) {
+      input.value = state.filters[key] || "";
+    }
+  }
+}
+
+function renderCoverage(filtered) {
+  const cov = state.account?.coverage;
+  const closed = filtered.filter((t) => TERMINAL_STATUSES.has(t.status));
+  const knownPnl = closed.filter((t) => t.coverage?.known_pnl).length;
+  const feeMatched = closed.filter((t) => t.coverage?.known_pnl && t.coverage?.fees_matched).length;
+  const maxRisk = filtered.filter((t) => t.coverage?.max_risk).length;
+  const entryVix = filtered.filter((t) => t.coverage?.entry_vix).length;
+
+  const items = [
+    { label: "Known P/L", covered: knownPnl, eligible: closed.length },
+    { label: "Verified Fees", covered: feeMatched, eligible: knownPnl },
+    { label: "Max Risk", covered: maxRisk, eligible: filtered.length },
+    { label: "Prior-Close VIX", covered: entryVix, eligible: filtered.length },
+  ];
+
+  const tier = (covered, eligible) => {
+    if (!eligible) return "";
+    const ratio = covered / eligible;
+    if (ratio >= 0.9) return "good";
+    if (ratio >= 0.5) return "partial";
+    return "low";
+  };
+
+  els.coverageItems.innerHTML = items
+    .map((item) => {
+      const pct = item.eligible ? `${Math.round((item.covered / item.eligible) * 100)}%` : "—";
+      return `<span class="cov-pill ${tier(item.covered, item.eligible)}"><i class="cov-dot"></i>${escapeHtml(item.label)}: <strong>${item.covered}/${item.eligible}</strong> (${pct})</span>`;
+    })
+    .join("") +
+    (cov && state.account?.snapshots?.length
+      ? `<span class="cov-pill good"><i class="cov-dot"></i>NLV Snapshots: <strong>${state.account.snapshots.length}</strong></span>`
+      : "");
+}
+
+function renderActiveChips() {
+  const labels = {
+    period: (v) => `Period: ${v.toUpperCase()}`,
+    strategy: (v) => `Strategy: ${strategyLabel(v)}`,
+    symbol: (v) => `Symbol: ${v}`,
+    dte: (v) => `DTE: ${v}`,
+    vix: (v) => `VIX: ${v}`,
+    status: (v) => `Status: ${v}`,
+    q: (v) => `Search: "${v}"`,
+  };
+  const active = [];
+  for (const [key, fmt] of Object.entries(labels)) {
+    const val = state.filters[key];
+    if (!val || (key === "period" && val === "all")) continue;
+    active.push({ key, text: fmt(val) });
+  }
+  els.chipsRow.hidden = active.length === 0;
+  els.chipsList.innerHTML = active
+    .map(
+      (chip) =>
+        `<button type="button" class="filter-chip" data-remove-filter="${escapeHtml(chip.key)}">${escapeHtml(chip.text)} ✕</button>`
+    )
+    .join("");
+  els.chipsList.querySelectorAll("[data-remove-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.removeFilter;
+      state.filters[key] = key === "period" ? "all" : "";
+      renderAll(true);
+    });
+  });
+}
+
+function renderOverview(filtered) {
+  const summary = computeSummary(filtered);
+  const afterCostVal = summary.afterCostNet !== null ? formatMoney(summary.afterCostNet) : "—";
+  const afterCostSub = summary.verifiedFeeCount
+    ? `${summary.verifiedFeeCount}/${summary.knownPnlCount} fee-verified · ${formatDollars(summary.totalFees)} fees`
+    : "No fee-verified closes in view";
+
+  els.kpiGrid.innerHTML = `
+    <div class="kpi">
+      <span class="kpi-label">Gross Realised P/L</span>
+      <strong class="kpi-val ${pnlClass(summary.grossNet)}">${escapeHtml(formatMoney(summary.grossNet))}</strong>
+      <span class="kpi-sub">${summary.knownPnlCount} closed w/ P/L · gross of fees</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">After-Cost P/L (Verified)</span>
+      <strong class="kpi-val ${pnlClass(summary.afterCostNet)}">${escapeHtml(afterCostVal)}</strong>
+      <span class="kpi-sub">${escapeHtml(afterCostSub)}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Win Rate</span>
+      <strong class="kpi-val">${escapeHtml(formatPct(summary.winRate))}</strong>
+      <span class="kpi-sub">Break-even: ${escapeHtml(formatPct(summary.breakeven))}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Expectancy / Avg R</span>
+      <strong class="kpi-val ${pnlClass(summary.expectancy)}">${escapeHtml(formatMoney(summary.expectancy))}</strong>
+      <span class="kpi-sub">Avg R: ${escapeHtml(formatR(summary.avgR))} (${summary.rSample} w/ risk)</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Profit Factor / Max DD</span>
+      <strong class="kpi-val">${escapeHtml(formatPf(summary.pf))}</strong>
+      <span class="kpi-sub">Max DD: <span class="loss">${escapeHtml(formatMoney(summary.maxDd))}</span></span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Open Exposure</span>
+      <strong class="kpi-val">${summary.openCount}</strong>
+      <span class="kpi-sub">Known max risk: ${escapeHtml(formatDollars(summary.openKnownRisk))}</span>
+    </div>
+  `;
+
+  const series = computeEquitySeries(filtered);
+  renderEquityChart(els.equityChart, series, { onSelectTrade: (id) => drawer.open(id) });
+
+  const groups = groupByStrategy(filtered);
+  if (!groups.length) {
+    els.strategyRank.innerHTML = '<div class="empty-state">No closed trades to group by strategy.</div>';
+  } else {
+    const maxAbs = Math.max(...groups.map((g) => Math.abs(g.net)), 1);
+    els.strategyRank.innerHTML = groups
+      .map((g) => {
+        const widthPct = Math.max((Math.abs(g.net) / maxAbs) * 48, 2).toFixed(1);
+        const dir = g.net >= 0 ? "p" : "n";
+        const active = state.filters.strategy === g.key ? "active" : "";
+        return `
+          <button type="button" class="rank-row ${active}" data-toggle-strategy="${escapeHtml(g.key)}">
+            <span class="rank-name">${escapeHtml(strategyLabel(g.key))}<em>${g.n}</em></span>
+            <span class="rank-bar"><i class="${dir}" style="width:${widthPct}%"></i></span>
+            <span class="rank-val ${pnlClass(g.net)}">${escapeHtml(formatMoney(g.net))}</span>
+          </button>
+        `;
+      })
+      .join("");
+    els.strategyRank.querySelectorAll("[data-toggle-strategy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.toggleStrategy;
+        state.filters.strategy = state.filters.strategy === next ? "" : next;
+        renderAll(true);
+      });
+    });
+  }
+
+  const recent = [...filtered]
+    .filter((t) => TERMINAL_STATUSES.has(t.status))
+    .sort((a, b) => String(b.closed_at || "").localeCompare(String(a.closed_at || "")))
+    .slice(0, 8);
+  if (!recent.length) {
+    els.recentTrades.innerHTML = '<div class="empty-state">No closed trades match the current filters.</div>';
+  } else {
+    els.recentTrades.innerHTML = recent
+      .map(
+        (t) => `
+          <button type="button" class="recent-row" data-open-trade="${escapeHtml(t.trade_id)}">
+            <div class="recent-meta">
+              <strong>${escapeHtml(t.symbol)} · ${escapeHtml(strategyLabel(t.strategy_type))}</strong>
+              <small>Closed ${escapeHtml(formatShortDate(t.closed_at))} · ${t.hold_days ?? "—"}d hold · <span class="fee-badge ${escapeHtml(t.fee_match_status)}">${escapeHtml(feeStatusLabel(t.fee_match_status))}</span></small>
+            </div>
+            <div class="recent-pnl">
+              <strong class="${pnlClass(t.gross_pnl)}">${escapeHtml(formatMoney(t.gross_pnl))}</strong>
+              <small>${t.after_cost_pnl !== null && t.after_cost_pnl !== undefined ? `Net ${escapeHtml(formatMoney(t.after_cost_pnl))}` : escapeHtml(formatR(t.r_multiple))}</small>
+            </div>
+          </button>
+        `
+      )
+      .join("");
+    els.recentTrades.querySelectorAll("[data-open-trade]").forEach((btn) => {
+      btn.addEventListener("click", () => drawer.open(btn.dataset.openTrade));
+    });
+  }
+}
+
+function sortValue(trade, key) {
+  if (key === "fees_total") return trade.fees ? Number(trade.fees.total) : null;
+  return trade[key];
+}
+
+function renderJournal(filtered) {
+  els.journalCaption.textContent = `Showing ${filtered.length} of ${state.allTrades.length} trades · click any column header to sort · click any row to inspect`;
+  const { key, dir } = state.sort;
+  const factor = dir === "asc" ? 1 : -1;
+  const rows = [...filtered].sort((a, b) => {
+    const va = sortValue(a, key);
+    const vb = sortValue(b, key);
+    if (va === null || va === undefined || va === "") return 1;
+    if (vb === null || vb === undefined || vb === "") return -1;
+    if (typeof va === "number" && typeof vb === "number") return (va - vb) * factor;
+    return String(va).localeCompare(String(vb)) * factor;
+  });
+
+  els.sortHeaders.forEach((th) => {
+    if (th.dataset.sort === key) th.setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
+    else th.removeAttribute("aria-sort");
+  });
+
+  if (!rows.length) {
+    els.journalBody.innerHTML = '<tr><td colspan="12" class="empty-state">No trades match the active filters.</td></tr>';
+    return;
+  }
+
+  els.journalBody.innerHTML = rows
+    .map((t) => {
+      const feeCell = t.fees
+        ? escapeHtml(formatDollars(t.fees.total))
+        : `<span class="fee-badge ${escapeHtml(t.fee_match_status)}">${escapeHtml(feeStatusLabel(t.fee_match_status))}</span>`;
+      const vixText = t.entry_vix_prior_close !== null && t.entry_vix_prior_close !== undefined
+        ? Number(t.entry_vix_prior_close).toFixed(1)
+        : "—";
+      return `
+        <tr data-open-trade="${escapeHtml(t.trade_id)}" tabindex="0">
+          <td>${escapeHtml(formatShortDate(t.opened_at))}</td>
+          <td>${t.closed_at ? escapeHtml(formatShortDate(t.closed_at)) : "—"}</td>
+          <td><strong>${escapeHtml(t.symbol)}</strong></td>
+          <td>${escapeHtml(strategyLabel(t.strategy_type))}</td>
+          <td class="num">${t.dte_at_entry ?? "—"}</td>
+          <td class="num">${t.hold_days !== null && t.hold_days !== undefined ? `${t.hold_days}d` : "—"}</td>
+          <td class="num ${pnlClass(t.gross_pnl)}"><strong>${escapeHtml(formatMoney(t.gross_pnl))}</strong></td>
+          <td class="num">${feeCell}</td>
+          <td class="num ${pnlClass(t.after_cost_pnl)}">${escapeHtml(formatMoney(t.after_cost_pnl))}</td>
+          <td class="num ${pnlClass(t.r_multiple)}">${escapeHtml(formatR(t.r_multiple))}</td>
+          <td class="num">${escapeHtml(vixText)}</td>
+          <td><span class="status-pill ${!TERMINAL_STATUSES.has(t.status) ? "open" : ""}">${escapeHtml(t.status)}</span></td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  els.journalBody.querySelectorAll("tr[data-open-trade]").forEach((row) => {
+    row.addEventListener("click", () => drawer.open(row.dataset.openTrade));
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        drawer.open(row.dataset.openTrade);
+      }
+    });
+  });
+}
+
+function renderCalendar(filtered) {
+  if (!state.calMonth) {
+    state.calMonth = resolveCalendarMonth(filtered, state.filters.month);
+  }
+  const { year, month } = state.calMonth;
+  const label = new Date(Date.UTC(year, month - 1, 1)).toLocaleString("en-US", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+  const weeks = buildCalendarWeeks(filtered, year, month);
+  const monthNet = weeks.reduce((sum, w) => sum + w.weekNet, 0);
+  const monthTrades = weeks.reduce((sum, w) => sum + w.weekTrades, 0);
+  els.calTitle.textContent = label;
+  els.calSubtitle.innerHTML = `${monthTrades} closed trade${monthTrades === 1 ? "" : "s"} · Gross <strong class="${pnlClass(monthNet)}">${escapeHtml(formatMoney(monthNet))}</strong>`;
+
+  const headers = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Week Gross"]
+    .map((d) => `<div>${d}</div>`)
+    .join("");
+
+  const weekRows = weeks
+    .map((week) => {
+      const dayCells = week.days
+        .map((day) => {
+          const chips = day.rows
+            .map(
+              (t) =>
+                `<button type="button" class="cal-chip" data-open-trade="${escapeHtml(t.trade_id)}"><span>${escapeHtml(t.symbol)}</span><strong class="${pnlClass(t.gross_pnl)}">${escapeHtml(formatMoney(t.gross_pnl))}</strong></button>`
+            )
+            .join("");
+          return `
+            <div class="cal-day ${day.inMonth ? "" : "outside"}">
+              <div class="cal-day-head">
+                <strong>${day.dayNum}</strong>
+                ${day.rows.length ? `<span class="${pnlClass(day.dayNet)}">${escapeHtml(formatMoney(day.dayNet))}</span>` : ""}
+              </div>
+              <div class="cal-trades">${chips}</div>
+            </div>
+          `;
+        })
+        .join("");
+      return `
+        <div class="cal-week-row">
+          ${dayCells}
+          <aside class="cal-week-total">
+            <span>Week Gross</span>
+            <strong class="${pnlClass(week.weekNet)}">${escapeHtml(formatMoney(week.weekNet))}</strong>
+            <small>${week.weekTrades} trade${week.weekTrades === 1 ? "" : "s"}</small>
+          </aside>
+        </div>
+      `;
+    })
+    .join("");
+
+  els.calGrid.innerHTML = `<div class="cal-header-row">${headers}</div>${weekRows}`;
+  els.calGrid.querySelectorAll("[data-open-trade]").forEach((btn) => {
+    btn.addEventListener("click", () => drawer.open(btn.dataset.openTrade));
+  });
+}
+
+function selectTab(tabName, updateUrl = true) {
+  const selected = ALLOWED_TABS.has(tabName) ? tabName : "overview";
+  state.filters.tab = selected;
+  els.tabs.forEach((btn) => btn.setAttribute("aria-selected", String(btn.dataset.tab === selected)));
+  els.panels.forEach((panel) => { panel.hidden = panel.dataset.panel !== selected; });
+  if (updateUrl) writeFiltersToUrl(state.filters);
+}
+
+function renderAll(updateUrl = false) {
+  syncFilterControls();
+  const filtered = applyFilters(state.allTrades, state.filters);
+  els.scopeCount.textContent = `${filtered.length} / ${state.allTrades.length} trades`;
+  renderCoverage(filtered);
+  renderActiveChips();
+  renderOverview(filtered);
+  renderJournal(filtered);
+  renderCalendar(filtered);
+  selectTab(state.filters.tab, updateUrl);
+}
+
+// Wire controls
+els.tabs.forEach((btn) => {
+  btn.addEventListener("click", () => selectTab(btn.dataset.tab, true));
+});
+
+els.filterInputs.forEach((input) => {
+  const evt = input.tagName === "INPUT" ? "input" : "change";
+  input.addEventListener(evt, () => {
+    state.filters[input.dataset.filter] = input.value;
+    renderAll(true);
+  });
+});
+
+els.clearFilters.addEventListener("click", () => {
+  const currentTab = state.filters.tab;
+  state.filters = { ...defaultFilters(), tab: currentTab };
+  renderAll(true);
+});
+
+els.sortHeaders.forEach((th) => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (state.sort.key === key) state.sort.dir = state.sort.dir === "asc" ? "desc" : "asc";
+    else state.sort = { key, dir: "desc" };
+    renderJournal(applyFilters(state.allTrades, state.filters));
+  });
+});
+
+const stepCalendar = (delta) => {
+  if (!state.calMonth) return;
+  state.calMonth = shiftMonth(state.calMonth.year, state.calMonth.month, delta);
+  state.filters.month = `${state.calMonth.year}-${String(state.calMonth.month).padStart(2, "0")}`;
+  writeFiltersToUrl(state.filters);
+  renderCalendar(applyFilters(state.allTrades, state.filters));
+};
+els.calPrev.addEventListener("click", () => stepCalendar(-1));
+els.calNext.addEventListener("click", () => stepCalendar(1));
+
+// Sync journal integration (reuses existing dashboard_server endpoints)
+let syncTimer = null;
+function renderSync(result) {
+  const s = result.state || "error";
+  els.syncStatus.dataset.state = s;
+  els.syncStatus.textContent = result.message || "Sync unavailable.";
+  els.syncBtn.disabled = !result.available || s === "running";
+  if (s === "running") {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(refreshSync, 1000);
+    return;
+  }
+  let reload = false;
+  try {
+    reload = sessionStorage.getItem("other-workspace-sync-pending") === "1";
+    sessionStorage.removeItem("other-workspace-sync-pending");
+  } catch { /* ignore */ }
+  if (reload && (s === "success" || s === "warning")) loadData();
+}
+
+async function refreshSync() {
+  if (!token || token.startsWith("__")) {
+    renderSync({ available: false, state: "unavailable", message: "Serve dashboard to sync." });
+    return;
+  }
+  try {
+    const res = await fetch("/api/sync-journal/status", {
+      headers: { "X-Dashboard-Token": token },
+      cache: "no-store",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Sync status unavailable.");
+    renderSync(data);
+  } catch (err) {
+    renderSync({ available: false, state: "error", message: err.message || "Sync unavailable." });
+  }
+}
+
+els.syncBtn.addEventListener("click", async () => {
+  els.syncBtn.disabled = true;
+  els.syncStatus.dataset.state = "running";
+  els.syncStatus.textContent = "Starting journal sync…";
+  try {
+    const res = await fetch("/api/sync-journal", {
+      method: "POST",
+      headers: { "X-Dashboard-Token": token },
+    });
+    const data = await res.json();
+    if (!res.ok && res.status !== 409) throw new Error(data.error || data.message || "Sync failed.");
+    try { sessionStorage.setItem("other-workspace-sync-pending", "1"); } catch { /* ignore */ }
+    renderSync(data);
+  } catch (err) {
+    renderSync({ available: true, state: "error", message: err.message || "Sync failed." });
+  }
+});
+
+async function loadData() {
+  els.errorBanner.hidden = true;
+  try {
+    const headers = { "X-Dashboard-Token": token };
+    const [factsRes, accountRes] = await Promise.all([
+      fetch("/api/other/facts", { headers, cache: "no-store" }),
+      fetch("/api/other/account", { headers, cache: "no-store" }),
+    ]);
+    const [factsData, accountData] = await Promise.all([factsRes.json(), accountRes.json()]);
+    if (!factsRes.ok) throw new Error(factsData.error || "Failed to load trade facts.");
+    if (!accountRes.ok) throw new Error(accountData.error || "Failed to load account coverage.");
+    state.allTrades = factsData.trades || [];
+    state.account = accountData;
+    state.calMonth = resolveCalendarMonth(state.allTrades, state.filters.month);
+    populateFilterOptions(state.allTrades);
+    renderAll(false);
+  } catch (err) {
+    els.errorBanner.textContent = err.message || "Could not load workspace data.";
+    els.errorBanner.hidden = false;
+  }
+}
+
+refreshSync();
+loadData();
