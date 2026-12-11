@@ -1011,7 +1011,7 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
 
     def fake_create(
         path, screenshot_dir, port, render_month, host="127.0.0.1",
-        sync_dashboard=None, performance_data=None, performance_report=None,
+        sync_dashboard=None, performance_data=None, performance_report=None, other_trades_data=None,
     ):
         captured["path"] = path
         captured["port"] = port
@@ -1061,12 +1061,22 @@ def test_other_dashboard_passes_background_sync_callback(monkeypatch, tmp_path):
         return FakeServer()
 
     monkeypatch.setattr(checklist_module, "write_other_trades_dashboard", fake_write)
+    api_calls = []
+
+    def fake_api(db_path, account, resource, trade_id):
+        api_calls.append((db_path, account, resource, trade_id))
+        return {"trade_id": trade_id}
+
+    monkeypatch.setattr(checklist_module, "other_trades_api_payload", fake_api)
     monkeypatch.setattr(checklist_module, "create_dashboard_server", fake_create)
 
     # The server start is intentionally interrupted after the callback is wired.
     show_other_trades_dashboard(Namespace(output=str(output), account="acct", month=None, serve=True, port=8766, open=False, dashboard_sync_enabled=True))
 
     assert callable(captured["sync_dashboard"])
+
+    assert captured["other_trades_data"]("trade", "fixture-id") == {"trade_id": "fixture-id"}
+    assert api_calls == [(checklist_module.DB_PATH, "acct", "trade", "fixture-id")]
 
 
 def test_other_dashboard_performance_callback_reads_journal_fresh_and_scopes_account(monkeypatch, tmp_path):
