@@ -1011,11 +1011,13 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
 
     def fake_create(
         path, screenshot_dir, port, render_month, host="127.0.0.1",
-        sync_dashboard=None, performance_data=None, performance_report=None, other_trades_data=None,
+        sync_dashboard=None, performance_data=None, performance_report=None,
+        other_trades_data=None, workspace_dir=None,
     ):
         captured["path"] = path
         captured["port"] = port
         captured["host"] = host
+        captured["workspace_dir"] = workspace_dir
         captured["server"] = FakeServer(render_month)
         return captured["server"]
 

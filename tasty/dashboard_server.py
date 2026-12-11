@@ -21,6 +21,12 @@ MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024
 MAX_NOTE_BYTES = 16 * 1024
 PERFORMANCE_FILTER_GROUPS = ("strategy", "symbol", "dte", "vix")
 SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+WORKSPACE_ASSET_TYPES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+}
 IMAGE_NAME_PATTERN = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|jpeg|webp|gif)$")
 META_REFRESH_PATTERN = re.compile(r"\s*<meta\b[^>]*http-equiv=[\"']refresh[\"'][^>]*>", re.IGNORECASE)
 
@@ -136,6 +142,7 @@ class DashboardServer(ThreadingHTTPServer):
     performance_report: Callable[[dict[str, list[str]], dict[str, str]], dict] | None
     sync_controller: DashboardSyncController
     other_trades_data: Callable[[str, str | None], dict | None] | None
+    workspace_dir: Path | None
 
     def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
         # Dropped before any response, so refused clients learn nothing about the dashboard.
@@ -162,6 +169,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         path = parsed_url.path
         if path.startswith("/api/other/"):
             self.send_other_trades(path)
+            return
+        if path in {"/workspace", "/workspace/"}:
+            self.send_workspace_index()
+            return
+        if path.startswith("/workspace/assets/"):
+            self.send_workspace_asset(path.removeprefix("/workspace/assets/"))
             return
         if path == "/api/health":
             self.send_json({"status": "ok", "sync": self.server.sync_controller.snapshot()})
@@ -217,7 +230,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             self.send_json(payload)
             return
-        if path in {"/", f"/{self.server.dashboard_path.name}"}:
+        if path in {"/", "/legacy", f"/{self.server.dashboard_path.name}"}:
             try:
                 requested_month = parse_qs(parsed_url.query).get("month", [None])[0]
                 if requested_month and self.server.render_month:
@@ -280,6 +293,41 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.send_bytes(image_path.read_bytes(), content_type)
             return
         self.send_error(HTTPStatus.NOT_FOUND)
+
+    def send_workspace_index(self) -> None:
+        if self.server.workspace_dir is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        index_path = self.server.workspace_dir / "index.html"
+        try:
+            content = index_path.read_text(encoding="utf-8")
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        content = content.replace(DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER, self.server.upload_token)
+        self.send_bytes(content.encode("utf-8"), "text/html; charset=utf-8")
+
+    def send_workspace_asset(self, rel_path: str) -> None:
+        if self.server.workspace_dir is None or not rel_path or rel_path.startswith("/"):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        decoded = unquote(rel_path)
+        parts = Path(decoded).parts
+        if not parts or any(part in {"", ".", ".."} or part.startswith(".") for part in parts):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        root = self.server.workspace_dir.resolve()
+        candidate = (root / decoded).resolve()
+        content_type = WORKSPACE_ASSET_TYPES.get(candidate.suffix.lower())
+        if content_type is None or not candidate.is_relative_to(root) or not candidate.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        try:
+            payload = candidate.read_bytes()
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self.send_bytes(payload, content_type)
 
     def send_other_trades(self, path: str) -> None:
         supplied_token = self.headers.get("X-Dashboard-Token", "").encode("utf-8")
@@ -397,6 +445,7 @@ def create_dashboard_server(
     performance_data: Callable[[dict[str, list[str]]], dict] | None = None,
     performance_report: Callable[[dict[str, list[str]], dict[str, str]], dict] | None = None,
     other_trades_data: Callable[[str, str | None], dict | None] | None = None,
+    workspace_dir: Path | None = None,
 ) -> DashboardServer:
     server = DashboardServer((host, port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
@@ -406,6 +455,7 @@ def create_dashboard_server(
     server.performance_data = performance_data
     server.performance_report = performance_report
     server.other_trades_data = other_trades_data
+    server.workspace_dir = workspace_dir.resolve() if workspace_dir is not None else None
     server.sync_controller = DashboardSyncController(sync_dashboard)
     return server
 
