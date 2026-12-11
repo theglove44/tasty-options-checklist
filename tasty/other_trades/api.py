@@ -14,7 +14,7 @@ from pathlib import Path
 
 from journal import db
 from journal.models import JournalTrade, TradeEvent
-from journal.stats import close_date, holding_days
+from journal.stats import close_date, dte_remaining_at_close, holding_days, premium_capture
 from tasty.other_trades.fees import FEE_FIELDS, FeeMatch, match_trade_fees
 from tasty.other_trades.performance import default_vix_history_path, other_trade_has_undefined_risk
 from tasty.other_trades.rows import (
@@ -72,6 +72,12 @@ class VixContext:
         }
 
 
+def _finite_number(value: float | None) -> float | None:
+    if value is None or not isfinite(value):
+        return None
+    return float(value)
+
+
 def trade_facts(trade: JournalTrade, match: FeeMatch, event_count: int, vix: VixContext) -> dict:
     gross_pnl = trade.realised_pnl
     risk = trade.max_risk
@@ -83,18 +89,40 @@ def trade_facts(trade: JournalTrade, match: FeeMatch, event_count: int, vix: Vix
     dte = trade.dte_at_entry
     if dte is None and opened and expiration and expiration >= opened:
         dte = (expiration - opened).days
+    hold = holding_days(trade)
+    dte_at_close = dte_remaining_at_close(trade)
+    max_profit = _finite_number(trade.max_profit)
+    if max_profit is not None and max_profit <= 0:
+        max_profit = None
+    capture = _finite_number(premium_capture(trade))
+    pnl_pct_of_max = _finite_number(trade.pnl_pct_of_max)
+    if pnl_pct_of_max is None and gross_pnl is not None and max_profit is not None:
+        pnl_pct_of_max = gross_pnl / max_profit
+    pnl_per_day = (
+        round(gross_pnl / max(hold, 1), 2)
+        if gross_pnl is not None and hold is not None
+        else None
+    )
     context = vix.for_trade(trade)
     return {
         "trade_id": trade.trade_id,
         "symbol": trade.symbol,
         "strategy_type": trade.strategy_type,
         "status": trade.status,
+        "opening_side": trade.opening_side or "UNKNOWN",
         "opened_at": trade.opened_at,
         "closed_at": trade.closed_at,
         "expiration": trade.expiration,
         "quantity": trade.quantity,
         "dte_at_entry": dte,
-        "hold_days": holding_days(trade),
+        "dte_at_close": dte_at_close,
+        "hold_days": hold,
+        "entry_credit": _finite_number(trade.entry_credit),
+        "entry_debit": _finite_number(trade.entry_debit),
+        "max_profit": max_profit,
+        "premium_capture": capture,
+        "pnl_pct_of_max": pnl_pct_of_max,
+        "pnl_per_day": pnl_per_day,
         "gross_pnl": gross_pnl,
         "fees": match.fees,
         "fee_match_status": match.status,

@@ -72,7 +72,61 @@ def test_verified_fees_and_gross_vs_after_cost(trade, fills):
     assert (facts["gross_pnl"], facts["after_cost_pnl"]) == (50.0, 48.76)
     assert (facts["max_risk"], facts["r_multiple"], facts["return_on_risk_pct"]) == (200.0, 0.25, 25.0)
     assert (facts["hold_days"], facts["dte_at_entry"], facts["event_count"]) == (2, 11, 2)
+    assert (facts["dte_at_close"], facts["pnl_per_day"], facts["pnl_pct_of_max"]) == (9, 25.0, 0.25)
     assert facts["tags"] == ["[OTHER-TRADES]", "[HISTORY-BACKFILL]", "[TEST TAG]"]
+
+
+def test_exit_and_return_facts_fields(trade):
+    vix = VixContext({}, date(2026, 1, 16))
+    credit_trade = replace(
+        trade,
+        strategy_type="put-credit-spread",
+        opening_side="CREDIT",
+        entry_credit=1.50,
+        entry_debit=None,
+        max_profit=150.0,
+        realised_pnl=75.0,
+        pnl_pct_of_max=None,
+        premium_capture=None,
+        net_opening_cashflow=150.0,
+        net_closing_cashflow=-75.0,
+    )
+    credit_facts = trade_facts(credit_trade, FeeMatch(), 0, vix)
+    assert credit_facts["opening_side"] == "CREDIT"
+    assert credit_facts["entry_credit"] == 1.50
+    assert credit_facts["entry_debit"] is None
+    assert credit_facts["max_profit"] == 150.0
+    assert credit_facts["premium_capture"] == pytest.approx(0.5)
+    assert credit_facts["pnl_pct_of_max"] == pytest.approx(0.5)
+    assert credit_facts["dte_at_close"] == 9
+    assert credit_facts["pnl_per_day"] == 37.5
+
+    same_day = replace(credit_trade, closed_at="2026-01-05T19:00:00Z")
+    same_day_facts = trade_facts(same_day, FeeMatch(), 0, vix)
+    assert same_day_facts["hold_days"] == 0
+    assert same_day_facts["pnl_per_day"] == 75.0
+
+    debit_trade = replace(
+        trade,
+        opening_side="DEBIT",
+        entry_debit=2.0,
+        max_profit=300.0,
+        realised_pnl=90.0,
+        pnl_pct_of_max=None,
+        premium_capture=None,
+    )
+    debit_facts = trade_facts(debit_trade, FeeMatch(), 0, vix)
+    assert debit_facts["opening_side"] == "DEBIT"
+    assert debit_facts["entry_debit"] == 2.0
+    assert debit_facts["premium_capture"] is None
+    assert debit_facts["pnl_pct_of_max"] == pytest.approx(0.3)
+
+    open_trade = replace(credit_trade, status="OPEN", closed_at=None, realised_pnl=None, max_profit=0.0)
+    open_facts = trade_facts(open_trade, FeeMatch(), 0, vix)
+    assert open_facts["max_profit"] is None
+    assert open_facts["dte_at_close"] is None
+    assert open_facts["pnl_per_day"] is None
+    assert open_facts["premium_capture"] is None
 
 
 @pytest.mark.parametrize("changes", [

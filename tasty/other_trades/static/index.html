@@ -80,6 +80,7 @@
 
     <nav class="tabs" role="tablist" aria-label="Workspace views">
       <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
+      <button type="button" role="tab" data-tab="exits" aria-selected="false">Exits &amp; Returns</button>
       <button type="button" role="tab" data-tab="journal" aria-selected="false">Journal</button>
       <button type="button" role="tab" data-tab="calendar" aria-selected="false">Calendar</button>
     </nav>
@@ -124,6 +125,81 @@
             <div class="recent-list" data-recent-trades></div>
           </section>
         </div>
+      </section>
+
+      <section data-panel="exits" hidden>
+        <div class="kpi-grid kpi-grid-4" data-exits-kpi-grid></div>
+
+        <div class="two-col-grid section-gap">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Profit-Capture Distribution</h2>
+                <small data-capture-hist-sub>% of opening credit or max profit captured at close</small>
+              </div>
+            </div>
+            <div class="chart-wrap chart-wrap-compact" data-capture-hist></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Exit Outcome Breakdown</h2>
+                <small>Early profit closes vs held-to-expiry profits vs losses</small>
+              </div>
+            </div>
+            <div data-exit-breakdown></div>
+          </section>
+        </div>
+
+        <div class="card section-gap">
+          <div class="card-head">
+            <div>
+              <h2>Profit Capture vs Hold Days</h2>
+              <small>Hover for trade metrics · click any point to open the Trade Detail Drawer</small>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><i class="dot dot-early"></i>Early Close</span>
+              <span class="legend-item"><i class="dot dot-expiry"></i>Held to Expiry</span>
+              <span class="legend-item"><i class="dot dot-loss"></i>Loss</span>
+            </div>
+          </div>
+          <div class="chart-wrap" data-capture-scatter></div>
+        </div>
+
+        <div class="two-col-grid section-gap">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>R-Multiple &amp; Return-on-Risk Distribution</h2>
+                <small data-rmult-hist-sub>Gross P/L divided by defined max risk (1R = 100% RoR)</small>
+              </div>
+            </div>
+            <div class="chart-wrap chart-wrap-compact" data-rmult-hist></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Capital Efficiency (Gross P/L per Day Held)</h2>
+                <small>Click a strategy row to toggle the global strategy filter</small>
+              </div>
+            </div>
+            <div data-capital-efficiency></div>
+          </section>
+        </div>
+
+        <section class="card" data-fee-drag-card>
+          <div class="card-head">
+            <div>
+              <h2>Verified Gross vs After-Cost &amp; Fee Drag</h2>
+              <small>Computed strictly on trades with verified opening &amp; closing fill fees</small>
+            </div>
+            <div class="coverage-items" data-fee-drag-coverage></div>
+          </div>
+          <div class="fee-drag-metrics" data-fee-drag-metrics></div>
+          <div class="fee-flipped-block" data-fee-flipped-block></div>
+        </section>
       </section>
 
       <section data-panel="journal" hidden>
