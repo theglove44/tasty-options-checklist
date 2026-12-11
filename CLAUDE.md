@@ -44,6 +44,7 @@ Live CLI smoke checks (require credentials/network):
 - **Small-slice PRs:** Break larger features or refactors into small, manageable slices and open a dedicated PR for each slice on its own branch.
 - **Test before commit and push:** Every slice must pass `.venv/bin/python -m pytest -q` before committing and pushing. If an area lacks adequate test coverage, build and include deterministic tests in the slice.
 - **Browser checks for visual changes:** Any change affecting rendered HTML/CSS/JS or dashboard UI must also be verified in a real browser (layout, interactivity, and zero console/page errors) before committing and pushing. See `docs/agent/testing-and-validation.md`.
+- **PR merges (`Neon Merge`):** When merging a PR, verify the diff and tests, squash-merge, delete the branch, and leave a merge message (both squash commit message and PR comment) starting with `Neon Merge` so the merge history clearly shows what happened.
 
 ## Architecture
 

@@ -20,6 +20,7 @@ Do not describe planned or desired behavior as current behavior.
   - `python -m pytest -q`
 - Do not claim tests passed unless the command actually ran and passed.
 - **Small-slice PRs & delivery:** Break work into small, reviewable slices on feature branches with one PR per slice. Commit and push only after all required tests pass.
+- **PR merge convention:** When merging a PR, verify the diff and tests, squash-merge, delete the branch, and leave a merge message (commit subject/body and PR comment) starting with `Neon Merge` summarizing what was verified and merged.
 - **Full test coverage:** If a touched module or new slice does not have a complete deterministic test suite, build and include those tests as part of the slice.
 
 ## Browser Checks for Visual Changes
