@@ -18,7 +18,7 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["tasty", "journal"]
+packages = ["tasty", "tasty.other_trades", "journal"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
