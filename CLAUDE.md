@@ -37,7 +37,13 @@ Live CLI smoke checks (require credentials/network):
 .venv/bin/python tasty_checklist.py monitor
 ```
 
-`scripts/validate_stage_commit_push.sh` exists to run pytest, then stage/commit/push in one step (`-m "message"` to commit, `--check-only` to just validate, `--no-push` to skip the push). It matches AGENTS.md's "commit the validated change before handing off" rule, but treat it as optional tooling — it's a convenience wrapper, not a substitute for confirming tests actually passed.
+`scripts/validate_stage_commit_push.sh` exists to run pytest, then stage/commit/push in one step (`-m "message"` to commit, `--check-only` to just validate, `--no-push` to skip the push). It is a convenience wrapper, not a substitute for confirming tests actually passed.
+
+## Standing Delivery Workflow
+
+- **Small-slice PRs:** Break larger features or refactors into small, manageable slices and open a dedicated PR for each slice on its own branch.
+- **Test before commit and push:** Every slice must pass `.venv/bin/python -m pytest -q` before committing and pushing. If an area lacks adequate test coverage, build and include deterministic tests in the slice.
+- **Browser checks for visual changes:** Any change affecting rendered HTML/CSS/JS or dashboard UI must also be verified in a real browser (layout, interactivity, and zero console/page errors) before committing and pushing. See `docs/agent/testing-and-validation.md`.
 
 ## Architecture
 

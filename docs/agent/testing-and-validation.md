@@ -14,11 +14,22 @@ Do not describe planned or desired behavior as current behavior.
 
 ## Baseline Validation
 
-- Always run before handoff when code or docs in this repo change:
+- Always run before committing, pushing, or handoff when code or docs in this repo change:
   - `.venv/bin/python -m pytest -q`
 - If `.venv` is unavailable:
   - `python -m pytest -q`
 - Do not claim tests passed unless the command actually ran and passed.
+- **Small-slice PRs & delivery:** Break work into small, reviewable slices on feature branches with one PR per slice. Commit and push only after all required tests pass.
+- **Full test coverage:** If a touched module or new slice does not have a complete deterministic test suite, build and include those tests as part of the slice.
+
+## Browser Checks for Visual Changes
+
+- Required whenever a slice changes dashboard UI, HTML, CSS, SVG charts, or client-side JavaScript.
+- Verify the rendered page in a real browser against deterministic test/sample data (never exposing private account data):
+  - Confirm initial render, layout, and responsive behavior without visual regressions.
+  - Exercise interactive controls (tabs, filters, drawers, charts, modals, sorting) and confirm state updates cleanly.
+  - Confirm zero uncaught page errors or console errors.
+- Report the browser check steps and results alongside the `pytest` command output.
 
 ## Live CLI Smoke Checks
 
