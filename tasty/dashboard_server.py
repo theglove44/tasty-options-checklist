@@ -12,7 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Literal
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 LOGGER = logging.getLogger(__name__)
@@ -135,6 +135,7 @@ class DashboardServer(ThreadingHTTPServer):
     performance_data: Callable[[dict[str, list[str]]], dict] | None
     performance_report: Callable[[dict[str, list[str]], dict[str, str]], dict] | None
     sync_controller: DashboardSyncController
+    other_trades_data: Callable[[str, str | None], dict | None] | None
 
     def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
         # Dropped before any response, so refused clients learn nothing about the dashboard.
@@ -159,6 +160,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+        if path.startswith("/api/other/"):
+            self.send_other_trades(path)
+            return
         if path == "/api/health":
             self.send_json({"status": "ok", "sync": self.server.sync_controller.snapshot()})
             return
@@ -277,6 +281,28 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
+    def send_other_trades(self, path: str) -> None:
+        supplied_token = self.headers.get("X-Dashboard-Token", "").encode("utf-8")
+        if not secrets.compare_digest(supplied_token, self.server.upload_token.encode("ascii")):
+            self.send_json({"error": "Invalid dashboard action token."}, HTTPStatus.FORBIDDEN)
+            return
+
+        detail = re.fullmatch(r"/api/other/trades/([^/]+)", path)
+        resource = "trade" if detail else path.removeprefix("/api/other/")
+        if self.server.other_trades_data is None or (not detail and resource not in {"facts", "account"}):
+            self.send_json({"error": "Endpoint not found."}, HTTPStatus.NOT_FOUND)
+            return
+        try:
+            payload = self.server.other_trades_data(resource, unquote(detail.group(1)) if detail else None)
+        except Exception:
+            LOGGER.error("Other trades data request failed")
+            self.send_json({"error": "Could not read the journal."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        if payload is None:
+            self.send_json({"error": "Trade not found."}, HTTPStatus.NOT_FOUND)
+            return
+        self.send_json(payload)
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == "/api/sync-journal":
@@ -370,6 +396,7 @@ def create_dashboard_server(
     sync_dashboard: Callable[[], DashboardSyncResult] | None = None,
     performance_data: Callable[[dict[str, list[str]]], dict] | None = None,
     performance_report: Callable[[dict[str, list[str]], dict[str, str]], dict] | None = None,
+    other_trades_data: Callable[[str, str | None], dict | None] | None = None,
 ) -> DashboardServer:
     server = DashboardServer((host, port), DashboardRequestHandler)
     server.dashboard_path = dashboard_path.resolve()
@@ -378,6 +405,7 @@ def create_dashboard_server(
     server.render_month = render_month
     server.performance_data = performance_data
     server.performance_report = performance_report
+    server.other_trades_data = other_trades_data
     server.sync_controller = DashboardSyncController(sync_dashboard)
     return server
 

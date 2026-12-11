@@ -212,6 +212,7 @@ from tasty.other_trades import (
     zero_dte_display_symbol,
     zero_dte_symbol_aliases,
 )
+from tasty.other_trades.api import other_trades_api_payload
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -10887,6 +10888,9 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
                 "host": host,
                 "performance_data": lambda filters: other_trades_filtered_performance(account, filters),
                 "performance_report": lambda filters, options: other_trades_filtered_report(account, filters, options),
+                "other_trades_data": lambda resource, trade_id: other_trades_api_payload(
+                    DB_PATH, account, resource, trade_id,
+                ),
             }
             if sync_dashboard is not None:
                 server_kwargs["sync_dashboard"] = sync_dashboard

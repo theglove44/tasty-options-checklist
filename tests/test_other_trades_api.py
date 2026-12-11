@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import json
+from contextlib import closing
+from dataclasses import replace
+from datetime import date
+from functools import partial
+from http.client import HTTPConnection
+from threading import Thread
+
+import pytest
+
+from journal import db
+from journal.models import AccountBalanceSnapshot, JournalTrade, NormalizedHistoryFill, TradeEvent
+from tasty.dashboard_server import create_dashboard_server
+from tasty.other_trades.api import VixContext, other_trades_api_payload, parse_legs, trade_facts
+from tasty.other_trades.fees import FeeMatch, match_trade_fees
+from tasty.vix import VixBar
+
+
+@pytest.fixture
+def trade():
+    return JournalTrade(
+        trade_id="fixture:1", opened_at="2026-01-05T15:00:00Z", closed_at="2026-01-07T18:00:00Z",
+        symbol="SPY", strategy_type="long-call", expiration="2026-01-16", dte_at_entry=None,
+        quantity=1, strikes="590C", entry_credit=None, exit_debit=None, max_risk=200.0,
+        realised_pnl=50.0, pnl_pct_of_max=0.25, winner=True, status="CLOSED",
+        notes="SPY history backfill; open order 100; close order 101",
+        tags="[OTHER-TRADES] [HISTORY-BACKFILL] [TEST TAG]", source_account="fixture-account",
+        net_opening_cashflow=-200.0, net_closing_cashflow=250.0, realised_pnl_source="FILL_RECONCILED",
+        legs_json=json.dumps([{
+            "underlying": "SPY", "expiration": "2026-01-16", "option_type": "call",
+            "strike": 590, "quantity": 1, "multiplier": 100, "symbol": "SPY 260116C00590000",
+        }]),
+    )
+
+
+@pytest.fixture
+def fills(trade):
+    opening = NormalizedHistoryFill(
+        fill_id=None, raw_id=1, source_account=trade.source_account, order_id="100",
+        executed_at=trade.opened_at, symbol="SPY   260116C00590000", underlying_symbol="SPY",
+        expiration=trade.expiration, strike=590, option_type="call", quantity=1, price=2.0,
+        gross_value=200, commission=1.0, clearing_fees=0.1, regulatory_fees=0.02,
+        proprietary_index_option_fees=0.0, open_close="OPEN", side="BUY",
+        action="Buy to Open", normalization_status="NORMALIZED",
+    )
+    return [
+        opening,
+        replace(
+            opening, raw_id=2, order_id="101", executed_at="2026-01-07T13:00:00-05:00",
+            price=2.5, gross_value=250, commission=0.0, open_close="CLOSE", side="SELL", action="Sell to Close",
+        ),
+    ]
+
+
+def match(trade, fills, claimants=None):
+    return match_trade_fees(
+        [trade], {trade.trade_id: parse_legs(trade.legs_json)}, fills, claimants=claimants,
+    ).get(trade.trade_id, FeeMatch())
+
+
+def test_verified_fees_and_gross_vs_after_cost(trade, fills):
+    verified = match(trade, fills)
+    assert verified.status == "verified"
+    assert verified.fills == tuple(fills)
+    assert verified.fees == {
+        "commission": 1.0, "clearing_fees": 0.2, "regulatory_fees": 0.04,
+        "proprietary_index_option_fees": 0.0, "total": 1.24,
+    }
+    facts = trade_facts(trade, verified, 2, VixContext({}, date(2026, 1, 7)))
+    assert (facts["gross_pnl"], facts["after_cost_pnl"]) == (50.0, 48.76)
+    assert (facts["max_risk"], facts["r_multiple"], facts["return_on_risk_pct"]) == (200.0, 0.25, 25.0)
+    assert (facts["hold_days"], facts["dte_at_entry"], facts["event_count"]) == (2, 11, 2)
+    assert facts["tags"] == ["[OTHER-TRADES]", "[HISTORY-BACKFILL]", "[TEST TAG]"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"order_id": "unknown"}, {"source_account": "different"}, {"strike": 595},
+    {"symbol": "OTHER 260116C00590000"}, {"quantity": 2}, {"side": "BUY"}, {"price": 3, "gross_value": 300},
+    {"executed_at": "2026-01-07T17:00:00Z"}, {"normalization_status": "NON_TRADE"},
+])
+def test_inconsistent_close_fills_are_unmatched(trade, fills, changes):
+    assert match(trade, [fills[0], replace(fills[1], **changes)]) == FeeMatch()
+
+
+def test_unproven_provenance_and_duplicate_claims_are_unmatched(trade, fills):
+    assert match(replace(trade, notes=""), fills) == FeeMatch()
+    assert match(replace(trade, realised_pnl_source="MANUAL"), fills) == FeeMatch()
+    assert match(trade, fills, [trade, replace(trade, trade_id="second")]) == FeeMatch()
+    assert match(trade, [*fills, replace(fills[1], raw_id=3)]) == FeeMatch()
+
+
+def test_split_orders_and_missing_fee_information(trade, fills):
+    opening, closing = fills
+    split = replace(
+        trade, notes="SPY history backfill; open order 100+102; close order 101",
+        legs_json=trade.legs_json.replace('"quantity": 1', '"quantity": 2'),
+        realised_pnl=100.0, net_opening_cashflow=-400.0, net_closing_cashflow=500.0,
+    )
+    extra = replace(opening, raw_id=3, order_id="102", executed_at="2026-01-05T15:01:00Z")
+    closed = replace(closing, quantity=2, gross_value=500)
+    assert match(split, [opening, extra, closed]).status == "verified"
+    assert match(split, [opening, closed]).status == "unmatched"
+
+    incomplete = match(trade, [opening, replace(closing, commission=None)])
+    facts = trade_facts(trade, incomplete, 0, VixContext({}, date(2026, 1, 7)))
+    assert incomplete.status == "fees_incomplete" and len(incomplete.fills) == 2
+    assert facts["gross_pnl"] == 50.0 and facts["after_cost_pnl"] is None
+    assert not facts["coverage"]["fees_matched"]
+
+
+def test_prior_close_and_hold_range_use_distinct_days(trade):
+    history = {
+        day: VixBar(day, None, high, low, close)
+        for day, high, low, close in [
+            (date(2026, 1, 2), 32, 9, 14),
+            (date(2026, 1, 5), 27, 15, 25),
+            (date(2026, 1, 7), 29, 14, 22),
+            (date(2026, 1, 8), 40, 10, 31),
+        ]
+    }
+    vix = VixContext(history, date(2026, 1, 8))
+    context = vix.for_trade(trade)
+    assert context == {
+        "entry_vix_prior_close": 14, "entry_vix_date": "2026-01-02", "entry_vix_regime": "<15",
+        "hold_vix_high": 29, "hold_vix_low": 14, "hold_vix_observations": 2,
+    }
+    assert vix.for_trade(replace(trade, opened_at="2026-01-02"))["entry_vix_prior_close"] is None
+    assert vix.for_trade(replace(trade, opened_at="2026-01-15"))["entry_vix_prior_close"] is None
+    active = replace(trade, closed_at=None, status="OPEN", realised_pnl=None, max_risk=0)
+    facts = trade_facts(active, FeeMatch(), 0, vix)
+    assert facts["hold_vix_high"] == 40 and facts["hold_days"] is None
+    assert facts["gross_pnl"] is None and facts["r_multiple"] is None
+
+
+@pytest.fixture
+def dataset(tmp_path, trade, fills):
+    path = tmp_path / "fixture.sqlite"
+    db.upsert_trade(trade, path)
+    db.upsert_trade(replace(
+        trade, trade_id="unknown-pnl", notes="", realised_pnl=None, max_risk=None, legs_json="malformed",
+    ), path)
+    db.upsert_trade(replace(trade, trade_id="another-account", source_account="another-account"), path)
+    db.add_trade_event(TradeEvent(None, trade.trade_id, "2026-01-07T19:00:00Z", "CLOSE"), path)
+    db.add_trade_event(TradeEvent(
+        None, trade.trade_id, "2026-01-06T19:00:00Z", "ADJUSTMENT", legs_opened=trade.legs_json,
+    ), path)
+    for fill in fills:
+        db.upsert_normalized_history_fill(fill, path)
+    for account, day, value in [
+        (trade.source_account, "2026-01-07", 1050.0),
+        (trade.source_account, "2026-01-05", 1000.0),
+        ("another-account", "2026-01-06", 5000.0),
+    ]:
+        db.upsert_account_balance_snapshot(AccountBalanceSnapshot(account, day, value, f"{day}T20:00:00Z"), path)
+    vix_path = tmp_path / "vix.csv"
+    vix_path.write_text(
+        "DATE,OPEN,HIGH,LOW,CLOSE\n01/02/2026,12,15,11,14\n01/05/2026,14,27,15,25\n",
+        encoding="utf-8",
+    )
+    return path, vix_path
+
+
+def test_trade_detail_and_account_coverage(dataset, trade):
+    path, vix_path = dataset
+    original = path.read_bytes()
+    read = partial(other_trades_api_payload, path, trade.source_account, vix_history_path=vix_path)
+    detail = read("trade", trade.trade_id)
+    assert detail["legs"] == json.loads(trade.legs_json)
+    assert [event["event_type"] for event in detail["events"]] == ["ADJUSTMENT", "CLOSE"]
+    assert detail["events"][0]["legs_opened"] == detail["legs"]
+    assert detail["notes"] == trade.notes and detail["tags"][0] == "[OTHER-TRADES]"
+    assert [fill["order_id"] for fill in detail["matched_fills"]] == ["100", "101"]
+    assert detail["matched_fills"][0]["fees"]["commission"] == 1.0
+    assert detail["pnl_derivation"] == {
+        "gross_source": "journal.realised_pnl", "journal_source": "FILL_RECONCILED",
+        "opening_cashflow": -200, "closing_cashflow": 250, "after_cost_formula": "gross_pnl - fees.total",
+    }
+    assert read("trade", "unknown-pnl")["legs"] == []
+    assert read("trade", "another-account") is None
+    account = read("account")
+    assert account["balance_scope"] == "single_account"
+    assert [item["net_liquidating_value"] for item in account["snapshots"]] == [1000.0, 1050.0]
+    assert account["coverage"] == {
+        "known_pnl": {"covered": 1, "eligible": 2}, "fees_matched": {"covered": 1, "eligible": 1},
+        "max_risk": {"covered": 1, "eligible": 2}, "entry_vix": {"covered": 2, "eligible": 2},
+        "hold_vix": {"covered": 2, "eligible": 2},
+    }
+    assert other_trades_api_payload(path, None, "account", vix_history_path=vix_path)["snapshots"] == []
+    assert path.read_bytes() == original
+
+
+def test_absent_journal_stays_absent(tmp_path):
+    path = tmp_path / "absent.sqlite"
+    assert other_trades_api_payload(path, None, "facts") == {"trades": []}
+    assert other_trades_api_payload(path, None, "trade", "absent") is None
+    account = other_trades_api_payload(path, None, "account")
+    assert account["balance_scope"] == "unavailable" and account["snapshots"] == []
+    assert not path.exists()
+
+
+def test_other_trades_http_endpoints(tmp_path, dataset, trade):
+    path, vix_path = dataset
+    calls = []
+
+    def read(resource, trade_id):
+        calls.append((resource, trade_id))
+        return other_trades_api_payload(path, trade.source_account, resource, trade_id, vix_history_path=vix_path)
+
+    server = create_dashboard_server(
+        tmp_path / "fixture.html", tmp_path / "unused", port=0, other_trades_data=read,
+    )
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+
+    def get(route, token=None):
+        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as conn:
+            headers = {} if token is None else {"X-Dashboard-Token": token}
+            conn.request("GET", f"/api/other/{route}", headers=headers)
+            response = conn.getresponse()
+            assert response.getheader("Content-Type").startswith("application/json")
+            assert response.getheader("Cache-Control") == "no-store"
+            return response.status, json.loads(response.read())
+
+    try:
+        for route in ("facts", "trades/fixture%3A1", "account"):
+            assert get(route)[0] == get(route, "wrong")[0] == 403
+        assert calls == []
+        status, facts = get("facts", server.upload_token)
+        assert status == 200 and [item["trade_id"] for item in facts["trades"]] == ["fixture:1", "unknown-pnl"]
+        assert facts["trades"][0]["after_cost_pnl"] == 48.76
+        status, detail = get("trades/fixture%3A1", server.upload_token)
+        assert status == 200 and detail["trade_id"] == trade.trade_id and detail["event_count"] == 2
+        assert get("trades/absent", server.upload_token) == (404, {"error": "Trade not found."})
+        assert get("trades/another-account", server.upload_token)[0] == 404
+        status, account = get("account", server.upload_token)
+        assert status == 200 and len(account["snapshots"]) == 2
+        assert account["coverage"]["fees_matched"]["covered"] == 1
+        assert get("missing", server.upload_token)[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

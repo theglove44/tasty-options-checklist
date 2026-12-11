@@ -27,6 +27,13 @@ All slices follow the project's standing workflow:
 - Fix VIX entry-regime timing to use prior-close VIX for entry context (avoiding same-day close lookahead) while keeping hold-period VIX range as a stress metric.
 - Full unit and HTTP server tests.
 
+
+The served All Other Trades dashboard uses its existing `X-Dashboard-Token` header for these GET requests. Facts return the selected dashboard rows under `trades`. Detail returns the corresponding facts with parsed legs, the journal event timeline, fills and P/L source; IDs outside the selected rows return 404. Account returns daily snapshots for the selected or uniquely identified account and covered/eligible counts. The known-P/L denominator is closed or expired rows, fee coverage counts those with known gross P/L, and risk and VIX coverage count all selected rows.
+
+Fee verification uses the explicit account and opening/closing order references recorded by history backfill, exact signed leg quantities, fill timestamps and reconciled gross cashflows. It leaves rows with ambiguous ownership, missing history, settlements, or roll chains without a separable opening and closing order set unmatched. A verified fill set with missing fee amounts is labelled `fees_incomplete`. Both cases leave after-cost P/L blank. R-multiple and percentage return on risk use gross P/L.
+
+Entry VIX uses the most recent cached close strictly before entry, up to four calendar days back. The hold-period high and low use cached daily highs/lows from entry through close, or through today for active trades. These describe the observed daily range, including the entry and exit days, and the observation count indicates the available sample. Legacy performance and calendar payloads retain their original VIX convention.
+
 ### Slice 3 — Modular Frontend Shell, Global Filters & Trade Detail Drawer *(Visual — requires browser checks)*
 - Serve zero-build static ES modules + SVG charts for the redesigned workspace (keeping the legacy view accessible until parity is complete).
 - Ship **Overview** as the default analytical landing view, a **Global URL-synced Filter Bar** driving every tab, a **Data Health / Coverage strip**, and the slide-over **Trade Detail Drawer** reachable from calendar cells, charts, and the journal table.
