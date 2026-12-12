@@ -64,6 +64,11 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert 'data-panel="explore"' in body
             assert 'data-tab="risk"' in body
             assert 'data-panel="risk"' in body
+            assert 'data-tab="simulate"' in body
+            assert 'data-panel="simulate"' in body
+            assert 'data-tab="reports"' in body
+            assert 'data-panel="reports"' in body
+            assert 'data-report-modal' in body
 
         with urllib.request.urlopen(f"{base_url}/legacy") as resp:
             assert resp.status == 200
@@ -97,6 +102,8 @@ def test_workspace_serves_static_es_modules_and_blocks_traversal(tmp_path: Path)
             "/workspace/assets/js/drawer.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/pivot.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/risk.js": "application/javascript; charset=utf-8",
+            "/workspace/assets/js/simulator.js": "application/javascript; charset=utf-8",
+            "/workspace/assets/js/reports.js": "application/javascript; charset=utf-8",
         }
         for path, expected_ct in expected_assets.items():
             with urllib.request.urlopen(f"{base_url}{path}") as resp:
@@ -1015,6 +1022,204 @@ assert.equal(ddRes.isRecovered, false);
 assert.equal(ddRes.reportingDate, "2026-03-25");
 assert.equal(ddRes.currentDdDays, 20);
 assert.equal(ddRes.longestDdDays, 20);
+
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_rule_simulator_and_reports_parity():
+    from tasty.other_trades.performance import performance_yoy_bridge
+
+    state_url = (WORKSPACE_DIR / "js" / "state.js").as_uri()
+    sim_url = (WORKSPACE_DIR / "js" / "simulator.js").as_uri()
+    rep_url = (WORKSPACE_DIR / "js" / "reports.js").as_uri()
+
+    # Cross-check exact YoY bridge parity against Python performance_yoy_bridge
+    py_bridge = performance_yoy_bridge(
+        {"n": 3, "wins": 2, "losses": 1, "net": 150.0, "avg": 50.0, "aw": 150.0, "al": -150.0},
+        {"n": 4, "wins": 3, "losses": 1, "net": 460.0, "avg": 115.0, "aw": 200.0, "al": -140.0},
+    )
+    assert py_bridge is not None
+
+    script = f"""
+import assert from "node:assert/strict";
+import {{ ALLOWED_TABS, readFiltersFromUrl }} from {json.dumps(state_url)};
+import {{
+  discoverRuleOptions,
+  simulateExclusionRules,
+  SIMULATOR_DIMENSIONS,
+  tradeMatchesRule,
+}} from {json.dumps(sim_url)};
+import {{
+  buildPerformanceReportQuery,
+  computeCloseMonthGrid,
+  computeYearSummary,
+  computeYoyBridge,
+  discoverClosedYears,
+  discoverTradeYears,
+}} from {json.dumps(rep_url)};
+
+// 1. URL tab state for simulate & reports
+assert.equal(ALLOWED_TABS.has("simulate"), true);
+assert.equal(ALLOWED_TABS.has("reports"), true);
+assert.equal(readFiltersFromUrl("?tab=simulate&strategy=iron-condor").tab, "simulate");
+assert.equal(readFiltersFromUrl("?tab=reports").tab, "reports");
+assert.equal(SIMULATOR_DIMENSIONS.length, 7);
+
+// 2. Multi-year synthetic dataset for Simulator, Close-Month Grid & YoY Bridge
+const trades = [
+  // 2025 closed trades: +150, +150, -150 => n=3, wins=2, losses=1, net=+150, aw=+150, al=-150
+  {{
+    trade_id: "y25-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2025-02-03T14:00:00Z", closed_at: "2025-02-14T16:00:00Z",
+    dte_at_entry: 30, hold_days: 11, gross_pnl: 150, entry_vix_regime: "15-20", tags: ["core"]
+  }},
+  {{
+    trade_id: "y25-2", symbol: "QQQ", strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2025-02-18T14:00:00Z", closed_at: "2025-03-05T16:00:00Z",
+    dte_at_entry: 18, hold_days: 15, gross_pnl: -150, entry_vix_regime: "25+", tags: ["earnings"]
+  }},
+  {{
+    trade_id: "y25-3", symbol: "AAPL", strategy_type: "put-credit-spread", status: "EXPIRED",
+    opened_at: "2025-05-05T14:00:00Z", closed_at: "2025-05-20T16:00:00Z",
+    dte_at_entry: 40, hold_days: 15, gross_pnl: 150, entry_vix_regime: "<15", tags: ["core"]
+  }},
+  // 2026 closed trades: +200, +200, -140, +200 => n=4, wins=3, losses=1, net=+460, aw=+200, al=-140
+  {{
+    trade_id: "y26-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-01-05T14:00:00Z", closed_at: "2026-01-16T16:00:00Z",
+    dte_at_entry: 32, hold_days: 11, gross_pnl: 200, entry_vix_regime: "15-20", tags: ["core"]
+  }},
+  {{
+    trade_id: "y26-2", symbol: "IWM", strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2026-01-09T14:00:00Z", closed_at: "2026-02-02T16:00:00Z",
+    dte_at_entry: 5, hold_days: 24, gross_pnl: -140, entry_vix_regime: "25+", tags: ["earnings"]
+  }},
+  {{
+    trade_id: "y26-3", symbol: "MSFT", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-02-10T14:00:00Z", closed_at: "2026-02-24T16:00:00Z",
+    dte_at_entry: 28, hold_days: 14, gross_pnl: 200, entry_vix_regime: "15-20", tags: ["core"]
+  }},
+  {{
+    trade_id: "y26-4", symbol: "AAPL", strategy_type: "strangle", status: "CLOSED",
+    opened_at: "2026-03-04T14:00:00Z", closed_at: "2026-03-10T16:00:00Z",
+    dte_at_entry: 12, hold_days: 6, gross_pnl: 200, entry_vix_regime: "20-25", tags: []
+  }},
+  // Open trade (ignored by simulator & YoY, counted as opened in Close-Month grid)
+  {{
+    trade_id: "y26-open", symbol: "NVDA", strategy_type: "put-credit-spread", status: "OPEN",
+    opened_at: "2026-03-15T14:00:00Z", closed_at: null,
+    dte_at_entry: 35, hold_days: null, gross_pnl: null, entry_vix_regime: "15-20", tags: ["core"]
+  }},
+];
+
+// Simulator rule discovery & matching
+const vixOpts = discoverRuleOptions(trades, "vix");
+assert.deepEqual(vixOpts.map((o) => o.key), ["<15", "15-20", "20-25", "25+"]);
+assert.equal(tradeMatchesRule(trades[1], {{ dimension: "tag", value: "earnings" }}), true);
+assert.equal(tradeMatchesRule(trades[0], {{ dimension: "weekday", value: "Mon" }}), true);
+assert.equal(tradeMatchesRule(trades[4], {{ dimension: "dte", value: "0-7" }}), true);
+assert.equal(tradeMatchesRule(trades[6], {{ dimension: "hold", value: "6-14d" }}), true);
+
+// Exclude VIX 25+ (removes both losing iron condors: y25-2 (-150) and y26-2 (-140))
+const rules = [
+  {{ id: "r1", dimension: "vix", value: "25+", label: "25+", enabled: true }},
+  {{ id: "r2", dimension: "strategy", value: "strangle", label: "Strangle", enabled: false }},
+];
+const sim = simulateExclusionRules(trades, rules);
+assert.equal(sim.totalRealised, 7);
+assert.equal(sim.keptCount, 5);
+assert.equal(sim.excludedCount, 2);
+assert.equal(sim.ruleMatchCounts.r1, 2);
+assert.equal(sim.ruleMatchCounts.r2, 1);
+assert.equal(sim.actualSummary.grossNet, 610);
+assert.equal(sim.simulatedSummary.grossNet, 900);
+assert.equal(sim.deltas.grossNet, 290);
+assert.equal(sim.actualSummary.maxDd, -150);
+assert.equal(sim.simulatedSummary.maxDd, 0);
+assert.equal(sim.deltas.maxDd, 150);
+assert.equal(sim.simulatedSummary.winRate, 1);
+assert.equal(sim.simulatedSummary.pf, Infinity);
+assert.equal(sim.equityComparison.length, 7);
+assert.equal(sim.equityComparison[1].excluded, true);
+assert.equal(sim.equityComparison[1].actualCum, 0);
+assert.equal(sim.equityComparison[1].simCum, 150);
+assert.deepEqual(sim.excludedTrades.map((e) => e.trade.trade_id), ["y26-2", "y25-2"]);
+
+// Enable second rule (also excludes y26-4 strangle +200)
+rules[1].enabled = true;
+const sim2 = simulateExclusionRules(trades, rules);
+assert.equal(sim2.keptCount, 4);
+assert.equal(sim2.excludedCount, 3);
+assert.equal(sim2.simulatedSummary.grossNet, 700);
+
+// 3. Close-Month Summary Grid
+assert.deepEqual(discoverTradeYears(trades), [2026, 2025]);
+assert.deepEqual(discoverClosedYears(trades), [2026, 2025]);
+const grid26 = computeCloseMonthGrid(trades, 2026);
+assert.equal(grid26.months.length, 12);
+assert.equal(grid26.months[0].monthKey, "2026-01");
+assert.equal(grid26.months[0].openedCount, 2);
+assert.equal(grid26.months[0].closedCount, 1);
+assert.equal(grid26.months[0].grossNet, 200);
+assert.equal(grid26.months[0].ytdCum, 200);
+assert.equal(grid26.months[1].closedCount, 2);
+assert.equal(grid26.months[1].grossNet, 60);
+assert.equal(grid26.months[1].ytdCum, 260);
+assert.equal(grid26.months[2].openedCount, 2); // y26-4 + y26-open
+assert.equal(grid26.months[2].closedCount, 1);
+assert.equal(grid26.months[2].grossNet, 200);
+assert.equal(grid26.months[2].ytdCum, 460);
+assert.equal(grid26.yearGrossNet, 460);
+assert.equal(grid26.yearOpenedCount, 5);
+assert.equal(grid26.yearClosedCount, 4);
+
+// 4. YoY Summary & P&L Bridge exact parity with Python performance_yoy_bridge
+const sum25 = computeYearSummary(trades, 2025);
+const sum26 = computeYearSummary(trades, 2026);
+assert.equal(sum25.n, 3);
+assert.equal(sum25.net, 150);
+assert.equal(sum25.al, -150);
+assert.equal(sum26.n, 4);
+assert.equal(sum26.net, 460);
+assert.equal(sum26.al, -140);
+
+const bridge = computeYoyBridge(sum25, sum26);
+const expectedPy = {json.dumps(py_bridge)};
+assert.equal(bridge.baseNet, expectedPy.base_net);
+assert.equal(bridge.currNet, expectedPy.curr_net);
+assert.equal(bridge.delta, expectedPy.delta);
+assert.equal(bridge.volume, expectedPy.volume);
+assert.equal(bridge.winRate, expectedPy.win_rate);
+assert.equal(bridge.avgWin, expectedPy.avg_win);
+assert.equal(bridge.avgLoss, expectedPy.avg_loss);
+assert.equal(Number((bridge.baseNet + bridge.volume + bridge.winRate + bridge.avgWin + bridge.avgLoss).toFixed(2)), bridge.currNet);
+
+// 5. buildPerformanceReportQuery safe filter mapping
+const q1 = buildPerformanceReportQuery(
+  {{ period: "ytd", strategy: "iron-condor", symbol: "spy", vix: "Unknown", dte: "0-7", status: "closed", q: "core" }},
+  {{ fromYear: 2025, toYear: 2026 }}
+);
+assert.equal(q1.params.get("period"), "ytd");
+assert.equal(q1.params.get("fromYear"), "2025");
+assert.equal(q1.params.get("toYear"), "2026");
+assert.equal(q1.params.get("strategy"), "iron-condor");
+assert.equal(q1.params.get("symbol"), "SPY");
+assert.equal(q1.params.get("vix"), "UNKNOWN");
+assert.deepEqual(q1.params.getAll("dte"), ["0DTE", "1-7"]);
+assert.equal(q1.unmapped.length, 2);
+
+const q2 = buildPerformanceReportQuery({{ period: "all", dte: "22-45" }});
+assert.deepEqual(q2.params.getAll("dte"), []);
+assert.equal(q2.unmapped.length, 1);
 
 console.log("OK");
 """
