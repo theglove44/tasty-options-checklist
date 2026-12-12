@@ -1,4 +1,4 @@
-import { escapeHtml, formatMoney, formatPct, strategyLabel } from "./format.js";
+import { escapeHtml, formatDollars, formatMoney, formatPct, strategyLabel } from "./format.js";
 
 export function renderEquityChart(container, series, { onSelectTrade }) {
   if (!series.length) {
@@ -318,5 +318,262 @@ export function renderCaptureScatterChart(container, points, { onSelectTrade }) 
         if (onSelectTrade) onSelectTrade(el.dataset.tradeId);
       }
     });
+  });
+}
+
+export function renderRollingExpectancyChart(container, rolling, { onSelectTrade }) {
+  if (!rolling || !rolling.sufficient || !rolling.points.length) {
+    const count = rolling?.totalClosed ?? 0;
+    const minNeeded = rolling?.minTrades ?? 5;
+    container.innerHTML = `<div class="empty-state">Need at least ${minNeeded} closed trades with known P/L to compute rolling expectancy and win rate (currently ${count} in active filter scope).</div>`;
+    return;
+  }
+
+  const points = rolling.points;
+  const width = 920;
+  const height = 255;
+  const pad = { top: 20, right: 56, bottom: 32, left: 64 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const expVals = [0, ...points.map((p) => p.expectancy)];
+  let minExp = Math.min(...expVals);
+  let maxExp = Math.max(...expVals);
+  if (minExp === maxExp) {
+    minExp -= 50;
+    maxExp += 50;
+  }
+  const expPad = (maxExp - minExp) * 0.12;
+  minExp -= expPad;
+  maxExp += expPad;
+
+  const xFor = (i) =>
+    points.length === 1 ? pad.left + plotW / 2 : pad.left + (i / (points.length - 1)) * plotW;
+  const yExp = (v) => pad.top + ((maxExp - v) / (maxExp - minExp)) * plotH;
+  const yWr = (ratio) => pad.top + (1 - Math.min(Math.max(ratio, 0), 1)) * plotH;
+
+  const ticks = 4;
+  const gridLines = [];
+  for (let i = 0; i <= ticks; i += 1) {
+    const frac = i / ticks;
+    const expVal = minExp + (maxExp - minExp) * frac;
+    const y = yExp(expVal);
+    const wrPct = Math.round(frac * 100);
+    gridLines.push(
+      `<line x1="${pad.left}" x2="${width - pad.right}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#ece9e1" stroke-width="1"/>` +
+      `<text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end">${escapeHtml(formatMoney(Math.round(expVal)))}</text>` +
+      `<text x="${width - pad.right + 8}" y="${(y + 4).toFixed(1)}" text-anchor="start" style="fill:#0b7a4b">${wrPct}%</text>`
+    );
+  }
+
+  const zeroY = yExp(0);
+  const expLine = points.map((p, i) => `${xFor(i).toFixed(1)},${yExp(p.expectancy).toFixed(1)}`).join(" ");
+  const wrLine = points.map((p, i) => `${xFor(i).toFixed(1)},${yWr(p.winRate).toFixed(1)}`).join(" ");
+
+  const labelIndices = points.length <= 5
+    ? points.map((_, i) => i)
+    : [0, Math.floor((points.length - 1) / 3), Math.floor(((points.length - 1) * 2) / 3), points.length - 1];
+  const xLabels = [...new Set(labelIndices)]
+    .map((idx) => `<text x="${xFor(idx).toFixed(1)}" y="${height - 8}" text-anchor="middle">#${points[idx].tradeNum} (${escapeHtml(points[idx].closed_at)})</text>`)
+    .join("");
+
+  const dots = points
+    .map((p, i) => {
+      const fill = p.expectancy >= 0 ? "#1d4f7a" : "#b42318";
+      return `<circle class="chart-point rolling-point" cx="${xFor(i).toFixed(1)}" cy="${yExp(p.expectancy).toFixed(1)}" r="4" fill="${fill}" stroke="#ffffff" stroke-width="1.5" data-point-idx="${i}" data-trade-id="${escapeHtml(p.trade_id)}" tabindex="0" role="button" aria-label="${escapeHtml(`Trade #${p.tradeNum} ${p.symbol}: rolling ${rolling.windowSize}-trade expectancy ${formatMoney(p.expectancy)}, win rate ${formatPct(p.winRate)}`)}"/>`;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Rolling ${rolling.windowSize}-trade gross expectancy and win rate">
+      ${gridLines.join("")}
+      <line x1="${pad.left}" x2="${width - pad.right}" y1="${zeroY.toFixed(1)}" y2="${zeroY.toFixed(1)}" stroke="#b8b3a6" stroke-dasharray="4 3" stroke-width="1"/>
+      <polyline fill="none" stroke="#0b7a4b" stroke-width="1.8" stroke-dasharray="5 3" stroke-linejoin="round" stroke-linecap="round" points="${wrLine}"/>
+      <polyline fill="none" stroke="#1d4f7a" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" points="${expLine}"/>
+      ${dots}
+      ${xLabels}
+    </svg>
+    <div class="chart-tooltip" data-chart-tooltip hidden></div>
+  `;
+
+  const tooltip = container.querySelector("[data-chart-tooltip]");
+  const showTip = (target) => {
+    const idx = Number(target.dataset.pointIdx);
+    const pt = points[idx];
+    if (!pt) return;
+    tooltip.innerHTML = `
+      <strong>Trade #${pt.tradeNum} · ${escapeHtml(pt.symbol)} (${escapeHtml(strategyLabel(pt.strategy_type))})</strong>
+      <div>Closed ${escapeHtml(pt.closed_at)} · Trade P/L: <b>${escapeHtml(formatMoney(pt.gross_pnl))}</b></div>
+      <div>${rolling.windowSize}-Trade Expectancy: <b>${escapeHtml(formatMoney(pt.expectancy))}</b></div>
+      <div>${rolling.windowSize}-Trade Win Rate: <b>${escapeHtml(formatPct(pt.winRate))}</b> · Window Net: ${escapeHtml(formatMoney(pt.windowGrossNet))}</div>
+      <div style="opacity:.75;margin-top:2px">Click to inspect trade</div>
+    `;
+    tooltip.hidden = false;
+    const wrapRect = container.getBoundingClientRect();
+    const dotRect = target.getBoundingClientRect();
+    const left = Math.min(Math.max(dotRect.left - wrapRect.left + 12, 8), Math.max(wrapRect.width - 250, 8));
+    const top = Math.max(dotRect.top - wrapRect.top - 92, 6);
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  };
+
+  container.querySelectorAll(".rolling-point").forEach((el) => {
+    el.addEventListener("mouseenter", () => showTip(el));
+    el.addEventListener("focus", () => showTip(el));
+    el.addEventListener("mouseleave", () => { tooltip.hidden = true; });
+    el.addEventListener("blur", () => { tooltip.hidden = true; });
+    el.addEventListener("click", () => {
+      if (onSelectTrade) onSelectTrade(el.dataset.tradeId);
+    });
+    el.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        if (onSelectTrade) onSelectTrade(el.dataset.tradeId);
+      }
+    });
+  });
+}
+
+export function renderNlvVsPnlChart(container, data) {
+  const dailyPnl = data?.dailyPnl || [];
+  const nlvPoints = data?.nlvPoints || [];
+  if (!dailyPnl.length && !nlvPoints.length) {
+    container.innerHTML = '<div class="empty-state">No realised trades or account NLV snapshots available for the active filters.</div>';
+    return;
+  }
+
+  const width = 920;
+  const height = 255;
+  const hasNlv = nlvPoints.length > 0;
+  const pad = { top: 20, right: hasNlv ? 72 : 24, bottom: 32, left: 68 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const allDates = [...new Set([...dailyPnl.map((p) => p.date), ...nlvPoints.map((p) => p.date)])].sort();
+  const dateIndex = new Map(allDates.map((d, i) => [d, i]));
+  const xForDate = (d) => {
+    const idx = dateIndex.get(d) ?? 0;
+    return allDates.length === 1 ? pad.left + plotW / 2 : pad.left + (idx / (allDates.length - 1)) * plotW;
+  };
+
+  const pnlVals = dailyPnl.length ? [0, ...dailyPnl.map((p) => p.cumPnl)] : [0, 100];
+  let minPnl = Math.min(...pnlVals);
+  let maxPnl = Math.max(...pnlVals);
+  if (minPnl === maxPnl) {
+    minPnl -= 100;
+    maxPnl += 100;
+  }
+  const pnlPad = (maxPnl - minPnl) * 0.1;
+  minPnl -= pnlPad;
+  maxPnl += pnlPad;
+  const yPnl = (v) => pad.top + ((maxPnl - v) / (maxPnl - minPnl)) * plotH;
+
+  let minNlv = 0;
+  let maxNlv = 1;
+  if (hasNlv) {
+    const nlvVals = nlvPoints.map((p) => p.nlv);
+    minNlv = Math.min(...nlvVals);
+    maxNlv = Math.max(...nlvVals);
+    if (minNlv === maxNlv) {
+      const bump = Math.max(Math.abs(minNlv) * 0.05, 100);
+      minNlv -= bump;
+      maxNlv += bump;
+    } else {
+      const nlvPad = (maxNlv - minNlv) * 0.1;
+      minNlv -= nlvPad;
+      maxNlv += nlvPad;
+    }
+  }
+  const yNlv = (v) => pad.top + ((maxNlv - v) / (maxNlv - minNlv)) * plotH;
+
+  const ticks = 4;
+  const gridLines = [];
+  for (let i = 0; i <= ticks; i += 1) {
+    const frac = i / ticks;
+    const pnlVal = minPnl + (maxPnl - minPnl) * frac;
+    const y = yPnl(pnlVal);
+    const rightAxisLabel = hasNlv
+      ? `<text x="${width - pad.right + 8}" y="${(y + 4).toFixed(1)}" text-anchor="start" style="fill:#b45309">${escapeHtml(formatDollars(Math.round(minNlv + (maxNlv - minNlv) * frac)).replace(/\.00$/, ""))}</text>`
+      : "";
+    gridLines.push(
+      `<line x1="${pad.left}" x2="${width - pad.right}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#ece9e1" stroke-width="1"/>` +
+      `<text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end">${escapeHtml(formatMoney(Math.round(pnlVal)))}</text>` +
+      rightAxisLabel
+    );
+  }
+
+  const labelIndices = allDates.length <= 5
+    ? allDates.map((_, i) => i)
+    : [0, Math.floor((allDates.length - 1) / 3), Math.floor(((allDates.length - 1) * 2) / 3), allDates.length - 1];
+  const xLabels = [...new Set(labelIndices)]
+    .map((idx) => `<text x="${xForDate(allDates[idx]).toFixed(1)}" y="${height - 8}" text-anchor="middle">${escapeHtml(allDates[idx])}</text>`)
+    .join("");
+
+  const zeroY = yPnl(0);
+  const pnlPolyline = dailyPnl.length > 1
+    ? `<polyline fill="none" stroke="#1d4f7a" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${dailyPnl.map((p) => `${xForDate(p.date).toFixed(1)},${yPnl(p.cumPnl).toFixed(1)}`).join(" ")}"/>`
+    : "";
+  const nlvPolyline = nlvPoints.length > 1
+    ? `<polyline fill="none" stroke="#b45309" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${nlvPoints.map((p) => `${xForDate(p.date).toFixed(1)},${yNlv(p.nlv).toFixed(1)}`).join(" ")}"/>`
+    : "";
+
+  const pnlDots = dailyPnl
+    .map(
+      (p, i) =>
+        `<circle class="chart-point nlv-chart-dot" cx="${xForDate(p.date).toFixed(1)}" cy="${yPnl(p.cumPnl).toFixed(1)}" r="3.8" fill="#1d4f7a" stroke="#ffffff" stroke-width="1.4" data-series="pnl" data-idx="${i}" tabindex="0" role="img" aria-label="${escapeHtml(`${p.date}: Cumulative Gross P/L ${formatMoney(p.cumPnl)}`)}"/>`
+    )
+    .join("");
+  const nlvDots = nlvPoints
+    .map(
+      (p, i) =>
+        `<circle class="chart-point nlv-chart-dot" cx="${xForDate(p.date).toFixed(1)}" cy="${yNlv(p.nlv).toFixed(1)}" r="3.8" fill="#b45309" stroke="#ffffff" stroke-width="1.4" data-series="nlv" data-idx="${i}" tabindex="0" role="img" aria-label="${escapeHtml(`${p.date}: Account NLV ${formatDollars(p.nlv)}`)}"/>`
+    )
+    .join("");
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Account NLV versus cumulative realised gross P/L">
+      ${gridLines.join("")}
+      <line x1="${pad.left}" x2="${width - pad.right}" y1="${zeroY.toFixed(1)}" y2="${zeroY.toFixed(1)}" stroke="#b8b3a6" stroke-dasharray="4 3" stroke-width="1"/>
+      ${nlvPolyline}
+      ${pnlPolyline}
+      ${nlvDots}
+      ${pnlDots}
+      ${xLabels}
+    </svg>
+    <div class="chart-tooltip" data-chart-tooltip hidden></div>
+  `;
+
+  const tooltip = container.querySelector("[data-chart-tooltip]");
+  const pnlByDate = new Map(dailyPnl.map((p) => [p.date, p.cumPnl]));
+  const nlvByDate = new Map(nlvPoints.map((p) => [p.date, p.nlv]));
+
+  const showTip = (target) => {
+    const seriesName = target.dataset.series;
+    const idx = Number(target.dataset.idx);
+    const pt = seriesName === "nlv" ? nlvPoints[idx] : dailyPnl[idx];
+    if (!pt) return;
+    const d = pt.date;
+    const cumVal = pnlByDate.has(d) ? formatMoney(pnlByDate.get(d)) : null;
+    const nlvVal = nlvByDate.has(d) ? formatDollars(nlvByDate.get(d)) : null;
+    tooltip.innerHTML = `
+      <strong>${escapeHtml(d)}</strong>
+      ${cumVal !== null ? `<div>Cumulative Gross P/L: <b>${escapeHtml(cumVal)}</b></div>` : ""}
+      ${nlvVal !== null ? `<div>Account NLV: <b>${escapeHtml(nlvVal)}</b></div>` : ""}
+      ${nlvVal !== null ? `<div style="opacity:.75;margin-top:2px">NLV includes cashflows &amp; deposits/withdrawals</div>` : ""}
+    `;
+    tooltip.hidden = false;
+    const wrapRect = container.getBoundingClientRect();
+    const dotRect = target.getBoundingClientRect();
+    const left = Math.min(Math.max(dotRect.left - wrapRect.left + 12, 8), Math.max(wrapRect.width - 240, 8));
+    const top = Math.max(dotRect.top - wrapRect.top - 78, 6);
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  };
+
+  container.querySelectorAll(".nlv-chart-dot").forEach((el) => {
+    el.addEventListener("mouseenter", () => showTip(el));
+    el.addEventListener("focus", () => showTip(el));
+    el.addEventListener("mouseleave", () => { tooltip.hidden = true; });
+    el.addEventListener("blur", () => { tooltip.hidden = true; });
   });
 }

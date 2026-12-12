@@ -6,15 +6,22 @@ import json
 import re
 import sqlite3
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from contextlib import closing
 from dataclasses import asdict
-from datetime import date
+from datetime import date, timezone
 from math import isfinite
 from pathlib import Path
 
 from journal import db
 from journal.models import JournalTrade, TradeEvent
-from journal.stats import close_date, dte_remaining_at_close, holding_days, premium_capture
+from journal.stats import (
+    close_date,
+    dte_remaining_at_close,
+    holding_days,
+    is_rolled_defined_risk,
+    premium_capture,
+)
 from tasty.other_trades.fees import FEE_FIELDS, FeeMatch, match_trade_fees
 from tasty.other_trades.performance import default_vix_history_path, other_trade_has_undefined_risk
 from tasty.other_trades.rows import (
@@ -27,6 +34,55 @@ from tasty.other_trades.rows import (
 from tasty.vix import VixBar, load_vix_history, vix_regime
 
 TERMINAL_STATUSES = {"CLOSED", "EXPIRED"}
+
+ROLL_ADJUST_EVENT_KEYWORDS = ("ROLL", "ADJUST")
+ROLL_ADJUST_TAGS = {"ROLLED", "ROLL", "ADJUSTED", "ADJUSTMENT"}
+
+BULLISH_STRATEGIES = {
+    "put-credit-spread",
+    "bull-put-spread",
+    "call-debit-spread",
+    "bull-call-spread",
+    "long-call",
+    "short-put",
+    "cash-secured-put",
+    "covered-call",
+    "jade-lizard",
+    "zebra-call",
+    "poor-mans-covered-call",
+    "pmcc",
+    "synthetic-long",
+    "risk-reversal-bullish",
+}
+BEARISH_STRATEGIES = {
+    "call-credit-spread",
+    "bear-call-spread",
+    "put-debit-spread",
+    "bear-put-spread",
+    "long-put",
+    "short-call",
+    "reverse-jade-lizard",
+    "synthetic-short",
+    "risk-reversal-bearish",
+}
+NEUTRAL_STRATEGIES = {
+    "iron-condor",
+    "iron-butterfly",
+    "short-strangle",
+    "long-strangle",
+    "strangle",
+    "short-straddle",
+    "long-straddle",
+    "straddle",
+    "butterfly",
+    "calendar",
+    "calendar-spread",
+    "diagonal",
+    "diagonal-spread",
+    "double-diagonal",
+    "condor",
+    "box-spread",
+}
 
 
 def parse_legs(raw: str) -> list[dict]:
@@ -78,7 +134,85 @@ def _finite_number(value: float | None) -> float | None:
     return float(value)
 
 
-def trade_facts(trade: JournalTrade, match: FeeMatch, event_count: int, vix: VixContext) -> dict:
+def _is_roll_or_adjust_event(event: TradeEvent) -> bool:
+    event_type = (event.event_type or "").upper()
+    return any(keyword in event_type for keyword in ROLL_ADJUST_EVENT_KEYWORDS)
+
+
+def _parse_utc_hour(raw: str | None) -> int | None:
+    if not raw or ("T" not in raw and ":" not in raw):
+        return None
+    parsed = parse_opened_at(raw)
+    if parsed is None:
+        return None
+    return parsed.astimezone(timezone.utc).hour
+
+
+def _entry_hour_utc(trade: JournalTrade, match: FeeMatch) -> int | None:
+    opening_times = []
+    for fill in match.fills:
+        if fill.open_close == "OPEN" and fill.executed_at and ("T" in fill.executed_at or ":" in fill.executed_at):
+            parsed = parse_opened_at(fill.executed_at)
+            if parsed is not None:
+                opening_times.append(parsed.astimezone(timezone.utc))
+    if opening_times:
+        return min(opening_times).hour
+    return _parse_utc_hour(trade.opened_at)
+
+
+def _directional_bias(trade: JournalTrade, legs: list[dict] | None = None) -> str:
+    strategy = (trade.strategy_type or "").strip().lower().replace("_", "-")
+    if strategy in BULLISH_STRATEGIES:
+        return "bullish"
+    if strategy in BEARISH_STRATEGIES:
+        return "bearish"
+    if strategy in NEUTRAL_STRATEGIES:
+        return "neutral"
+
+    parsed_legs = legs if legs is not None else parse_legs(trade.legs_json)
+    valid = []
+    for leg in parsed_legs:
+        opt_type = str(leg.get("option_type") or "").strip().lower()
+        try:
+            qty = float(leg.get("quantity", 0))
+            strike = float(leg.get("strike", 0))
+        except (TypeError, ValueError):
+            continue
+        if opt_type in {"call", "put"} and qty != 0 and isfinite(qty) and isfinite(strike):
+            valid.append((opt_type, qty, strike))
+
+    if not valid:
+        return "unknown"
+
+    # Two-leg vertical spread on same option type
+    if len(valid) == 2 and valid[0][0] == valid[1][0] and valid[0][1] * valid[1][1] < 0:
+        opt_type = valid[0][0]
+        low_leg, high_leg = sorted(valid, key=lambda item: item[2])
+        if opt_type == "call":
+            return "bullish" if low_leg[1] > 0 else "bearish"
+        return "bullish" if high_leg[1] < 0 else "bearish"
+
+    signs = []
+    for opt_type, qty, _ in valid:
+        sign = 1 if (opt_type == "call" and qty > 0) or (opt_type == "put" and qty < 0) else -1
+        signs.append(sign)
+
+    if all(s > 0 for s in signs):
+        return "bullish"
+    if all(s < 0 for s in signs):
+        return "bearish"
+    return "neutral"
+
+
+def trade_facts(
+    trade: JournalTrade,
+    match: FeeMatch,
+    event_count: int,
+    vix: VixContext,
+    *,
+    events: list[TradeEvent] | None = None,
+    legs: list[dict] | None = None,
+) -> dict:
     gross_pnl = trade.realised_pnl
     risk = trade.max_risk
     if risk is not None and (not isfinite(risk) or risk <= 0 or other_trade_has_undefined_risk(trade)):
@@ -103,6 +237,24 @@ def trade_facts(trade: JournalTrade, match: FeeMatch, event_count: int, vix: Vix
         if gross_pnl is not None and hold is not None
         else None
     )
+    tags = re.findall(r"\[[^\]]+\]|[^\s,]+", trade.tags)
+    roll_events = [event for event in (events or []) if _is_roll_or_adjust_event(event)]
+    roll_count = len(roll_events)
+    roll_pnls = [
+        float(event.realised_pnl)
+        for event in roll_events
+        if event.realised_pnl is not None and isfinite(event.realised_pnl)
+    ]
+    adjustment_pnl = round(sum(roll_pnls), 2) if roll_pnls else None
+    has_roll_tag = any(tag.strip("[]").upper() in ROLL_ADJUST_TAGS for tag in tags)
+    is_rolled = (
+        roll_count > 0
+        or has_roll_tag
+        or trade.status == "ADJUSTED"
+        or is_rolled_defined_risk(trade)
+    )
+    entry_hour = _entry_hour_utc(trade, match)
+    bias = _directional_bias(trade, legs)
     context = vix.for_trade(trade)
     return {
         "trade_id": trade.trade_id,
@@ -131,8 +283,13 @@ def trade_facts(trade: JournalTrade, match: FeeMatch, event_count: int, vix: Vix
         "max_risk": risk,
         "r_multiple": r_multiple,
         "return_on_risk_pct": r_multiple * 100 if r_multiple is not None else None,
-        "tags": re.findall(r"\[[^\]]+\]|[^\s,]+", trade.tags),
+        "tags": tags,
         "event_count": event_count,
+        "is_rolled": is_rolled,
+        "roll_count": roll_count,
+        "adjustment_pnl": adjustment_pnl,
+        "entry_hour_utc": entry_hour,
+        "directional_bias": bias,
         **context,
         "coverage": {
             "known_pnl": gross_pnl is not None,
@@ -226,6 +383,7 @@ def other_trades_api_payload(
 
         timeline = []
         event_counts = {}
+        events_by_trade: dict[str, list[TradeEvent]] = defaultdict(list)
         if "trade_events" in tables and resource == "trade":
             timeline = [
                 db.row_to_event(row) for row in conn.execute(
@@ -233,8 +391,12 @@ def other_trades_api_payload(
                 )
             ]
             event_counts[trade_id] = len(timeline)
+            events_by_trade[trade_id] = timeline
         elif "trade_events" in tables and resource == "facts":
-            event_counts = dict(conn.execute("SELECT trade_id, COUNT(*) FROM trade_events GROUP BY trade_id"))
+            for row in conn.execute("SELECT * FROM trade_events ORDER BY event_id"):
+                ev = db.row_to_event(row)
+                events_by_trade[ev.trade_id].append(ev)
+            event_counts = {tid: len(ev_list) for tid, ev_list in events_by_trade.items()}
 
         fills = []
         if rows and "normalized_history_fills" in tables:
@@ -259,7 +421,14 @@ def other_trades_api_payload(
     matches = match_trade_fees(rows, legs, fills, claimants=trades)
     vix = VixContext(load_vix_history(vix_history_path or default_vix_history_path()), today or date.today())
     facts = [
-        trade_facts(trade, matches.get(trade.trade_id, FeeMatch()), event_counts.get(trade.trade_id, 0), vix)
+        trade_facts(
+            trade,
+            matches.get(trade.trade_id, FeeMatch()),
+            event_counts.get(trade.trade_id, 0),
+            vix,
+            events=events_by_trade.get(trade.trade_id, []),
+            legs=legs[trade.trade_id],
+        )
         for trade in rows
     ]
     if resource == "trade":

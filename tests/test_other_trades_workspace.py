@@ -62,6 +62,8 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert 'data-panel="exits"' in body
             assert 'data-tab="explore"' in body
             assert 'data-panel="explore"' in body
+            assert 'data-tab="risk"' in body
+            assert 'data-panel="risk"' in body
 
         with urllib.request.urlopen(f"{base_url}/legacy") as resp:
             assert resp.status == 200
@@ -94,6 +96,7 @@ def test_workspace_serves_static_es_modules_and_blocks_traversal(tmp_path: Path)
             "/workspace/assets/js/charts.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/drawer.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/pivot.js": "application/javascript; charset=utf-8",
+            "/workspace/assets/js/risk.js": "application/javascript; charset=utf-8",
         }
         for path, expected_ct in expected_assets.items():
             with urllib.request.urlopen(f"{base_url}{path}") as resp:
@@ -728,6 +731,193 @@ assert.equal(ciWins.sufficient, true);
 assert.equal(ciWins.profitFactor.point, Infinity);
 assert.equal(ciWins.profitFactor.lower, Infinity);
 assert.equal(ciWins.profitFactor.upper, Infinity);
+
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_risk_and_account_analytics():
+    state_url = (WORKSPACE_DIR / "js" / "state.js").as_uri()
+    risk_url = (WORKSPACE_DIR / "js" / "risk.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ ALLOWED_TABS, readFiltersFromUrl }} from {json.dumps(state_url)};
+import {{
+  biasLabel,
+  computeDrawdownAndNlvSeries,
+  computeEntryHourBreakdown,
+  computeOpenExposureConcentration,
+  computePostLossSizing,
+  computeRollChainComparison,
+  computeRollingExpectancy,
+  expiryWeekBucket,
+}} from {json.dumps(risk_url)};
+
+// 1. URL tab state for ?tab=risk
+assert.equal(ALLOWED_TABS.has("risk"), true);
+const parsed = readFiltersFromUrl("?tab=risk&symbol=SPY&status=open");
+assert.equal(parsed.tab, "risk");
+assert.equal(parsed.symbol, "SPY");
+assert.equal(parsed.status, "open");
+
+// 2. Roll-chain comparison
+const trades = [
+  {{
+    trade_id: "t1", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-01T14:00:00Z", closed_at: "2026-04-05T15:00:00Z",
+    expiration: "2026-04-17", hold_days: 4, gross_pnl: 100, max_risk: 300,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 14, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "t2", symbol: "QQQ", strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2026-04-06T15:00:00Z", closed_at: "2026-04-12T15:00:00Z",
+    expiration: "2026-04-24", hold_days: 6, gross_pnl: -200, max_risk: 400,
+    is_rolled: true, roll_count: 2, adjustment_pnl: -40, entry_hour_utc: 15, directional_bias: "neutral",
+  }},
+  {{
+    trade_id: "t3", symbol: "IWM", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-13T14:30:00Z", closed_at: "2026-04-18T15:00:00Z",
+    expiration: "2026-05-01", hold_days: 5, gross_pnl: 120, max_risk: 600,
+    is_rolled: true, roll_count: 1, adjustment_pnl: 25, entry_hour_utc: 14, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "t4", symbol: "SPY", strategy_type: "call-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-19T16:00:00Z", closed_at: "2026-04-22T15:00:00Z",
+    expiration: "2026-05-01", hold_days: 3, gross_pnl: 150, max_risk: 350,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: null, directional_bias: "bearish",
+  }},
+  {{
+    trade_id: "t5", symbol: "AAPL", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-23T15:00:00Z", closed_at: "2026-04-28T15:00:00Z",
+    expiration: "2026-05-15", hold_days: 5, gross_pnl: -50, max_risk: 250,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 15, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "open-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "OPEN",
+    opened_at: "2026-04-29T14:00:00Z", closed_at: null,
+    expiration: "2026-05-15", hold_days: null, gross_pnl: null, max_risk: 500,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 14, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "open-2", symbol: "QQQ", strategy_type: "iron-condor", status: "OPEN",
+    opened_at: "2026-04-29T15:00:00Z", closed_at: null,
+    expiration: "2026-05-22", hold_days: null, gross_pnl: null, max_risk: 300,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 15, directional_bias: "neutral",
+  }},
+  {{
+    trade_id: "open-3", symbol: "SPY", strategy_type: "short-put", status: "OPEN",
+    opened_at: "2026-04-29T16:00:00Z", closed_at: null,
+    expiration: "2026-05-15", hold_days: null, gross_pnl: null, max_risk: null,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 16, directional_bias: "bullish",
+  }},
+];
+
+const rollComp = computeRollChainComparison(trades);
+assert.equal(rollComp.totalRealised, 5);
+assert.equal(rollComp.rolled.count, 2);
+assert.equal(rollComp.rolled.grossNet, -80);
+assert.equal(rollComp.rolled.winRate, 0.5);
+assert.equal(rollComp.rolled.avgPnl, -40);
+assert.equal(rollComp.rolled.totalRollEvents, 3);
+assert.equal(rollComp.rolled.totalAdjustmentPnl, -15);
+assert.equal(rollComp.nonRolled.count, 3);
+assert.equal(rollComp.nonRolled.grossNet, 200);
+assert.equal(rollComp.rolledTrades.length, 2);
+assert.equal(rollComp.rolledTrades[0].trade_id, "t3");
+
+// 3. Rolling expectancy & win rate
+const tooFew = computeRollingExpectancy(trades.slice(0, 4));
+assert.equal(tooFew.sufficient, false);
+assert.equal(tooFew.points.length, 0);
+
+const roll5 = computeRollingExpectancy(trades);
+assert.equal(roll5.sufficient, true);
+assert.equal(roll5.windowSize, 5);
+assert.equal(roll5.isAdaptive, true);
+assert.equal(roll5.points.length, 1);
+assert.equal(roll5.points[0].expectancy, 24);
+assert.equal(roll5.points[0].winRate, 0.6);
+
+const manyTrades = Array.from({{ length: 32 }}, (_, i) => ({{
+  trade_id: `m-${{String(i).padStart(2, "0")}}`,
+  symbol: "SPY",
+  strategy_type: "put-credit-spread",
+  status: "CLOSED",
+  opened_at: `2026-01-${{String((i % 28) + 1).padStart(2, "0")}}T14:00:00Z`,
+  closed_at: `2026-02-${{String((i % 28) + 1).padStart(2, "0")}}T15:00:00Z`,
+  gross_pnl: i % 2 === 0 ? 100 : -50,
+}}));
+const roll30 = computeRollingExpectancy(manyTrades);
+assert.equal(roll30.sufficient, true);
+assert.equal(roll30.windowSize, 30);
+assert.equal(roll30.isAdaptive, false);
+assert.equal(roll30.points.length, 3);
+assert.equal(roll30.points[0].expectancy, 25);
+assert.equal(roll30.points[0].winRate, 0.5);
+
+// 4. Post-loss sizing
+const sizing = computePostLossSizing(trades);
+assert.equal(sizing.afterLoss.n, 3);
+assert.ok(Math.abs(sizing.afterLoss.avgRisk - 466.67) < 0.01);
+assert.equal(sizing.afterWin.n, 3);
+assert.ok(Math.abs(sizing.afterWin.avgRisk - 333.33) < 0.01);
+assert.ok(sizing.deltaRisk > 130);
+assert.ok(sizing.ratio > 1.3);
+
+// 5. Entry hour (UTC) breakdown
+const hours = computeEntryHourBreakdown(trades);
+assert.equal(hours.sample, 4);
+assert.equal(hours.unknownCount, 1);
+assert.deepEqual(hours.hours.map((h) => h.hour), [14, 15]);
+assert.equal(hours.hours[0].n, 2);
+assert.equal(hours.hours[0].grossNet, 220);
+assert.equal(hours.hours[0].winRate, 1);
+assert.equal(hours.hours[1].n, 2);
+assert.equal(hours.hours[1].grossNet, -250);
+assert.equal(hours.hours[1].winRate, 0);
+
+// 6. Account NLV vs Realised P/L & Drawdown Duration/Recovery
+const snapshots = [
+  {{ snapshot_date: "2026-04-01", net_liquidating_value: 25000 }},
+  {{ snapshot_date: "2026-04-15", net_liquidating_value: 24800 }},
+  {{ snapshot_date: "2026-04-28", net_liquidating_value: 26000 }},
+];
+const ddNlv = computeDrawdownAndNlvSeries(trades, snapshots);
+assert.equal(ddNlv.realisedCount, 5);
+assert.equal(ddNlv.cumRealisedPnl, 120);
+assert.equal(ddNlv.maxDd, -200);
+assert.equal(ddNlv.maxDdDate, "2026-04-12");
+assert.equal(ddNlv.longestDdDays, 17);
+assert.equal(ddNlv.currentDd, -50);
+assert.equal(ddNlv.currentDdDays, 6);
+assert.equal(ddNlv.isRecovered, false);
+assert.equal(ddNlv.hasNlv, true);
+assert.equal(ddNlv.latestNlv, 26000);
+assert.equal(ddNlv.nlvDelta, 1000);
+
+// 7. Open exposure concentration
+assert.equal(expiryWeekBucket("2026-05-15").key, "2026-05-11");
+assert.equal(biasLabel("bullish"), "Bullish");
+const exposure = computeOpenExposureConcentration(trades, ddNlv.latestNlv);
+assert.equal(exposure.openCount, 3);
+assert.equal(exposure.knownRiskCount, 2);
+assert.equal(exposure.unknownRiskCount, 1);
+assert.equal(exposure.totalKnownRisk, 800);
+assert.ok(Math.abs(exposure.totalRiskPctNlv - 800 / 26000) < 1e-9);
+assert.deepEqual(exposure.bySymbol.map((s) => s.key), ["SPY", "QQQ"]);
+assert.equal(exposure.bySymbol[0].knownRisk, 500);
+assert.equal(exposure.bySymbol[0].unknownRiskCount, 1);
+assert.deepEqual(exposure.byExpiryWeek.map((w) => w.key), ["2026-05-11", "2026-05-18"]);
+assert.deepEqual(exposure.byDirectionalBias.map((b) => b.key), ["bullish", "neutral"]);
+assert.equal(exposure.openTrades[0].trade_id, "open-1");
 
 console.log("OK");
 """
