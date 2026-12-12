@@ -14,7 +14,7 @@ from math import isfinite
 from pathlib import Path
 
 from journal import db
-from journal.models import JournalTrade, TradeEvent
+from journal.models import JournalTrade, TradeEvent, TradeMark
 from journal.stats import (
     close_date,
     dte_remaining_at_close,
@@ -332,9 +332,21 @@ def trade_facts(
     }
 
 
-def trade_detail(trade: JournalTrade, facts: dict, legs: list[dict], events: list[TradeEvent], match: FeeMatch) -> dict:
+def trade_detail(
+    trade: JournalTrade,
+    facts: dict,
+    legs: list[dict],
+    events: list[TradeEvent],
+    match: FeeMatch,
+    marks: list[TradeMark],
+) -> dict:
     return {
         **facts,
+        "ivr_entry": _finite_number(trade.ivr_entry),
+        "underlying_price_entry": _finite_number(trade.underlying_price_entry),
+        "underlying_price_exit": _finite_number(trade.underlying_price_exit),
+        "marks": [asdict(mark) for mark in marks],
+        "excursion": db.trade_mark_excursion(marks),
         "legs": legs,
         "events": [
             {
@@ -412,6 +424,7 @@ def other_trades_api_payload(
             if not rows:
                 return None
 
+        marks = db.read_trade_marks(conn, rows[0].trade_id) if resource == "trade" and "trade_marks" in tables else []
         timeline = []
         event_counts = {}
         events_by_trade: dict[str, list[TradeEvent]] = defaultdict(list)
@@ -469,7 +482,7 @@ def other_trades_api_payload(
             return timestamp is None, timestamp
 
         timeline.sort(key=timeline_key)
-        return trade_detail(trade, facts[0], legs[trade.trade_id], timeline, matches.get(trade.trade_id, FeeMatch()))
+        return trade_detail(trade, facts[0], legs[trade.trade_id], timeline, matches.get(trade.trade_id, FeeMatch()), marks)
     if resource == "facts":
         return {"trades": facts}
     return {

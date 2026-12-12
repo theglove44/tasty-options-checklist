@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import date
 from functools import partial
 from http.client import HTTPConnection
@@ -11,7 +11,7 @@ from threading import Thread
 import pytest
 
 from journal import db
-from journal.models import AccountBalanceSnapshot, JournalTrade, NormalizedHistoryFill, TradeEvent
+from journal.models import AccountBalanceSnapshot, JournalTrade, NormalizedHistoryFill, TradeEvent, TradeMark
 from tasty.dashboard_server import create_dashboard_server
 from tasty.other_trades.api import VixContext, other_trades_api_payload, parse_legs, trade_facts
 from tasty.other_trades.fees import FeeMatch, match_trade_fees
@@ -361,8 +361,20 @@ def test_absent_journal_stays_absent(tmp_path):
     assert not path.exists()
 
 
-def test_other_trades_http_endpoints(tmp_path, dataset, trade):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_other_trades_http_endpoints(tmp_path, dataset, trade, legacy):
     path, vix_path = dataset
+    trade = replace(trade, ivr_entry=24.0, underlying_price_entry=590.5, underlying_price_exit=595.0)
+    mark = TradeMark(trade.trade_id, "2026-01-06", "2026-01-06T21:00:00+00:00", 592.0, 180.0, -20.0, -0.1, 10, None, "monitor")
+    if legacy:
+        db.upsert_trade(trade, path)
+        with closing(db.connect(path)) as conn, conn:
+            conn.execute("DROP TABLE trade_marks")
+    else:
+        db.upsert_trade(replace(trade, status="OPEN"), path)
+        db.upsert_trade_mark(mark, path)
+        db.upsert_trade(trade, path)
+    original = path.read_bytes()
     calls = []
 
     def read(resource, trade_id):
@@ -398,6 +410,13 @@ def test_other_trades_http_endpoints(tmp_path, dataset, trade):
         assert facts["trades"][0]["directional_bias"] == "bullish"
         status, detail = get("trades/fixture%3A1", server.upload_token)
         assert status == 200 and detail["trade_id"] == trade.trade_id and detail["event_count"] == 2
+        assert (detail["ivr_entry"], detail["underlying_price_entry"], detail["underlying_price_exit"]) == (24.0, 590.5, 595.0)
+        assert detail["excursion"] == (
+            {"mae": None, "mfe": None, "mark_count": 0} if legacy
+            else {"mae": -20.0, "mfe": -20.0, "mark_count": 1}
+        )
+        assert detail["marks"] == ([] if legacy else [asdict(mark)])
+        assert path.read_bytes() == original
         assert get("trades/absent", server.upload_token) == (404, {"error": "Trade not found."})
         assert get("trades/another-account", server.upload_token)[0] == 404
         status, account = get("account", server.upload_token)

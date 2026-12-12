@@ -39,6 +39,20 @@ class JournalTrade:
 
 
 @dataclass(frozen=True)
+class TradeMark:
+    trade_id: str
+    mark_date: str
+    captured_at: str
+    underlying_price: float | None
+    mark_value: float
+    unrealised_pnl: float
+    pnl_pct_of_max: float | None
+    dte_remaining: int
+    ivr: float | None
+    source: str
+
+
+@dataclass(frozen=True)
 class TradeEvent:
     event_id: int | None
     trade_id: str

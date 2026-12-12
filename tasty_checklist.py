@@ -30,6 +30,7 @@ from pathlib import Path
 from statistics import mean, median
 from collections.abc import Callable
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, computed_field
@@ -67,7 +68,7 @@ from journal.history_lifecycle_matches_preview import (
     normalize_match_status_filter,
 )
 from journal.history_lifecycle_preview import build_history_lifecycle_previews
-from journal.models import AccountBalanceSnapshot, JournalTrade, TradeEvent
+from journal.models import AccountBalanceSnapshot, JournalTrade, TradeEvent, TradeMark
 from journal.stats import (
     HOLDING_BUCKETS,
     LOSS_RISK_BUCKETS,
@@ -484,6 +485,7 @@ class StrategyCandidate(BaseModel):
 
 
 class PortfolioState(BaseModel):
+    source_account: str | None = Field(default=None, exclude=True)
     net_liq: float
     open_positions: int
     open_risk: float
@@ -734,6 +736,7 @@ class ReconciledClose:
     exit_credit: float | None
     exit_debit: float | None
     source: str = "FILL_RECONCILED"
+    executed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -1999,6 +2002,7 @@ async def live_open_strategy_context(
     undefined_count = sum(1 for strategy in strategies if strategy.note == "UNDEFINED RISK")
     review_count = sum(1 for strategy in strategies if strategy.note == "REVIEW REQUIRED")
     state = PortfolioState(
+        source_account=getattr(account, "account_number", None),
         net_liq=net_liq,
         open_positions=len(strategies),
         open_risk=round(defined_risk, 2),
@@ -4941,6 +4945,78 @@ def journal_trade_id(strategy: OpenStrategy, source_account: str | None) -> str:
     return re.sub(r"[^A-Z0-9a-z_.:-]+", "-", raw)
 
 
+MARKET_TIMEZONE = ZoneInfo("America/New_York")
+
+
+def journal_spot(value: float | None) -> float | None:
+    return value if value is not None and math.isfinite(value) and value > 0 else None
+
+
+def record_open_trade_marks(
+    strategies: list[OpenStrategy],
+    quotes: dict[str, QuotePoint],
+    source_account: str | None,
+    source: str,
+    captured_at: datetime,
+) -> None:
+    if not source_account or not strategies or not quotes or not DB_PATH.is_file():
+        return
+    market_date = captured_at.astimezone(MARKET_TIMEZONE).date()
+    try:
+        trades = journal_db.open_trades(source_account, DB_PATH)
+        by_id = {trade.trade_id: trade for trade in trades}
+        for strategy in strategies:
+            if not strategy.legs or strategy.expiration < market_date:
+                continue
+            trade = by_id.get(journal_trade_id(strategy, source_account))
+            if trade is None:
+                # An adjustment can retain the original journal ID.
+                current_legs = sorted(journal_leg_key(leg) for leg in strategy.legs)
+                matches = [
+                    candidate for candidate in trades
+                    if candidate.status == "ADJUSTED"
+                    and sorted(journal_leg_key(leg) for leg in parse_journal_legs(candidate)) == current_legs
+                ]
+                if len(matches) != 1:
+                    continue
+                trade = matches[0]
+            close_prices = []
+            for leg in strategy.legs:
+                quote = quotes.get(leg.streamer_symbol or "")
+                if not quote or quote.bid is None or quote.ask is None:
+                    break
+                if not (math.isfinite(quote.bid) and math.isfinite(quote.ask) and 0 <= quote.bid <= quote.ask):
+                    break
+                price = quote.bid if leg.quantity > 0 else quote.ask
+                close_prices.append(price * leg.quantity * leg.multiplier)
+            if len(close_prices) != len(strategy.legs):
+                continue
+            pnl = strategy_live_pnl_natural(strategy, quotes)
+            mark_value = round(sum(close_prices), 2)
+            if pnl is None or not math.isfinite(pnl) or not math.isfinite(mark_value):
+                continue
+            spot = quotes.get(strategy.underlying)
+            risk = journal_spot(trade.max_risk)
+            journal_db.upsert_trade_mark(
+                TradeMark(
+                    trade_id=trade.trade_id,
+                    mark_date=market_date.isoformat(),
+                    captured_at=captured_at.astimezone(timezone.utc).isoformat(),
+                    underlying_price=journal_spot(spot.mid) if spot else None,
+                    mark_value=mark_value,
+                    unrealised_pnl=pnl,
+                    pnl_pct_of_max=round(pnl / risk, 4) if risk else None,
+                    dte_remaining=(strategy.expiration - market_date).days,
+                    ivr=None,
+                    source=source,
+                ),
+                DB_PATH,
+            )
+    except sqlite3.Error:
+        # A locked or unavailable journal must not interrupt alerts or monitoring.
+        return
+
+
 def journal_leg_payload(strategy: OpenStrategy) -> str:
     legs = [
         {
@@ -5471,11 +5547,15 @@ def reconcile_trade_close_from_fills(trade: JournalTrade, fills: list[ClosingFil
             matched.append(fill)
     closing_cashflow = round(sum(closing_fill_cashflow(fill) for fill in matched), 2)
     realised = round(opening_cashflow + closing_cashflow, 2)
-    latest_fill_time = max((fill.executed_at for fill in matched if fill.executed_at), default=None)
+    latest_fill_time = max(
+        (parse_opened_at(fill.executed_at.isoformat()) for fill in matched if fill.executed_at),
+        default=None,
+    )
     effective_closed_at = latest_fill_time.isoformat(timespec="seconds") if latest_fill_time else closed_at
     per_share = abs(closing_cashflow) / (max(abs(trade.quantity), 1) * CONTRACT_MULTIPLIER)
     return ReconciledClose(
         closed_at=effective_closed_at,
+        executed_at=latest_fill_time,
         net_closing_cashflow=closing_cashflow,
         realised_pnl=realised,
         exit_credit=round(per_share, 4) if closing_cashflow > 0 else None,
@@ -7371,6 +7451,33 @@ def create_adjustment_event(
     )
 
 
+async def capture_reconciled_exit_spots(
+    session: Any,
+    trades_and_closes: list[tuple[JournalTrade, ReconciledClose | None]],
+) -> dict[str, float]:
+    now = datetime.now(timezone.utc)
+    recent = {
+        trade.trade_id: (trade.symbol, close.executed_at)
+        for trade, close in trades_and_closes
+        if trade.underlying_price_exit is None and close and close.executed_at
+        and timedelta(0) <= now - close.executed_at <= timedelta(minutes=5)
+    }
+    if not recent:
+        return {}
+    try:
+        symbols = sorted({symbol for symbol, _ in recent.values()})
+        quotes = await asyncio.wait_for(collect_quotes(session, symbols, 2.0), timeout=3.0)
+    except Exception:
+        return {}
+    captured_at = datetime.now(timezone.utc)
+    return {
+        trade_id: spot
+        for trade_id, (symbol, executed_at) in recent.items()
+        if captured_at - executed_at <= timedelta(minutes=5)
+        and (quote := quotes.get(symbol)) and (spot := journal_spot(quote.mid)) is not None
+    }
+
+
 async def repair_closed_unknown_journal_trades(
     session: Any,
     account: Any,
@@ -7390,11 +7497,19 @@ async def repair_closed_unknown_journal_trades(
     repaired = 0
     still_unknown = 0
     debug_blocks: list[str] = []
-    for trade in trades:
-        close = reconcile_trade_close_from_fills(trade, fills, trade.closed_at or closed_at)
+    trades_and_closes = [
+        (trade, reconcile_trade_close_from_fills(trade, fills, trade.closed_at or closed_at))
+        for trade in trades
+    ]
+    exit_spots = await capture_reconciled_exit_spots(session, trades_and_closes)
+    for trade, close in trades_and_closes:
         if close:
             repaired += 1
-            journal_db.upsert_trade(trade_with_reconciled_close(trade, close, trade.closed_at or closed_at), DB_PATH)
+            completed = trade_with_reconciled_close(trade, close, trade.closed_at or closed_at)
+            journal_db.upsert_trade(
+                replace(completed, underlying_price_exit=exit_spots.get(trade.trade_id, trade.underlying_price_exit)),
+                DB_PATH,
+            )
         else:
             still_unknown += 1
         if debug:
@@ -7424,13 +7539,18 @@ async def reconcile_missing_journal_trades(
     fills = await fetch_recent_closing_fills(session, account, missing, debug)
     reconciled = 0
     unknown = 0
-    for trade in missing:
-        close = reconcile_trade_close_from_fills(trade, fills, closed_at)
+    trades_and_closes = [(trade, reconcile_trade_close_from_fills(trade, fills, closed_at)) for trade in missing]
+    exit_spots = await capture_reconciled_exit_spots(session, trades_and_closes)
+    for trade, close in trades_and_closes:
         if close:
             reconciled += 1
         else:
             unknown += 1
-        journal_db.upsert_trade(trade_with_reconciled_close(trade, close, closed_at), DB_PATH)
+        completed = trade_with_reconciled_close(trade, close, closed_at)
+        journal_db.upsert_trade(
+            replace(completed, underlying_price_exit=exit_spots.get(trade.trade_id, trade.underlying_price_exit)),
+            DB_PATH,
+        )
     return reconciled, unknown
 
 
@@ -7461,7 +7581,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     account = await get_account(session, settings, args.account)
     source_account = getattr(account, "account_number", None) if account else settings.account_number
     try:
-        state, strategies, _, _, _ = await live_open_strategy_context(session, settings, source_account, args.quote_timeout)
+        state, strategies, _, _, underlying_prices = await live_open_strategy_context(session, settings, source_account, args.quote_timeout)
     except Exception as exc:
         message = f"Journal sync failed: {type(exc).__name__}: {exc}" if args.debug else f"Journal sync failed: {type(exc).__name__}"
         console.print(Panel(message, border_style="red", box=box.ROUNDED))
@@ -7493,6 +7613,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     existing_lifecycles = journal_db.open_trades(source_account, DB_PATH)
     adjustment_candidates: list[tuple[JournalTrade, OpenStrategy, str, str]] = []
     tracked_by_id = {existing.trade_id: existing for existing in existing_lifecycles}
+    new_trades = []
     for strategy in strategies:
         trade = journal_trade_from_strategy(strategy, source_account, today)
         tracked = tracked_by_id.get(trade.trade_id)
@@ -7520,8 +7641,27 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
                 trade = replace(lifecycle, status="REVIEW", tags=append_tag(lifecycle.tags, "[POSSIBLE-ADJUSTMENT]"), notes=append_note(lifecycle.notes, reason))
                 review += 1
         active_ids.add(trade.trade_id)
-        if journal_db.upsert_trade(trade, DB_PATH):
+        if not tracked and not lifecycle:
+            new_trades.append(trade)
+        elif journal_db.upsert_trade(trade, DB_PATH):
             imported += 1
+    if new_trades:
+        symbols = sorted({trade.symbol.upper() for trade in new_trades})
+        ivrs = {}
+        if args.quote_timeout > 0:
+            try:
+                ivrs = await asyncio.wait_for(collect_ivrs(session, symbols), timeout=min(args.quote_timeout, 3.0))
+            except Exception:
+                pass
+        for trade in new_trades:
+            ivr = ivrs.get(trade.symbol.upper())
+            trade = replace(
+                trade,
+                underlying_price_entry=journal_spot(underlying_prices.get(trade.symbol)),
+                ivr_entry=ivr if ivr is not None and math.isfinite(ivr) else None,
+            )
+            if journal_db.upsert_trade(trade, DB_PATH):
+                imported += 1
     closed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if adjustment_candidates:
         fills = await fetch_recent_closing_fills(session, account, [candidate[0] for candidate in adjustment_candidates], debug_fills)
@@ -11302,6 +11442,9 @@ async def monitor(args: argparse.Namespace) -> None:
         else:
             console.print(Panel(message, border_style="red", box=box.ROUNDED))
         return
+    await asyncio.to_thread(
+        record_open_trade_marks, strategies, quotes, state.source_account or source_account, "monitor", datetime.now(timezone.utc),
+    )
     rows = [
         monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
         for strategy in strategies
@@ -11384,6 +11527,9 @@ async def alert_monitor(args: argparse.Namespace) -> None:
         message = f"Position lookup failed: {type(exc).__name__}: {exc}" if args.debug else f"Position lookup failed: {type(exc).__name__}"
         emit_response(args, {"error": message}, message)
         return
+    await asyncio.to_thread(
+        record_open_trade_marks, strategies, quotes, state.source_account or source_account, "monitor", datetime.now(timezone.utc),
+    )
     rows = [
         monitor_row(strategy, quotes, greeks, underlying_prices, date.today(), args.proximity_pct)
         for strategy in strategies
