@@ -2,6 +2,8 @@ import {
   renderCaptureScatterChart,
   renderEquityChart,
   renderHistogramChart,
+  renderNlvVsPnlChart,
+  renderRollingExpectancyChart,
 } from "./charts.js";
 import { createTradeDrawer } from "./drawer.js";
 import {
@@ -27,6 +29,15 @@ import {
   PIVOT_DIMENSIONS,
   PIVOT_METRICS,
 } from "./pivot.js";
+import {
+  biasLabel,
+  computeDrawdownAndNlvSeries,
+  computeEntryHourBreakdown,
+  computeOpenExposureConcentration,
+  computePostLossSizing,
+  computeRollChainComparison,
+  computeRollingExpectancy,
+} from "./risk.js";
 import {
   ALLOWED_TABS,
   applyFilters,
@@ -100,6 +111,20 @@ const els = {
   pivotNote: document.querySelector("[data-pivot-note]"),
   pivotMatrix: document.querySelector("[data-pivot-matrix]"),
   pivotDetail: document.querySelector("[data-pivot-detail]"),
+  riskKpiGrid: document.querySelector("[data-risk-kpi-grid]"),
+  rollingSub: document.querySelector("[data-rolling-sub]"),
+  rollingChart: document.querySelector("[data-rolling-chart]"),
+  rollComparison: document.querySelector("[data-roll-comparison]"),
+  rolledTradesList: document.querySelector("[data-rolled-trades-list]"),
+  postLossSizing: document.querySelector("[data-post-loss-sizing]"),
+  entryHourSub: document.querySelector("[data-entry-hour-sub]"),
+  entryHourBreakdown: document.querySelector("[data-entry-hour-breakdown]"),
+  nlvSub: document.querySelector("[data-nlv-sub]"),
+  nlvChart: document.querySelector("[data-nlv-chart]"),
+  ddRecoveryMetrics: document.querySelector("[data-dd-recovery-metrics]"),
+  exposureSub: document.querySelector("[data-exposure-sub]"),
+  exposureGroups: document.querySelector("[data-exposure-groups]"),
+  openTradesTable: document.querySelector("[data-open-trades-table]"),
   journalBody: document.querySelector("[data-journal-body]"),
   journalCaption: document.querySelector("[data-journal-caption]"),
   sortHeaders: [...document.querySelectorAll("th[data-sort]")],
@@ -855,6 +880,354 @@ function renderExplore(filtered) {
   renderExploreCellDetail(matrix);
 }
 
+function renderRiskAndAccount(filtered) {
+  const snapshots = state.account?.snapshots || [];
+  const rollComp = computeRollChainComparison(filtered);
+  const rolling = computeRollingExpectancy(filtered);
+  const sizing = computePostLossSizing(filtered, state.allTrades);
+  const hourBreakdown = computeEntryHourBreakdown(filtered);
+  const ddNlv = computeDrawdownAndNlvSeries(filtered, snapshots);
+  const exposure = computeOpenExposureConcentration(filtered, ddNlv.latestNlv);
+
+  const rollingKpiVal = rolling.sufficient ? formatMoney(rolling.latestExpectancy) : "—";
+  const rollingKpiSub = rolling.sufficient
+    ? `${rolling.windowSize}-trade WR ${formatPct(rolling.latestWinRate)}${rolling.isAdaptive ? " (adaptive window)" : ""}`
+    : `${rolling.totalClosed} closed (need ≥ ${rolling.minTrades})`;
+
+  const recoveryLabel = !ddNlv.realisedCount
+    ? "—"
+    : ddNlv.isRecovered
+      ? "At High-Water Mark"
+      : `${formatMoney(ddNlv.currentDd)}`;
+  const recoverySub = !ddNlv.realisedCount
+    ? "No closed trades in scope"
+    : ddNlv.isRecovered
+      ? `Longest DD: ${ddNlv.longestDdDays}d${ddNlv.reportingDate ? ` · as of ${ddNlv.reportingDate}` : ""}`
+      : `In DD ${ddNlv.currentDdDays}d${ddNlv.reportingDate ? ` as of ${ddNlv.reportingDate}` : ""} (longest ${ddNlv.longestDdDays}d)`;
+
+  const openRiskSub = exposure.totalRiskPctNlv !== null
+    ? `${exposure.openCount} open · ${formatPct(exposure.totalRiskPctNlv)} of NLV (${formatDollars(exposure.latestNlv)})`
+    : `${exposure.openCount} open · ${exposure.knownRiskCount} with defined risk`;
+
+  els.riskKpiGrid.innerHTML = `
+    <div class="kpi">
+      <span class="kpi-label">Max Drawdown / Duration</span>
+      <strong class="kpi-val ${ddNlv.maxDd < 0 ? "loss" : ""}">${escapeHtml(formatMoney(ddNlv.maxDd))}</strong>
+      <span class="kpi-sub">Longest DD: ${ddNlv.longestDdDays}d${ddNlv.maxDdDate ? ` · Trough ${escapeHtml(ddNlv.maxDdDate)}` : ""}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Drawdown Recovery Status</span>
+      <strong class="kpi-val ${ddNlv.isRecovered ? "profit" : "loss"}">${escapeHtml(recoveryLabel)}</strong>
+      <span class="kpi-sub">${escapeHtml(recoverySub)}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Latest Rolling Expectancy</span>
+      <strong class="kpi-val ${pnlClass(rolling.latestExpectancy)}">${escapeHtml(rollingKpiVal)}</strong>
+      <span class="kpi-sub">${escapeHtml(rollingKpiSub)}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Open Known Max Risk</span>
+      <strong class="kpi-val">${escapeHtml(formatDollars(exposure.totalKnownRisk))}</strong>
+      <span class="kpi-sub">${escapeHtml(openRiskSub)}</span>
+    </div>
+  `;
+
+  // 1. Rolling Expectancy & Win Rate
+  if (rolling.sufficient) {
+    els.rollingSub.textContent = rolling.isAdaptive
+      ? `Adaptive ${rolling.windowSize}-trade rolling window (${rolling.totalClosed} closed trades < ${rolling.targetWindow} default) · click any point to open the Trade Detail Drawer`
+      : `${rolling.windowSize}-trade rolling window across ${rolling.totalClosed} closed trades · click any point to open the Trade Detail Drawer`;
+  } else {
+    els.rollingSub.textContent = `Default ${rolling.targetWindow}-trade window (adaptive down to ${rolling.minTrades} trades) · currently ${rolling.totalClosed} closed trades`;
+  }
+  renderRollingExpectancyChart(els.rollingChart, rolling, { onSelectTrade: (id) => drawer.open(id) });
+
+  // 2. Roll-Chain Anatomy
+  if (!rollComp.totalRealised) {
+    els.rollComparison.innerHTML = '<div class="empty-state">No closed trades with known P/L match the active filters.</div>';
+    els.rolledTradesList.innerHTML = "";
+  } else {
+    const groups = [
+      { label: "Rolled / Adjusted", data: rollComp.rolled },
+      { label: "Non-Rolled (Took the Loss)", data: rollComp.nonRolledLosses },
+      { label: "Non-Rolled (All)", data: rollComp.nonRolled },
+    ];
+    const formatAdjPnlCell = (data) => {
+      if (data.totalAdjustmentPnl !== null) {
+        const covText = data.totalRollEvents > 0
+          ? `${data.knownAdjustmentEventCount}/${data.totalRollEvents} known`
+          : `${data.knownAdjustmentEventCount} known`;
+        const avgText = data.avgPnlPerAdjustment !== null
+          ? ` · ${formatMoney(data.avgPnlPerAdjustment)}/adj`
+          : "";
+        return `<strong>${escapeHtml(formatMoney(data.totalAdjustmentPnl))}</strong><div><small>${escapeHtml(covText + avgText)}</small></div>`;
+      }
+      if (data.totalRollEvents > 0) {
+        return `—<div><small>0/${data.totalRollEvents} known</small></div>`;
+      }
+      return "—";
+    };
+    els.rollComparison.innerHTML = `
+      <table class="compact-table">
+        <thead>
+          <tr>
+            <th>Group</th>
+            <th class="num">Trades (n)</th>
+            <th class="num">Gross P/L</th>
+            <th class="num">Win Rate</th>
+            <th class="num">Avg P/L</th>
+            <th class="num">Avg Hold</th>
+            <th class="num">Adj. Events</th>
+            <th class="num">Adj. Event P/L</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${groups
+            .map(
+              ({ label, data }) => `
+                <tr>
+                  <td><strong>${escapeHtml(label)}</strong></td>
+                  <td class="num">${data.count} <small>(${data.wins}W / ${data.losses}L)</small></td>
+                  <td class="num ${pnlClass(data.grossNet)}"><strong>${escapeHtml(formatMoney(data.grossNet))}</strong></td>
+                  <td class="num">${escapeHtml(formatPct(data.winRate))}</td>
+                  <td class="num ${pnlClass(data.avgPnl)}">${escapeHtml(formatMoney(data.avgPnl))}</td>
+                  <td class="num">${data.avgHoldDays !== null ? `${data.avgHoldDays.toFixed(1)}d` : "—"}</td>
+                  <td class="num">${data.totalRollEvents}</td>
+                  <td class="num ${pnlClass(data.totalAdjustmentPnl)}">${formatAdjPnlCell(data)}</td>
+                </tr>
+              `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+    if (!rollComp.rolledTrades.length) {
+      els.rolledTradesList.innerHTML = '<p class="fee-flipped-none">No rolled or adjusted closed trades in the current filter scope.</p>';
+    } else {
+      els.rolledTradesList.innerHTML = `
+        <h3 class="sub-head">Rolled / Adjusted Closed Trades (${rollComp.rolledTrades.length}) — click to inspect timeline</h3>
+        <div class="recent-list">
+          ${rollComp.rolledTrades
+            .map((t) => {
+              const adjSub = t.adjustment_pnl !== null
+                ? `Adj P/L ${formatMoney(t.adjustment_pnl)}${t.roll_count > 0 && t.adjustment_pnl_known_count < t.roll_count ? ` (${t.adjustment_pnl_known_count}/${t.roll_count} known)` : ""}`
+                : t.roll_count > 0
+                  ? `Adj P/L unknown (0/${t.roll_count})`
+                  : t.status;
+              return `
+                <button type="button" class="recent-row" data-open-trade="${escapeHtml(t.trade_id)}">
+                  <div class="recent-meta">
+                    <strong>${escapeHtml(t.symbol)} · ${escapeHtml(strategyLabel(t.strategy_type))}</strong>
+                    <small>Closed ${escapeHtml(formatShortDate(t.closed_at))} · ${t.roll_count} roll/adjust event${t.roll_count === 1 ? "" : "s"}${t.hold_days !== null ? ` · ${t.hold_days}d hold` : ""}</small>
+                  </div>
+                  <div class="recent-pnl">
+                    <strong class="${pnlClass(t.gross_pnl)}">${escapeHtml(formatMoney(t.gross_pnl))}</strong>
+                    <small>${escapeHtml(adjSub)}</small>
+                  </div>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+      els.rolledTradesList.querySelectorAll("[data-open-trade]").forEach((btn) => {
+        btn.addEventListener("click", () => drawer.open(btn.dataset.openTrade));
+      });
+    }
+  }
+
+  // 3. Behavioral Checks: Post-Loss Sizing
+  if (!sizing.totalPaired) {
+    els.postLossSizing.innerHTML = '<div class="empty-state">Need sequential trades with defined max risk opened after prior closes to compare post-loss vs post-win sizing.</div>';
+  } else {
+    const deltaLabel = sizing.deltaRisk !== null
+      ? `${sizing.deltaRisk >= 0 ? "+" : "-"}${formatDollars(Math.abs(sizing.deltaRisk))}`
+      : "—";
+    const ratioLabel = sizing.ratio !== null ? `${sizing.ratio.toFixed(2)}× vs after-win` : "Need both samples";
+    els.postLossSizing.innerHTML = `
+      <div class="sizing-grid">
+        <div class="drawer-metric">
+          <span>After a Loss</span>
+          <strong>${escapeHtml(formatDollars(sizing.afterLoss.avgRisk))}</strong>
+          <small>n=${sizing.afterLoss.n}${sizing.afterLoss.medianRisk !== null ? ` · Med ${escapeHtml(formatDollars(sizing.afterLoss.medianRisk))}` : ""}</small>
+        </div>
+        <div class="drawer-metric">
+          <span>After a Win</span>
+          <strong>${escapeHtml(formatDollars(sizing.afterWin.avgRisk))}</strong>
+          <small>n=${sizing.afterWin.n}${sizing.afterWin.medianRisk !== null ? ` · Med ${escapeHtml(formatDollars(sizing.afterWin.medianRisk))}` : ""}</small>
+        </div>
+        <div class="drawer-metric">
+          <span>Sizing Delta (Loss − Win)</span>
+          <strong class="${sizing.deltaRisk !== null && sizing.deltaRisk > 0 ? "warn" : ""}">${escapeHtml(deltaLabel)}</strong>
+          <small>${escapeHtml(ratioLabel)}</small>
+        </div>
+      </div>
+      <p class="sizing-note">Pairs filtered entries against the most recent prior realised close across the full account (${sizing.totalPaired} paired entries). Observational check for tilt or size reduction.</p>
+    `;
+  }
+
+  // 4. Behavioral Checks: Entry Hour (UTC)
+  els.entryHourSub.textContent = hourBreakdown.sample
+    ? `${hourBreakdown.sample}/${hourBreakdown.eligible} closed trades with entry timestamp${hourBreakdown.unknownCount ? ` (${hourBreakdown.unknownCount} date-only)` : ""}`
+    : "Gross P/L and win rate by opening fill / entry timestamp hour (UTC)";
+
+  if (!hourBreakdown.hours.length) {
+    els.entryHourBreakdown.innerHTML = '<div class="empty-state">No closed trades with UTC entry timestamps match the active filters.</div>';
+  } else {
+    els.entryHourBreakdown.innerHTML = `
+      <table class="compact-table">
+        <thead>
+          <tr>
+            <th>Hour (UTC)</th>
+            <th class="num">Trades</th>
+            <th class="num">Win Rate</th>
+            <th class="num">Avg P/L</th>
+            <th class="num">Gross P/L</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${hourBreakdown.hours
+            .map(
+              (h) => `
+                <tr>
+                  <td><strong>${escapeHtml(h.label)}</strong></td>
+                  <td class="num">${h.n}</td>
+                  <td class="num">${escapeHtml(formatPct(h.winRate, 0))}</td>
+                  <td class="num ${pnlClass(h.avgPnl)}">${escapeHtml(formatMoney(h.avgPnl))}</td>
+                  <td class="num ${pnlClass(h.grossNet)}"><strong>${escapeHtml(formatMoney(h.grossNet))}</strong></td>
+                </tr>
+              `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // 5. Account NLV vs Realised P/L & Drawdown Recovery
+  els.nlvSub.textContent = ddNlv.hasNlv
+    ? `${ddNlv.nlvPoints.length} NLV snapshot${ddNlv.nlvPoints.length === 1 ? "" : "s"} (includes cashflows/deposits/withdrawals) vs ${ddNlv.realisedCount} realised trades`
+    : "No account NLV snapshots available for this scope (plotting cumulative realised gross P/L only)";
+  renderNlvVsPnlChart(els.nlvChart, ddNlv);
+
+  els.ddRecoveryMetrics.innerHTML = `
+    <div class="drawer-metric">
+      <span>Max Drawdown ($)</span>
+      <strong class="${ddNlv.maxDd < 0 ? "loss" : ""}">${escapeHtml(formatMoney(ddNlv.maxDd))}</strong>
+      <small>${ddNlv.maxDdDate ? `Trough on ${escapeHtml(ddNlv.maxDdDate)}` : "No drawdown observed"}</small>
+    </div>
+    <div class="drawer-metric">
+      <span>Longest DD Duration</span>
+      <strong>${ddNlv.longestDdDays}d</strong>
+      <small>Calendar days peak-to-recovery/trough</small>
+    </div>
+    <div class="drawer-metric">
+      <span>Current Status</span>
+      <strong class="${ddNlv.isRecovered ? "profit" : "loss"}">${escapeHtml(recoveryLabel)}</strong>
+      <small>${escapeHtml(recoverySub)}</small>
+    </div>
+    <div class="drawer-metric">
+      <span>Latest Account NLV</span>
+      <strong>${ddNlv.latestNlv !== null ? escapeHtml(formatDollars(ddNlv.latestNlv)) : "—"}</strong>
+      <small>${ddNlv.latestNlvDate ? `As of ${escapeHtml(ddNlv.latestNlvDate)}${ddNlv.nlvDelta !== null ? ` · Δ ${escapeHtml(formatMoney(ddNlv.nlvDelta))}` : ""}` : "No NLV snapshot"}</small>
+    </div>
+  `;
+
+  // 6. Open Exposure Concentration
+  if (!exposure.openCount) {
+    els.exposureSub.textContent = "No open/active trades match the active filters.";
+    els.exposureGroups.innerHTML = '<div class="empty-state" style="grid-column:1 / -1">No open trades in the current filter scope.</div>';
+    els.openTradesTable.innerHTML = "";
+    return;
+  }
+
+  els.exposureSub.textContent = `${exposure.openCount} open trade${exposure.openCount === 1 ? "" : "s"} · Known max risk ${formatDollars(exposure.totalKnownRisk)}${exposure.totalRiskPctNlv !== null ? ` (${formatPct(exposure.totalRiskPctNlv)} of latest NLV)` : ""}${exposure.unknownRiskCount ? ` · ${exposure.unknownRiskCount} without defined risk` : ""}`;
+
+  const renderGroupBox = (title, items) => {
+    const rowsHtml = items
+      .map((item) => {
+        const barW = Math.round(item.shareOfOpenRisk * 100);
+        const nlvText = item.pctOfNlv !== null ? ` · ${formatPct(item.pctOfNlv)} NLV` : "";
+        return `
+          <tr>
+            <td>
+              <strong>${escapeHtml(item.label)}</strong> <small>(${item.count})</small>
+              <span class="exposure-bar-track"><i class="exposure-bar-fill" style="width:${barW}%"></i></span>
+            </td>
+            <td class="num">
+              <strong>${escapeHtml(formatDollars(item.knownRisk))}</strong>
+              <div><small>${escapeHtml(formatPct(item.shareOfOpenRisk, 0))}${escapeHtml(nlvText)}</small></div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+    return `
+      <div class="exposure-box">
+        <h3>${escapeHtml(title)}</h3>
+        <table class="compact-table">
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  };
+
+  els.exposureGroups.innerHTML = [
+    renderGroupBox("By Underlying Symbol", exposure.bySymbol),
+    renderGroupBox("By Expiration Week", exposure.byExpiryWeek),
+    renderGroupBox("By Directional Bias", exposure.byDirectionalBias),
+  ].join("");
+
+  els.openTradesTable.innerHTML = `
+    <h3 class="sub-head">Open Trades (${exposure.openTrades.length}) — click any row to open the Trade Detail Drawer</h3>
+    <div class="table-scroll">
+      <table class="compact-table clickable-rows">
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Strategy</th>
+            <th>Bias</th>
+            <th>Expiration</th>
+            <th>Expiry Week</th>
+            <th class="num">Known Max Risk</th>
+            <th class="num">% of NLV</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${exposure.openTrades
+            .map(
+              (t) => `
+                <tr data-open-trade="${escapeHtml(t.trade_id)}" tabindex="0">
+                  <td><strong>${escapeHtml(t.symbol)}</strong></td>
+                  <td>${escapeHtml(strategyLabel(t.strategy_type))}</td>
+                  <td><span class="bias-pill ${escapeHtml(t.directional_bias)}">${escapeHtml(biasLabel(t.directional_bias))}</span></td>
+                  <td>${escapeHtml(t.expiration || "—")}</td>
+                  <td>${escapeHtml(t.expiryWeek)}</td>
+                  <td class="num"><strong>${t.max_risk !== null ? escapeHtml(formatDollars(t.max_risk)) : "—"}</strong></td>
+                  <td class="num">${t.pctOfNlv !== null ? escapeHtml(formatPct(t.pctOfNlv)) : "—"}</td>
+                  <td><span class="status-pill open">${escapeHtml(t.status)}</span></td>
+                </tr>
+              `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  els.openTradesTable.querySelectorAll("tr[data-open-trade]").forEach((row) => {
+    row.addEventListener("click", () => drawer.open(row.dataset.openTrade));
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        drawer.open(row.dataset.openTrade);
+      }
+    });
+  });
+}
+
 function sortValue(trade, key) {
   if (key === "fees_total") return trade.fees ? Number(trade.fees.total) : null;
   return trade[key];
@@ -998,6 +1371,7 @@ function renderAll(updateUrl = false) {
   renderOverview(filtered);
   renderExitsAndReturns(filtered);
   renderExplore(filtered);
+  renderRiskAndAccount(filtered);
   renderJournal(filtered);
   renderCalendar(filtered);
   selectTab(state.filters.tab, updateUrl);

@@ -20,11 +20,16 @@ export function createTradeDrawer({ token }) {
   const closeBtn = document.querySelector("[data-drawer-close]");
 
   let activeRequest = 0;
+  let lastTrigger = null;
 
   function close() {
     drawer.hidden = true;
     backdrop.hidden = true;
     document.body.style.overflow = "";
+    if (lastTrigger && typeof lastTrigger.focus === "function" && lastTrigger.isConnected) {
+      lastTrigger.focus();
+    }
+    lastTrigger = null;
   }
 
   closeBtn.addEventListener("click", close);
@@ -198,10 +203,14 @@ export function createTradeDrawer({ token }) {
 
   async function open(tradeId) {
     if (!tradeId) return;
+    if (document.activeElement && document.activeElement !== document.body && !drawer.contains(document.activeElement)) {
+      lastTrigger = document.activeElement;
+    }
     const reqId = ++activeRequest;
     backdrop.hidden = false;
     drawer.hidden = false;
     document.body.style.overflow = "hidden";
+    closeBtn.focus();
     titleEl.textContent = "Loading trade…";
     statusEl.textContent = "";
     subEl.textContent = tradeId;

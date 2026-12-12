@@ -129,6 +129,113 @@ def test_exit_and_return_facts_fields(trade):
     assert open_facts["premium_capture"] is None
 
 
+def test_risk_and_roll_facts_enrichment(trade, fills):
+    vix = VixContext({}, date(2026, 1, 16))
+
+    # Non-rolled trade with verified opening fill in EST (-05:00 -> 15 UTC)
+    est_open = replace(fills[0], executed_at="2026-01-05T10:30:00-05:00")
+    est_match = FeeMatch("verified", (est_open, fills[1]), {"total": 1.24})
+    base_facts = trade_facts(trade, est_match, 0, vix, events=[], legs=parse_legs(trade.legs_json))
+    assert base_facts["is_rolled"] is False
+    assert base_facts["roll_count"] == 0
+    assert base_facts["adjustment_pnl"] is None
+    assert base_facts["entry_hour_utc"] == 15
+    assert base_facts["directional_bias"] == "bullish"
+
+    # Rolled trade with ROLL + ADJUSTMENT + CLOSE events (CLOSE P/L excluded from adjustment_pnl)
+    events = [
+        TradeEvent(1, trade.trade_id, "2026-01-06T16:00:00Z", "ROLL", realised_pnl=-25.0),
+        TradeEvent(2, trade.trade_id, "2026-01-06T19:00:00Z", "ADJUSTMENT", realised_pnl=10.5),
+        TradeEvent(3, trade.trade_id, "2026-01-07T18:00:00Z", "CLOSE", realised_pnl=80.0),
+    ]
+    rolled_facts = trade_facts(trade, FeeMatch(), len(events), vix, events=events)
+    assert rolled_facts["is_rolled"] is True
+    assert rolled_facts["roll_count"] == 2
+    assert rolled_facts["adjustment_pnl"] == -14.5
+    assert rolled_facts["adjustment_pnl_known_count"] == 2
+    assert rolled_facts["entry_hour_utc"] == 15
+
+    # Partial adjustment P/L coverage + tentative events ignored
+    mixed_events = [
+        TradeEvent(1, trade.trade_id, "2026-01-06T16:00:00Z", "ROLL", realised_pnl=-25.0),
+        TradeEvent(2, trade.trade_id, "2026-01-06T17:00:00Z", "ADJUSTMENT", realised_pnl=None),
+        TradeEvent(3, trade.trade_id, "2026-01-06T18:00:00Z", "POSSIBLE_ADJUSTMENT", realised_pnl=-99.0),
+    ]
+    mixed_facts = trade_facts(trade, FeeMatch(), len(mixed_events), vix, events=mixed_events)
+    assert mixed_facts["is_rolled"] is True
+    assert mixed_facts["roll_count"] == 2
+    assert mixed_facts["adjustment_pnl"] == -25.0
+    assert mixed_facts["adjustment_pnl_known_count"] == 1
+
+    # Tentative adjustment tag/notes alone do not classify as confirmed roll
+    tentative = replace(
+        trade,
+        tags="[OTHER-TRADES] [POSSIBLE-ADJUSTMENT]",
+        notes="possible adjustment/roll detected during audit",
+    )
+    tentative_facts = trade_facts(
+        tentative,
+        FeeMatch(),
+        1,
+        vix,
+        events=[TradeEvent(9, trade.trade_id, "2026-01-06T18:00:00Z", "POSSIBLE_ADJUSTMENT", realised_pnl=-10.0)],
+    )
+    assert tentative_facts["is_rolled"] is False
+    assert tentative_facts["roll_count"] == 0
+    assert tentative_facts["adjustment_pnl"] is None
+    assert tentative_facts["adjustment_pnl_known_count"] == 0
+
+    # Roll event with no realised_pnl keeps adjustment_pnl None
+    no_pnl_roll = [TradeEvent(4, trade.trade_id, "2026-01-06T16:00:00Z", "ROLL", realised_pnl=None)]
+    no_pnl_facts = trade_facts(trade, FeeMatch(), 1, vix, events=no_pnl_roll)
+    assert no_pnl_facts["is_rolled"] is True
+    assert no_pnl_facts["roll_count"] == 1
+    assert no_pnl_facts["adjustment_pnl"] is None
+    assert no_pnl_facts["adjustment_pnl_known_count"] == 0
+
+    # Lifecycle tag detection without trade_events
+    tagged = replace(trade, tags="[OTHER-TRADES] [ROLLED]", opened_at="2026-01-05")
+    tagged_facts = trade_facts(tagged, FeeMatch(), 0, vix, events=[])
+    assert tagged_facts["is_rolled"] is True
+    assert tagged_facts["roll_count"] == 0
+    assert tagged_facts["adjustment_pnl"] is None
+    assert tagged_facts["entry_hour_utc"] is None  # date-only timestamp
+
+    # Directional bias mapping by strategy and leg fallback
+    assert trade_facts(replace(trade, strategy_type="put-credit-spread"), FeeMatch(), 0, vix)["directional_bias"] == "bullish"
+    assert trade_facts(replace(trade, strategy_type="call-credit-spread"), FeeMatch(), 0, vix)["directional_bias"] == "bearish"
+    assert trade_facts(replace(trade, strategy_type="long-put"), FeeMatch(), 0, vix)["directional_bias"] == "bearish"
+    assert trade_facts(replace(trade, strategy_type="iron-condor"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
+    assert trade_facts(replace(trade, strategy_type="short-strangle"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
+    assert trade_facts(replace(trade, strategy_type="call-calendar"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
+    assert trade_facts(replace(trade, strategy_type="put-calendar"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
+
+    bull_call_legs = [
+        {"option_type": "call", "strike": 500, "quantity": 1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 505, "quantity": -1, "expiration": "2026-02-20"},
+    ]
+    bear_call_legs = [
+        {"option_type": "call", "strike": 500, "quantity": -1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 505, "quantity": 1, "expiration": "2026-02-20"},
+    ]
+    calendar_legs_a = [
+        {"option_type": "call", "strike": 500, "quantity": -1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 500, "quantity": 1, "expiration": "2026-03-20"},
+    ]
+    calendar_legs_b = list(reversed(calendar_legs_a))
+    strangle_legs = [
+        {"option_type": "put", "strike": 480, "quantity": -1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 520, "quantity": -1, "expiration": "2026-02-20"},
+    ]
+    custom = replace(trade, strategy_type="custom-combo", legs_json="[]")
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=bull_call_legs)["directional_bias"] == "bullish"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=bear_call_legs)["directional_bias"] == "bearish"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=calendar_legs_a)["directional_bias"] == "neutral"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=calendar_legs_b)["directional_bias"] == "neutral"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=strangle_legs)["directional_bias"] == "neutral"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=[])["directional_bias"] == "unknown"
+
+
 @pytest.mark.parametrize("changes", [
     {"order_id": "unknown"}, {"source_account": "different"}, {"strike": 595},
     {"symbol": "OTHER 260116C00590000"}, {"quantity": 2}, {"side": "BUY"}, {"price": 3, "gross_value": 300},
@@ -284,6 +391,11 @@ def test_other_trades_http_endpoints(tmp_path, dataset, trade):
         status, facts = get("facts", server.upload_token)
         assert status == 200 and [item["trade_id"] for item in facts["trades"]] == ["fixture:1", "unknown-pnl"]
         assert facts["trades"][0]["after_cost_pnl"] == 48.76
+        assert facts["trades"][0]["is_rolled"] is True
+        assert facts["trades"][0]["roll_count"] == 1
+        assert facts["trades"][0]["adjustment_pnl"] is None
+        assert facts["trades"][0]["entry_hour_utc"] == 15
+        assert facts["trades"][0]["directional_bias"] == "bullish"
         status, detail = get("trades/fixture%3A1", server.upload_token)
         assert status == 200 and detail["trade_id"] == trade.trade_id and detail["event_count"] == 2
         assert get("trades/absent", server.upload_token) == (404, {"error": "Trade not found."})

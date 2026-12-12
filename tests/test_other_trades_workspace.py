@@ -62,6 +62,8 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert 'data-panel="exits"' in body
             assert 'data-tab="explore"' in body
             assert 'data-panel="explore"' in body
+            assert 'data-tab="risk"' in body
+            assert 'data-panel="risk"' in body
 
         with urllib.request.urlopen(f"{base_url}/legacy") as resp:
             assert resp.status == 200
@@ -94,6 +96,7 @@ def test_workspace_serves_static_es_modules_and_blocks_traversal(tmp_path: Path)
             "/workspace/assets/js/charts.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/drawer.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/pivot.js": "application/javascript; charset=utf-8",
+            "/workspace/assets/js/risk.js": "application/javascript; charset=utf-8",
         }
         for path, expected_ct in expected_assets.items():
             with urllib.request.urlopen(f"{base_url}{path}") as resp:
@@ -728,6 +731,290 @@ assert.equal(ciWins.sufficient, true);
 assert.equal(ciWins.profitFactor.point, Infinity);
 assert.equal(ciWins.profitFactor.lower, Infinity);
 assert.equal(ciWins.profitFactor.upper, Infinity);
+
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_risk_and_account_analytics():
+    state_url = (WORKSPACE_DIR / "js" / "state.js").as_uri()
+    risk_url = (WORKSPACE_DIR / "js" / "risk.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ ALLOWED_TABS, readFiltersFromUrl }} from {json.dumps(state_url)};
+import {{
+  biasLabel,
+  computeDrawdownAndNlvSeries,
+  computeEntryHourBreakdown,
+  computeOpenExposureConcentration,
+  computePostLossSizing,
+  computeRollChainComparison,
+  computeRollingExpectancy,
+  expiryWeekBucket,
+}} from {json.dumps(risk_url)};
+
+// 1. URL tab state for ?tab=risk
+assert.equal(ALLOWED_TABS.has("risk"), true);
+const parsed = readFiltersFromUrl("?tab=risk&symbol=SPY&status=open");
+assert.equal(parsed.tab, "risk");
+assert.equal(parsed.symbol, "SPY");
+assert.equal(parsed.status, "open");
+
+// 2. Roll-chain comparison
+const trades = [
+  {{
+    trade_id: "t1", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-01T14:00:00Z", closed_at: "2026-04-05T15:00:00Z",
+    expiration: "2026-04-17", hold_days: 4, gross_pnl: 100, max_risk: 300,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 14, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "t2", symbol: "QQQ", strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2026-04-06T15:00:00Z", closed_at: "2026-04-12T15:00:00Z",
+    expiration: "2026-04-24", hold_days: 6, gross_pnl: -200, max_risk: 400,
+    is_rolled: true, roll_count: 2, adjustment_pnl: -40, entry_hour_utc: 15, directional_bias: "neutral",
+  }},
+  {{
+    trade_id: "t3", symbol: "IWM", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-13T14:30:00Z", closed_at: "2026-04-18T15:00:00Z",
+    expiration: "2026-05-01", hold_days: 5, gross_pnl: 120, max_risk: 600,
+    is_rolled: true, roll_count: 1, adjustment_pnl: 25, entry_hour_utc: 14, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "t4", symbol: "SPY", strategy_type: "call-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-19T16:00:00Z", closed_at: "2026-04-22T15:00:00Z",
+    expiration: "2026-05-01", hold_days: 3, gross_pnl: 150, max_risk: 350,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: null, directional_bias: "bearish",
+  }},
+  {{
+    trade_id: "t5", symbol: "AAPL", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-04-23T15:00:00Z", closed_at: "2026-04-28T15:00:00Z",
+    expiration: "2026-05-15", hold_days: 5, gross_pnl: -50, max_risk: 250,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 15, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "open-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "OPEN",
+    opened_at: "2026-04-29T14:00:00Z", closed_at: null,
+    expiration: "2026-05-15", hold_days: null, gross_pnl: null, max_risk: 500,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 14, directional_bias: "bullish",
+  }},
+  {{
+    trade_id: "open-2", symbol: "QQQ", strategy_type: "iron-condor", status: "OPEN",
+    opened_at: "2026-04-29T15:00:00Z", closed_at: null,
+    expiration: "2026-05-22", hold_days: null, gross_pnl: null, max_risk: 300,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 15, directional_bias: "neutral",
+  }},
+  {{
+    trade_id: "open-3", symbol: "SPY", strategy_type: "short-put", status: "OPEN",
+    opened_at: "2026-04-29T16:00:00Z", closed_at: null,
+    expiration: "2026-05-15", hold_days: null, gross_pnl: null, max_risk: null,
+    is_rolled: false, roll_count: 0, adjustment_pnl: null, entry_hour_utc: 16, directional_bias: "bullish",
+  }},
+];
+
+const rollComp = computeRollChainComparison(trades);
+assert.equal(rollComp.totalRealised, 5);
+assert.equal(rollComp.rolled.count, 2);
+assert.equal(rollComp.rolled.grossNet, -80);
+assert.equal(rollComp.rolled.winRate, 0.5);
+assert.equal(rollComp.rolled.avgPnl, -40);
+assert.equal(rollComp.rolled.totalRollEvents, 3);
+assert.equal(rollComp.rolled.totalAdjustmentPnl, -15);
+assert.equal(rollComp.nonRolled.count, 3);
+assert.equal(rollComp.nonRolled.grossNet, 200);
+assert.equal(rollComp.rolledTrades.length, 2);
+assert.equal(rollComp.rolledTrades[0].trade_id, "t3");
+
+// 3. Rolling expectancy & win rate
+const tooFew = computeRollingExpectancy(trades.slice(0, 4));
+assert.equal(tooFew.sufficient, false);
+assert.equal(tooFew.points.length, 0);
+
+const roll5 = computeRollingExpectancy(trades);
+assert.equal(roll5.sufficient, true);
+assert.equal(roll5.windowSize, 5);
+assert.equal(roll5.isAdaptive, true);
+assert.equal(roll5.points.length, 1);
+assert.equal(roll5.points[0].expectancy, 24);
+assert.equal(roll5.points[0].winRate, 0.6);
+
+const manyTrades = Array.from({{ length: 32 }}, (_, i) => ({{
+  trade_id: `m-${{String(i).padStart(2, "0")}}`,
+  symbol: "SPY",
+  strategy_type: "put-credit-spread",
+  status: "CLOSED",
+  opened_at: `2026-01-${{String((i % 28) + 1).padStart(2, "0")}}T14:00:00Z`,
+  closed_at: `2026-02-${{String((i % 28) + 1).padStart(2, "0")}}T15:00:00Z`,
+  gross_pnl: i % 2 === 0 ? 100 : -50,
+}}));
+const roll30 = computeRollingExpectancy(manyTrades);
+assert.equal(roll30.sufficient, true);
+assert.equal(roll30.windowSize, 30);
+assert.equal(roll30.isAdaptive, false);
+assert.equal(roll30.points.length, 3);
+assert.equal(roll30.points[0].expectancy, 25);
+assert.equal(roll30.points[0].winRate, 0.5);
+
+// 4. Post-loss sizing
+const sizing = computePostLossSizing(trades);
+assert.equal(sizing.afterLoss.n, 3);
+assert.ok(Math.abs(sizing.afterLoss.avgRisk - 466.67) < 0.01);
+assert.equal(sizing.afterWin.n, 3);
+assert.ok(Math.abs(sizing.afterWin.avgRisk - 333.33) < 0.01);
+assert.ok(sizing.deltaRisk > 130);
+assert.ok(sizing.ratio > 1.3);
+
+// 5. Entry hour (UTC) breakdown
+const hours = computeEntryHourBreakdown(trades);
+assert.equal(hours.sample, 4);
+assert.equal(hours.unknownCount, 1);
+assert.deepEqual(hours.hours.map((h) => h.hour), [14, 15]);
+assert.equal(hours.hours[0].n, 2);
+assert.equal(hours.hours[0].grossNet, 220);
+assert.equal(hours.hours[0].winRate, 1);
+assert.equal(hours.hours[1].n, 2);
+assert.equal(hours.hours[1].grossNet, -250);
+assert.equal(hours.hours[1].winRate, 0);
+
+// 6. Account NLV vs Realised P/L & Drawdown Duration/Recovery
+const snapshots = [
+  {{ snapshot_date: "2026-04-01", net_liquidating_value: 25000 }},
+  {{ snapshot_date: "2026-04-15", net_liquidating_value: 24800 }},
+  {{ snapshot_date: "2026-04-28", net_liquidating_value: 26000 }},
+];
+const ddNlv = computeDrawdownAndNlvSeries(trades, snapshots);
+assert.equal(ddNlv.realisedCount, 5);
+assert.equal(ddNlv.cumRealisedPnl, 120);
+assert.equal(ddNlv.maxDd, -200);
+assert.equal(ddNlv.maxDdDate, "2026-04-12");
+assert.equal(ddNlv.longestDdDays, 17);
+assert.equal(ddNlv.currentDd, -50);
+assert.equal(ddNlv.currentDdDays, 6);
+assert.equal(ddNlv.isRecovered, false);
+assert.equal(ddNlv.hasNlv, true);
+assert.equal(ddNlv.latestNlv, 26000);
+assert.equal(ddNlv.nlvDelta, 1000);
+
+// 7. Open exposure concentration
+assert.equal(expiryWeekBucket("2026-05-15").key, "2026-05-11");
+assert.equal(biasLabel("bullish"), "Bullish");
+const exposure = computeOpenExposureConcentration(trades, ddNlv.latestNlv);
+assert.equal(exposure.openCount, 3);
+assert.equal(exposure.knownRiskCount, 2);
+assert.equal(exposure.unknownRiskCount, 1);
+assert.equal(exposure.totalKnownRisk, 800);
+assert.ok(Math.abs(exposure.totalRiskPctNlv - 800 / 26000) < 1e-9);
+assert.deepEqual(exposure.bySymbol.map((s) => s.key), ["SPY", "QQQ"]);
+assert.equal(exposure.bySymbol[0].knownRisk, 500);
+assert.equal(exposure.bySymbol[0].unknownRiskCount, 1);
+assert.deepEqual(exposure.byExpiryWeek.map((w) => w.key), ["2026-05-11", "2026-05-18"]);
+assert.deepEqual(exposure.byDirectionalBias.map((b) => b.key), ["bullish", "neutral"]);
+assert.equal(exposure.openTrades[0].trade_id, "open-1");
+
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_risk_review_regressions():
+    risk_url = (WORKSPACE_DIR / "js" / "risk.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  computeDrawdownAndNlvSeries,
+  computeOpenExposureConcentration,
+  computePostLossSizing,
+  computeRollChainComparison,
+  isActiveOpenTrade,
+  sortByCloseAsc,
+}} from {json.dumps(risk_url)};
+
+// 1. Open exposure excludes [POSSIBLE-ADJUSTMENT] and [ADJ-PNL-UNKNOWN] rows
+const openFixture = [
+  {{ trade_id: "active-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "OPEN", max_risk: 400, expiration: "2026-06-19", directional_bias: "bullish", tags: ["[OTHER-TRADES]"] }},
+  {{ trade_id: "excluded-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "OPEN", max_risk: 400, expiration: "2026-06-19", directional_bias: "bullish", tags: ["[OTHER-TRADES]", "[POSSIBLE-ADJUSTMENT]"] }},
+  {{ trade_id: "excluded-2", symbol: "QQQ", strategy_type: "iron-condor", status: "ADJUSTED", max_risk: 300, expiration: "2026-06-19", directional_bias: "neutral", tags: ["[ADJ-PNL-UNKNOWN]"] }},
+  {{ trade_id: "active-2", symbol: "QQQ", strategy_type: "iron-condor", status: "REVIEW", max_risk: 250, expiration: "2026-06-19", directional_bias: "neutral", tags: ["[ADJUSTMENT-PNL-UNKNOWN]"] }},
+];
+assert.equal(isActiveOpenTrade(openFixture[0]), true);
+assert.equal(isActiveOpenTrade(openFixture[1]), false);
+assert.equal(isActiveOpenTrade(openFixture[2]), false);
+assert.equal(isActiveOpenTrade(openFixture[3]), true);
+const exp = computeOpenExposureConcentration(openFixture, 20000);
+assert.equal(exp.openCount, 2);
+assert.equal(exp.totalKnownRisk, 650);
+assert.deepEqual(exp.openTrades.map((t) => t.trade_id), ["active-1", "active-2"]);
+
+// 2. Timezone-normalized sorting and post-loss sizing (no future-loss pairing)
+const tzTrades = [
+  {{ trade_id: "early-win", status: "CLOSED", opened_at: "2026-04-08T14:00:00Z", closed_at: "2026-04-09T15:00:00Z", gross_pnl: 100, max_risk: 300 }},
+  // Closes at 10:00-05:00 == 15:00Z (1 hour AFTER entry-at-14z!)
+  {{ trade_id: "later-loss", status: "CLOSED", opened_at: "2026-04-09T16:00:00Z", closed_at: "2026-04-10T10:00:00-05:00", gross_pnl: -200, max_risk: 350 }},
+  {{ trade_id: "entry-at-14z", status: "CLOSED", opened_at: "2026-04-10T14:00:00Z", closed_at: "2026-04-10T14:30:00Z", gross_pnl: 50, max_risk: 500 }},
+  // Date-only close on 2026-04-12 must not pair with same-day entry 2026-04-12T15:00:00Z
+  {{ trade_id: "date-only-loss", status: "CLOSED", opened_at: "2026-04-11", closed_at: "2026-04-12", gross_pnl: -120, max_risk: 200 }},
+  {{ trade_id: "same-day-entry", status: "OPEN", opened_at: "2026-04-12T15:00:00Z", closed_at: null, gross_pnl: null, max_risk: 700 }},
+  {{ trade_id: "next-day-entry", status: "OPEN", opened_at: "2026-04-13T14:00:00Z", closed_at: null, gross_pnl: null, max_risk: 800 }},
+];
+// Close order: early-win (Apr 9), entry-at-14z (14:30Z), later-loss (15:00Z), date-only-loss (Apr 12)
+const orderedIds = sortByCloseAsc(tzTrades.filter((t) => t.status === "CLOSED")).map((t) => t.trade_id);
+assert.deepEqual(orderedIds, ["early-win", "entry-at-14z", "later-loss", "date-only-loss"]);
+
+// entry-at-14z (500) pairs with early-win (+100), NOT later-loss (15:00Z)!
+// same-day-entry (700) on Apr 12 pairs with later-loss (-200 on Apr 10), NOT date-only-loss (Apr 12).
+// next-day-entry (800) on Apr 13 pairs with date-only-loss (-120 on Apr 12).
+const tzSizing = computePostLossSizing(
+  [tzTrades[2], tzTrades[4], tzTrades[5]],
+  tzTrades
+);
+assert.equal(tzSizing.referenceScope, "account");
+assert.equal(tzSizing.afterWin.n, 1);
+assert.equal(tzSizing.afterWin.avgRisk, 500);
+assert.equal(tzSizing.afterLoss.n, 2);
+assert.equal(tzSizing.afterLoss.avgRisk, 750);
+
+// 3. Roll-chain nonRolledLosses ("took-the-loss") & partial adjustment P/L coverage
+const rollFixture = [
+  {{ trade_id: "r1", status: "CLOSED", closed_at: "2026-04-05T15:00:00Z", gross_pnl: -100, is_rolled: true, roll_count: 2, adjustment_pnl: -30, adjustment_pnl_known_count: 1 }},
+  {{ trade_id: "nr-win", status: "CLOSED", closed_at: "2026-04-06T15:00:00Z", gross_pnl: 150, is_rolled: false, roll_count: 0, adjustment_pnl: null }},
+  {{ trade_id: "nr-loss", status: "CLOSED", closed_at: "2026-04-07T15:00:00Z", gross_pnl: -80, is_rolled: false, roll_count: 0, adjustment_pnl: null }},
+];
+const rc = computeRollChainComparison(rollFixture);
+assert.equal(rc.rolled.totalRollEvents, 2);
+assert.equal(rc.rolled.knownAdjustmentEventCount, 1);
+assert.equal(rc.rolled.avgPnlPerAdjustment, -30);
+assert.equal(rc.nonRolledLosses.count, 1);
+assert.equal(rc.nonRolledLosses.grossNet, -80);
+assert.equal(rc.nonRolledLosses.avgPnl, -80);
+
+// 4. Unrecovered drawdown duration measures through latest NLV snapshot / reporting date
+const ddTrades = [
+  {{ trade_id: "d1", status: "CLOSED", closed_at: "2026-03-05T15:00:00Z", gross_pnl: -250 }},
+];
+const ddSnaps = [
+  {{ snapshot_date: "2026-03-05", net_liquidating_value: 20000 }},
+  {{ snapshot_date: "2026-03-25", net_liquidating_value: 19800 }},
+];
+const ddRes = computeDrawdownAndNlvSeries(ddTrades, ddSnaps);
+assert.equal(ddRes.isRecovered, false);
+assert.equal(ddRes.reportingDate, "2026-03-25");
+assert.equal(ddRes.currentDdDays, 20);
+assert.equal(ddRes.longestDdDays, 20);
 
 console.log("OK");
 """

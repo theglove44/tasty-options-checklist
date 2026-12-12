@@ -82,6 +82,7 @@
       <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
       <button type="button" role="tab" data-tab="exits" aria-selected="false">Exits &amp; Returns</button>
       <button type="button" role="tab" data-tab="explore" aria-selected="false">Explore</button>
+      <button type="button" role="tab" data-tab="risk" aria-selected="false">Risk &amp; Account</button>
       <button type="button" role="tab" data-tab="journal" aria-selected="false">Journal</button>
       <button type="button" role="tab" data-tab="calendar" aria-selected="false">Calendar</button>
     </nav>
@@ -240,6 +241,83 @@
         </section>
 
         <section class="card pivot-detail-card" data-pivot-detail hidden></section>
+      </section>
+
+      <section data-panel="risk" hidden>
+        <div class="kpi-grid kpi-grid-4" data-risk-kpi-grid></div>
+
+        <section class="card section-gap">
+          <div class="card-head">
+            <div>
+              <h2>Rolling Expectancy &amp; Win Rate (Edge-Decay Monitor)</h2>
+              <small data-rolling-sub>Rolling gross expectancy and win rate across close order · click any point to open the Trade Detail Drawer</small>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><i class="dot dot-equity"></i>Rolling Gross Expectancy ($)</span>
+              <span class="legend-item"><i class="dot dot-early"></i>Rolling Win Rate (%)</span>
+            </div>
+          </div>
+          <div class="chart-wrap" data-rolling-chart></div>
+        </section>
+
+        <section class="card section-gap">
+          <div class="card-head">
+            <div>
+              <h2>Roll-Chain Anatomy</h2>
+              <small>Descriptive comparison of rolled vs non-rolled closed trades (sample counts shown; observational only, not causal)</small>
+            </div>
+          </div>
+          <div data-roll-comparison></div>
+          <div class="rolled-list-block" data-rolled-trades-list></div>
+        </section>
+
+        <div class="two-col-grid section-gap">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Behavioral Check: Post-Loss Sizing</h2>
+                <small>Defined max risk on the next trade opened after a loss vs after a win</small>
+              </div>
+            </div>
+            <div data-post-loss-sizing></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Behavioral Check: By Entry Hour (UTC)</h2>
+                <small data-entry-hour-sub>Gross P/L and win rate by opening fill / entry timestamp hour (UTC)</small>
+              </div>
+            </div>
+            <div data-entry-hour-breakdown></div>
+          </section>
+        </div>
+
+        <section class="card section-gap">
+          <div class="card-head">
+            <div>
+              <h2>Account NLV vs Cumulative Realised Gross P/L &amp; Drawdown Recovery</h2>
+              <small data-nlv-sub>Account NLV snapshots include cashflows, deposits, and withdrawals · realised equity reflects closed trades in active filters</small>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><i class="dot dot-equity"></i>Cumulative Gross P/L</span>
+              <span class="legend-item"><i class="dot dot-nlv"></i>Account NLV</span>
+            </div>
+          </div>
+          <div class="chart-wrap" data-nlv-chart></div>
+          <div class="dd-recovery-metrics" data-dd-recovery-metrics></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Open Exposure Concentration</h2>
+              <small data-exposure-sub>Active/open trades with known defined max risk · click any open trade row to open the Trade Detail Drawer</small>
+            </div>
+          </div>
+          <div class="three-col-grid" data-exposure-groups></div>
+          <div class="open-trades-block" data-open-trades-table></div>
+        </section>
       </section>
 
       <section data-panel="journal" hidden>
