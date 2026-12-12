@@ -77,6 +77,9 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` updates the persistent `index-0dte-dashboard.html` browser dashboard by default after syncing; use `--dashboard-output` to choose another path or `--no-dashboard` to skip the write.
 - Sync output warns that closed order import is best-effort and unknown exits stay `NULL`.
 - Open journal rows can show live P/L when matching live strategy and quotes are available.
+- Journal sync records available underlying spot and broker IV rank when it first tracks an open trade. Exit spot is recorded only when a closing fill is reconciled and a spot quote is available within five minutes after execution. Existing context values are preserved.
+- Monitor and the alert stream save the latest valid mark per open journal trade per New York date. The stream attempts a capture once a minute using quotes received in the last 90 seconds. The stored capture timestamp shows how close the observation was to the session end.
+- Marks use bid prices for longs and ask prices for shorts. Mark value is the signed dollar cashflow from closing the current legs, and unrealised P/L uses their broker-reported cost basis. Prior realised adjustments are separate. Spot and IV rank are nullable. The trade detail API exposes the marks and their minimum and maximum sampled unrealised P/L. Older journals without the marks table return an empty history.
 - Journal summaries include adjusted lifecycle count. Linked split-repair parent rows show current linked structure, current risk, live P/L when available, and unknown lifecycle P/L instead of plain closed-unknown text.
 - Single-leg long calls/puts are debit trades. Their max risk is debit paid times contract multiplier and live return is calculated against debit paid.
 - Short single options and unknown complex groups are stored for review when risk cannot be safely defined.

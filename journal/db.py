@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +14,7 @@ from .models import (
     NormalizedHistoryFill,
     RawAccountTransaction,
     TradeEvent,
+    TradeMark,
     NORMALIZED_HISTORY_FILL_COLUMNS,
     RAW_ACCOUNT_TRANSACTION_COLUMNS,
     TRADE_COLUMNS,
@@ -21,6 +23,25 @@ from .models import (
 
 
 DEFAULT_DB_PATH = Path("trades.sqlite3")
+
+
+TRADE_MARK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trade_marks (
+    trade_id TEXT NOT NULL,
+    mark_date TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    underlying_price REAL,
+    mark_value REAL NOT NULL,
+    unrealised_pnl REAL NOT NULL,
+    pnl_pct_of_max REAL,
+    dte_remaining INTEGER NOT NULL,
+    ivr REAL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (trade_id, mark_date)
+)
+"""
+
+MARKET_CONTEXT_COLUMNS = {"ivr_entry", "underlying_price_entry", "underlying_price_exit"}
 
 
 SCHEMA = """
@@ -300,6 +321,7 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
     with connect(path) as conn:
         conn.execute(SCHEMA)
         conn.execute(EVENT_SCHEMA)
+        conn.execute(TRADE_MARK_SCHEMA)
         conn.execute(RAW_ACCOUNT_TRANSACTION_SCHEMA)
         conn.execute(NORMALIZED_HISTORY_FILL_SCHEMA)
         conn.execute(ACCOUNT_BALANCE_SNAPSHOT_SCHEMA)
@@ -619,7 +641,11 @@ def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
             legacy_values["strategy"] = trade.strategy_type
         values = [data[column] if column in data else legacy_values[column] for column in insert_columns]
         placeholders = ", ".join("?" for _ in insert_columns)
-        updates = ", ".join(f"{column}=excluded.{column}" for column in TRADE_COLUMNS if column != "trade_id")
+        updates = ", ".join(
+            f"{column}=COALESCE(trades.{column}, excluded.{column})"
+            if column in MARKET_CONTEXT_COLUMNS else f"{column}=excluded.{column}"
+            for column in TRADE_COLUMNS if column != "trade_id"
+        )
         before = conn.total_changes
         conn.execute(
             f"""
@@ -630,6 +656,49 @@ def upsert_trade(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:
             values,
         )
         return conn.total_changes > before
+
+
+def upsert_trade_mark(mark: TradeMark, path: Path = DEFAULT_DB_PATH) -> None:
+    data = asdict(mark)
+    columns = ", ".join(data)
+    values = ", ".join(f":{column}" for column in data)
+    updates = ", ".join(
+        f"{column}=excluded.{column}" for column in data if column not in {"trade_id", "mark_date"}
+    )
+    with closing(connect(path)) as conn, conn:
+        conn.execute(
+            f"""
+            INSERT INTO trade_marks ({columns})
+            SELECT {values} WHERE EXISTS (
+                SELECT 1 FROM trades WHERE trade_id = :trade_id AND status IN ('OPEN', 'ADJUSTED', 'REVIEW')
+            )
+            ON CONFLICT(trade_id, mark_date) DO UPDATE SET {updates}
+            WHERE excluded.captured_at >= trade_marks.captured_at
+            """,
+            data,
+        )
+
+
+def read_trade_marks(conn: sqlite3.Connection, trade_id: str) -> list[TradeMark]:
+    return [
+        TradeMark(**dict(row))
+        for row in conn.execute("SELECT * FROM trade_marks WHERE trade_id = ? ORDER BY mark_date", (trade_id,))
+    ]
+
+
+def list_trade_marks(trade_id: str, path: Path = DEFAULT_DB_PATH) -> list[TradeMark]:
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_marks'").fetchone():
+            return []
+        return read_trade_marks(conn, trade_id)
+
+
+def trade_mark_excursion(marks: list[TradeMark]) -> dict[str, float | int | None]:
+    pnls = [mark.unrealised_pnl for mark in marks]
+    return {"mae": min(pnls, default=None), "mfe": max(pnls, default=None), "mark_count": len(pnls)}
 
 
 def insert_trade_if_absent(trade: JournalTrade, path: Path = DEFAULT_DB_PATH) -> bool:

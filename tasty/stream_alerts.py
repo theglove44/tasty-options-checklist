@@ -21,7 +21,7 @@ import signal
 import sys
 import time
 from contextlib import suppress
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -47,6 +47,7 @@ from tasty_checklist import (
     is_option_position,
     make_session,
     position_to_leg,
+    record_open_trade_marks,
     resolve_position_streamers,
     strategy_entry_credit,
     strategy_entry_debit,
@@ -304,17 +305,24 @@ class QuoteCache:
 
     def __init__(self) -> None:
         self._quotes: dict[str, QuotePoint] = {}
+        self._received_at: dict[str, float] = {}
         self._lock = asyncio.Lock()
 
     async def update(self, symbol: str, bid: float | None, ask: float | None, last: float | None) -> QuotePoint:
         qp = QuotePoint(symbol=symbol, bid=bid, ask=ask, last=last)
         async with self._lock:
             self._quotes[symbol] = qp
+            self._received_at[symbol] = time.monotonic()
         return qp
 
     async def snapshot(self) -> dict[str, QuotePoint]:
         async with self._lock:
             return dict(self._quotes)
+
+    async def fresh_snapshot(self, max_age: float) -> dict[str, QuotePoint]:
+        cutoff = time.monotonic() - max_age
+        async with self._lock:
+            return {symbol: quote for symbol, quote in self._quotes.items() if self._received_at[symbol] >= cutoff}
 
     async def get(self, symbol: str) -> QuotePoint | None:
         async with self._lock:
@@ -581,6 +589,7 @@ async def _evaluation_loop(
     close_time_str: str = DEFAULT_MARKET_CLOSE,
     tz_name: str = DEFAULT_MARKET_TZ,
     required_consecutive_ticks: int = DEFAULT_CONSECUTIVE_TICKS,
+    source_account: str | None = None,
 ) -> None:
     """Periodically evaluate strategies against latest quotes and fire alerts.
 
@@ -591,6 +600,8 @@ async def _evaluation_loop(
     alerts are not gated.
     """
     last_eval = 0.0
+    last_capture = -float("inf")
+    capture_task: asyncio.Task | None = None
     consecutive_counts: dict[tuple[str, str], int] = {}
 
     while not shutdown.is_set():
@@ -620,6 +631,14 @@ async def _evaluation_loop(
         quotes = await cache.snapshot()
         if not quotes:
             continue
+
+        if source_account and now_wall - last_capture >= 60 and (capture_task is None or capture_task.done()):
+            fresh_quotes = await cache.fresh_snapshot(max_age=90)
+            last_capture = now_wall
+            capture_task = asyncio.create_task(asyncio.to_thread(
+                record_open_trade_marks, strategies, fresh_quotes, source_account,
+                "alert-stream", datetime.now(timezone.utc),
+            ))
 
         rows = evaluate_strategies(strategies, quotes)
         candidates = evaluate_alerts(rows)
@@ -702,6 +721,7 @@ async def _stream_alerts(
             pass
 
     session = make_session(settings)
+    source_account = account_number or settings.account_number
 
     # Outer loop: runs forever until external shutdown.  Market-close
     # detection clears shutdown internally so we can gate on it in the
@@ -740,6 +760,11 @@ async def _stream_alerts(
                     )
                 continue
 
+            if not source_account:
+                with suppress(Exception):
+                    account = await asyncio.wait_for(get_account(session, settings, account_number), timeout=2.0)
+                    source_account = getattr(account, "account_number", None)
+
             # 2. Subscribe and stream.
             cache = QuoteCache()
             async with DXLinkStreamer(session) as streamer:
@@ -748,6 +773,12 @@ async def _stream_alerts(
                     len(streamer_symbols),
                 )
                 await streamer.subscribe(Quote, streamer_symbols, refresh_interval=0.5)
+                # Optional underlying quotes must not break option alerts.
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        streamer.subscribe(Quote, sorted({strategy.underlying for strategy in strategies})),
+                        timeout=2.0,
+                    )
 
                 initial_keys = _strategy_keys(strategies)
                 consumer = asyncio.create_task(
@@ -767,6 +798,7 @@ async def _stream_alerts(
                         close_time_str=close_time_str,
                         tz_name=tz_name,
                         required_consecutive_ticks=required_consecutive_ticks,
+                        source_account=source_account,
                     )
                 )
                 refresher = asyncio.create_task(
