@@ -1,4 +1,8 @@
-import { renderEquityChart } from "./charts.js";
+import {
+  renderCaptureScatterChart,
+  renderEquityChart,
+  renderHistogramChart,
+} from "./charts.js";
 import { createTradeDrawer } from "./drawer.js";
 import {
   escapeHtml,
@@ -16,7 +20,13 @@ import {
   ALLOWED_TABS,
   applyFilters,
   buildCalendarWeeks,
+  computeCapitalEfficiency,
+  computeCaptureHoldScatter,
   computeEquitySeries,
+  computeExitBreakdown,
+  computeFeeDragSummary,
+  computeProfitCaptureHistogram,
+  computeRMultipleHistogram,
   computeSummary,
   defaultFilters,
   discoverPeriods,
@@ -54,6 +64,17 @@ const els = {
   equityChart: document.querySelector("[data-equity-chart]"),
   strategyRank: document.querySelector("[data-strategy-rank]"),
   recentTrades: document.querySelector("[data-recent-trades]"),
+  exitsKpiGrid: document.querySelector("[data-exits-kpi-grid]"),
+  captureHist: document.querySelector("[data-capture-hist]"),
+  captureHistSub: document.querySelector("[data-capture-hist-sub]"),
+  exitBreakdown: document.querySelector("[data-exit-breakdown]"),
+  captureScatter: document.querySelector("[data-capture-scatter]"),
+  rmultHist: document.querySelector("[data-rmult-hist]"),
+  rmultHistSub: document.querySelector("[data-rmult-hist-sub]"),
+  capitalEfficiency: document.querySelector("[data-capital-efficiency]"),
+  feeDragCoverage: document.querySelector("[data-fee-drag-coverage]"),
+  feeDragMetrics: document.querySelector("[data-fee-drag-metrics]"),
+  feeFlippedBlock: document.querySelector("[data-fee-flipped-block]"),
   journalBody: document.querySelector("[data-journal-body]"),
   journalCaption: document.querySelector("[data-journal-caption]"),
   sortHeaders: [...document.querySelectorAll("th[data-sort]")],
@@ -276,6 +297,223 @@ function renderOverview(filtered) {
   }
 }
 
+function renderExitsAndReturns(filtered) {
+  const capHist = computeProfitCaptureHistogram(filtered);
+  const exitBreakdown = computeExitBreakdown(filtered);
+  const scatter = computeCaptureHoldScatter(filtered);
+  const rHist = computeRMultipleHistogram(filtered);
+  const capEff = computeCapitalEfficiency(filtered);
+  const feeDrag = computeFeeDragSummary(filtered);
+
+  const avgDaysText = capEff.avgHoldDays !== null ? `${capEff.avgHoldDays.toFixed(1)}d` : "—";
+  const rorText = rHist.avgRorPct !== null ? `${rHist.avgRorPct >= 0 ? "+" : ""}${rHist.avgRorPct.toFixed(1)}%` : "—";
+
+  els.exitsKpiGrid.innerHTML = `
+    <div class="kpi">
+      <span class="kpi-label">Avg Profit Capture</span>
+      <strong class="kpi-val ${pnlClass(capHist.avgCapture)}">${escapeHtml(formatPct(capHist.avgCapture))}</strong>
+      <span class="kpi-sub">Median ${escapeHtml(formatPct(capHist.medianCapture))} · ${capHist.sample}/${capHist.eligible} trades</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Avg R-Multiple / RoR</span>
+      <strong class="kpi-val ${pnlClass(rHist.avgR)}">${escapeHtml(formatR(rHist.avgR))}</strong>
+      <span class="kpi-sub">Avg RoR ${escapeHtml(rorText)} · ${rHist.sample}/${rHist.eligible} w/ risk</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Gross P/L per Day Held</span>
+      <strong class="kpi-val ${pnlClass(capEff.avgPnlPerDay)}">${escapeHtml(formatMoney(capEff.avgPnlPerDay))}</strong>
+      <span class="kpi-sub">Weighted ${escapeHtml(formatMoney(capEff.weightedPnlPerDay))}/d · Avg hold ${escapeHtml(avgDaysText)}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Verified Fee Drag</span>
+      <strong class="kpi-val ${feeDrag.feeDragPctOfGrossProfit !== null ? "warn" : ""}">${escapeHtml(formatPct(feeDrag.feeDragPctOfGrossProfit))}</strong>
+      <span class="kpi-sub">${escapeHtml(formatDollars(feeDrag.totalFees))} fees · ${feeDrag.verifiedCount}/${feeDrag.eligibleCount} verified</span>
+    </div>
+  `;
+
+  els.captureHistSub.textContent = capHist.sample
+    ? `Sample: ${capHist.sample}/${capHist.eligible} closed trades · Avg ${formatPct(capHist.avgCapture)} · Median ${formatPct(capHist.medianCapture)}`
+    : "% of opening credit or max profit captured at close";
+  renderHistogramChart(els.captureHist, {
+    buckets: capHist.buckets,
+    sample: capHist.sample,
+    emptyMessage: "No closed trades with profit-capture data match the active filters.",
+    ariaLabel: "Profit capture distribution histogram",
+  });
+
+  if (!exitBreakdown.totalRealised) {
+    els.exitBreakdown.innerHTML = '<div class="empty-state">No closed trades with known P/L match the active filters.</div>';
+  } else {
+    els.exitBreakdown.innerHTML = `
+      <table class="compact-table">
+        <thead>
+          <tr>
+            <th>Outcome</th>
+            <th class="num">Trades</th>
+            <th class="num">Gross P/L</th>
+            <th class="num">Avg Hold</th>
+            <th class="num">Avg Capture</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${exitBreakdown.rows
+            .map(
+              (r) => `
+                <tr>
+                  <td><span class="outcome-dot dot-${escapeHtml(r.key)}"></span><strong>${escapeHtml(r.label)}</strong></td>
+                  <td class="num">${r.count} <small>(${escapeHtml(formatPct(r.share, 0))})</small></td>
+                  <td class="num ${pnlClass(r.grossNet)}"><strong>${escapeHtml(formatMoney(r.grossNet))}</strong></td>
+                  <td class="num">${r.avgHoldDays !== null ? `${r.avgHoldDays.toFixed(1)}d` : "—"}</td>
+                  <td class="num ${pnlClass(r.avgCapture)}">${escapeHtml(formatPct(r.avgCapture))}</td>
+                </tr>
+              `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  renderCaptureScatterChart(els.captureScatter, scatter, { onSelectTrade: (id) => drawer.open(id) });
+
+  els.rmultHistSub.textContent = rHist.sample
+    ? `Sample: ${rHist.sample}/${rHist.eligible} closed trades · Avg ${formatR(rHist.avgR)} (${rorText} RoR) · Median ${formatR(rHist.medianR)}`
+    : "Gross P/L divided by defined max risk (1R = 100% RoR)";
+  renderHistogramChart(els.rmultHist, {
+    buckets: rHist.buckets,
+    sample: rHist.sample,
+    emptyMessage: "No closed trades with defined max risk match the active filters.",
+    ariaLabel: "R-multiple and return on risk distribution histogram",
+  });
+
+  if (!capEff.byStrategy.length) {
+    els.capitalEfficiency.innerHTML = '<div class="empty-state">No closed trades with hold-day data match the active filters.</div>';
+  } else {
+    els.capitalEfficiency.innerHTML = `
+      <table class="compact-table clickable-rows">
+        <thead>
+          <tr>
+            <th>Strategy</th>
+            <th class="num">Trades</th>
+            <th class="num">Avg Hold</th>
+            <th class="num">Avg P/L / Day</th>
+            <th class="num">Gross P/L</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${capEff.byStrategy
+            .map((s) => {
+              const active = state.filters.strategy === s.key ? "active" : "";
+              return `
+                <tr class="${active}" data-toggle-strategy="${escapeHtml(s.key)}" tabindex="0">
+                  <td><strong>${escapeHtml(strategyLabel(s.key))}</strong></td>
+                  <td class="num">${s.n}</td>
+                  <td class="num">${s.avgHoldDays.toFixed(1)}d</td>
+                  <td class="num ${pnlClass(s.avgPnlPerDay)}"><strong>${escapeHtml(formatMoney(s.avgPnlPerDay))}/d</strong></td>
+                  <td class="num ${pnlClass(s.grossNet)}">${escapeHtml(formatMoney(s.grossNet))}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+    els.capitalEfficiency.querySelectorAll("[data-toggle-strategy]").forEach((row) => {
+      const toggle = () => {
+        const next = row.dataset.toggleStrategy;
+        state.filters.strategy = state.filters.strategy === next ? "" : next;
+        renderAll(true);
+      };
+      row.addEventListener("click", toggle);
+      row.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          toggle();
+        }
+      });
+    });
+  }
+
+  const covTier = feeDrag.coverageRatio === null
+    ? ""
+    : feeDrag.coverageRatio >= 0.9
+      ? "good"
+      : feeDrag.coverageRatio >= 0.5
+        ? "partial"
+        : "low";
+  const covPct = feeDrag.coverageRatio !== null ? `${Math.round(feeDrag.coverageRatio * 100)}%` : "—";
+  els.feeDragCoverage.innerHTML = `
+    <span class="cov-pill ${covTier}"><i class="cov-dot"></i>Verified Match Coverage: <strong>${feeDrag.verifiedCount}/${feeDrag.eligibleCount}</strong> (${covPct})</span>
+    ${feeDrag.incompleteCount ? `<span class="cov-pill partial"><i class="cov-dot"></i>Incomplete Fees: <strong>${feeDrag.incompleteCount}</strong></span>` : ""}
+    ${feeDrag.unmatchedCount ? `<span class="cov-pill"><i class="cov-dot"></i>Unmatched: <strong>${feeDrag.unmatchedCount}</strong></span>` : ""}
+  `;
+
+  if (!feeDrag.verifiedCount) {
+    els.feeDragMetrics.innerHTML = '<div class="empty-state">No fee-verified closed trades match the active filters. After-cost metrics require verified opening and closing fills.</div>';
+    els.feeFlippedBlock.innerHTML = "";
+    return;
+  }
+
+  els.feeDragMetrics.innerHTML = `
+    <div class="drawer-metric">
+      <span>Verified Gross P/L</span>
+      <strong class="${pnlClass(feeDrag.verifiedGrossNet)}">${escapeHtml(formatMoney(feeDrag.verifiedGrossNet))}</strong>
+    </div>
+    <div class="drawer-metric">
+      <span>Total Verified Fees</span>
+      <strong class="loss">-${escapeHtml(formatDollars(feeDrag.totalFees))}</strong>
+    </div>
+    <div class="drawer-metric">
+      <span>Verified After-Cost P/L</span>
+      <strong class="${pnlClass(feeDrag.verifiedAfterCostNet)}">${escapeHtml(formatMoney(feeDrag.verifiedAfterCostNet))}</strong>
+    </div>
+    <div class="drawer-metric">
+      <span>Fees per Contract</span>
+      <strong>${escapeHtml(formatDollars(feeDrag.feesPerContract))}</strong>
+      <small>${feeDrag.totalContracts} contract${feeDrag.totalContracts === 1 ? "" : "s"}</small>
+    </div>
+    <div class="drawer-metric">
+      <span>Fee Drag (% Gross Profit)</span>
+      <strong class="warn">${escapeHtml(formatPct(feeDrag.feeDragPctOfGrossProfit))}</strong>
+      <small>On ${escapeHtml(formatDollars(feeDrag.verifiedGrossWins))} gross winners</small>
+    </div>
+    <div class="drawer-metric">
+      <span>Winners Flipped to Losers</span>
+      <strong class="${feeDrag.flippedTrades.length ? "loss" : "profit"}">${feeDrag.flippedTrades.length}</strong>
+      <small>Gross &gt; $0 → After-cost &lt; $0</small>
+    </div>
+  `;
+
+  if (!feeDrag.flippedTrades.length) {
+    els.feeFlippedBlock.innerHTML = `<p class="fee-flipped-none">No verified gross winners were flipped to after-cost losers in the current filter scope.</p>`;
+  } else {
+    els.feeFlippedBlock.innerHTML = `
+      <h3 class="sub-head">Gross Winners Flipped to After-Cost Losers (${feeDrag.flippedTrades.length})</h3>
+      <div class="recent-list">
+        ${feeDrag.flippedTrades
+          .map(
+            (t) => `
+              <button type="button" class="recent-row" data-open-trade="${escapeHtml(t.trade_id)}">
+                <div class="recent-meta">
+                  <strong>${escapeHtml(t.symbol)} · ${escapeHtml(strategyLabel(t.strategy_type))}</strong>
+                  <small>Closed ${escapeHtml(formatShortDate(t.closed_at))} · Fees ${escapeHtml(formatDollars(t.fees_total))}</small>
+                </div>
+                <div class="recent-pnl">
+                  <strong class="loss">${escapeHtml(formatMoney(t.after_cost_pnl))} net</strong>
+                  <small>from <span class="profit">${escapeHtml(formatMoney(t.gross_pnl))}</span> gross</small>
+                </div>
+              </button>
+            `
+          )
+          .join("")}
+      </div>
+    `;
+    els.feeFlippedBlock.querySelectorAll("[data-open-trade]").forEach((btn) => {
+      btn.addEventListener("click", () => drawer.open(btn.dataset.openTrade));
+    });
+  }
+}
+
 function sortValue(trade, key) {
   if (key === "fees_total") return trade.fees ? Number(trade.fees.total) : null;
   return trade[key];
@@ -417,6 +655,7 @@ function renderAll(updateUrl = false) {
   renderCoverage(filtered);
   renderActiveChips();
   renderOverview(filtered);
+  renderExitsAndReturns(filtered);
   renderJournal(filtered);
   renderCalendar(filtered);
   selectTab(state.filters.tab, updateUrl);

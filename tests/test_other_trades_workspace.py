@@ -58,6 +58,8 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert server.upload_token in body
             assert DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER not in body
             assert '/workspace/assets/js/app.js' in body
+            assert 'data-tab="exits"' in body
+            assert 'data-panel="exits"' in body
 
         with urllib.request.urlopen(f"{base_url}/legacy") as resp:
             assert resp.status == 200
@@ -182,6 +184,142 @@ assert.equal(groups[1].key, "iron-condor");
 const weeks = buildCalendarWeeks(trades, 2026, 5);
 const totalTrades = weeks.reduce((acc, w) => acc + w.weekTrades, 0);
 assert.equal(totalTrades, 2);
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_exits_and_returns_analytics():
+    state_url = (WORKSPACE_DIR / "js" / "state.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  ALLOWED_TABS,
+  classifyExitOutcome,
+  computeCapitalEfficiency,
+  computeCaptureHoldScatter,
+  computeExitBreakdown,
+  computeFeeDragSummary,
+  computeProfitCaptureHistogram,
+  computeRMultipleHistogram,
+  readFiltersFromUrl,
+  tradeProfitCapture,
+}} from {json.dumps(state_url)};
+
+assert.equal(ALLOWED_TABS.has("exits"), true);
+const parsed = readFiltersFromUrl("?tab=exits&strategy=iron-condor");
+assert.equal(parsed.tab, "exits");
+assert.equal(parsed.strategy, "iron-condor");
+
+const trades = [
+  {{
+    trade_id: "early-win", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-05-01T14:00:00Z", closed_at: "2026-05-11T15:00:00Z",
+    quantity: 2, dte_at_entry: 30, dte_at_close: 20, hold_days: 10,
+    gross_pnl: 150, pnl_per_day: 15, premium_capture: 0.5, pnl_pct_of_max: 0.5,
+    max_risk: 300, r_multiple: 0.5, return_on_risk_pct: 50,
+    fees: {{ total: 5.0 }}, fee_match_status: "verified", after_cost_pnl: 145.0,
+  }},
+  {{
+    trade_id: "expiry-win", symbol: "QQQ", strategy_type: "iron-condor", status: "EXPIRED",
+    opened_at: "2026-05-01T14:00:00Z", closed_at: "2026-05-21T20:00:00Z",
+    quantity: 1, dte_at_entry: 20, dte_at_close: 0, hold_days: 20,
+    gross_pnl: 200, pnl_per_day: 10, premium_capture: 1.0, pnl_pct_of_max: 1.0,
+    max_risk: 400, r_multiple: 0.5, return_on_risk_pct: 50,
+    fees: null, fee_match_status: "unmatched", after_cost_pnl: null,
+  }},
+  {{
+    trade_id: "fee-flipped", symbol: "IWM", strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-05-10T14:00:00Z", closed_at: "2026-05-12T15:00:00Z",
+    quantity: 1, dte_at_entry: 14, dte_at_close: 12, hold_days: 2,
+    gross_pnl: 2.0, pnl_per_day: 1.0, premium_capture: null, pnl_pct_of_max: 0.04,
+    max_risk: 100, r_multiple: 0.02, return_on_risk_pct: 2,
+    fees: {{ total: 3.5 }}, fee_match_status: "verified", after_cost_pnl: -1.5,
+  }},
+  {{
+    trade_id: "loss-trade", symbol: "AAPL", strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2026-05-02T14:00:00Z", closed_at: "2026-05-06T15:00:00Z",
+    quantity: 1, dte_at_entry: 25, dte_at_close: 21, hold_days: 4,
+    gross_pnl: -120, pnl_per_day: -30, premium_capture: -0.6, pnl_pct_of_max: -0.6,
+    max_risk: 200, r_multiple: -0.6, return_on_risk_pct: -60,
+    fees: {{ total: 4.0 }}, fee_match_status: "verified", after_cost_pnl: -124.0,
+  }},
+  {{
+    trade_id: "open-trade", symbol: "MSFT", strategy_type: "put-credit-spread", status: "OPEN",
+    opened_at: "2026-05-22T14:00:00Z", closed_at: null,
+    quantity: 1, dte_at_entry: 30, dte_at_close: null, hold_days: null,
+    gross_pnl: null, pnl_per_day: null, premium_capture: null, pnl_pct_of_max: null,
+    max_risk: 300, r_multiple: null, return_on_risk_pct: null,
+    fees: null, fee_match_status: "unmatched", after_cost_pnl: null,
+  }},
+];
+
+assert.equal(tradeProfitCapture(trades[0]), 0.5);
+assert.equal(tradeProfitCapture(trades[2]), 0.04);
+assert.equal(tradeProfitCapture(trades[4]), null);
+
+assert.equal(classifyExitOutcome(trades[0]), "early");
+assert.equal(classifyExitOutcome(trades[1]), "expiry");
+assert.equal(classifyExitOutcome(trades[3]), "loss");
+assert.equal(classifyExitOutcome(trades[4]), null);
+
+const breakdown = computeExitBreakdown(trades);
+assert.equal(breakdown.totalRealised, 4);
+const early = breakdown.rows.find((r) => r.key === "early");
+const expiry = breakdown.rows.find((r) => r.key === "expiry");
+const loss = breakdown.rows.find((r) => r.key === "loss");
+assert.equal(early.count, 2);
+assert.equal(early.grossNet, 152);
+assert.equal(early.avgHoldDays, 6);
+assert.equal(expiry.count, 1);
+assert.equal(expiry.grossNet, 200);
+assert.equal(loss.count, 1);
+assert.equal(loss.grossNet, -120);
+
+const capHist = computeProfitCaptureHistogram(trades);
+assert.equal(capHist.sample, 4);
+assert.equal(capHist.eligible, 4);
+assert.equal(capHist.buckets.find((b) => b.key === "neg").count, 1);
+assert.equal(capHist.buckets.find((b) => b.key === "0-25").count, 1);
+assert.equal(capHist.buckets.find((b) => b.key === "50-75").count, 1);
+assert.equal(capHist.buckets.find((b) => b.key === "100+").count, 1);
+
+const scatter = computeCaptureHoldScatter(trades);
+assert.equal(scatter.length, 4);
+assert.equal(scatter[0].trade_id, "fee-flipped");
+assert.equal(scatter[3].trade_id, "expiry-win");
+
+const rHist = computeRMultipleHistogram(trades);
+assert.equal(rHist.sample, 4);
+assert.equal(rHist.buckets.find((b) => b.key === "-1to-0.5").count, 1);
+assert.equal(rHist.buckets.find((b) => b.key === "0to0.25").count, 1);
+assert.equal(rHist.buckets.find((b) => b.key === "0.5to1").count, 2);
+
+const eff = computeCapitalEfficiency(trades);
+assert.equal(eff.sample, 4);
+assert.equal(eff.byStrategy[0].key, "put-credit-spread");
+assert.equal(eff.byStrategy[0].avgPnlPerDay, 8);
+assert.equal(eff.byStrategy[1].key, "iron-condor");
+assert.equal(eff.byStrategy[1].avgPnlPerDay, -10);
+
+const feeDrag = computeFeeDragSummary(trades);
+assert.equal(feeDrag.verifiedCount, 3);
+assert.equal(feeDrag.eligibleCount, 4);
+assert.equal(feeDrag.unmatchedCount, 1);
+assert.equal(feeDrag.totalFees, 12.5);
+assert.equal(feeDrag.totalContracts, 4);
+assert.equal(feeDrag.feesPerContract, 3.125);
+assert.equal(feeDrag.verifiedGrossNet, 32);
+assert.equal(feeDrag.verifiedAfterCostNet, 19.5);
+assert.equal(feeDrag.flippedTrades.length, 1);
+assert.equal(feeDrag.flippedTrades[0].trade_id, "fee-flipped");
 console.log("OK");
 """
     result = subprocess.run(
