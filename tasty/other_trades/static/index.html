@@ -83,6 +83,8 @@
       <button type="button" role="tab" data-tab="exits" aria-selected="false">Exits &amp; Returns</button>
       <button type="button" role="tab" data-tab="explore" aria-selected="false">Explore</button>
       <button type="button" role="tab" data-tab="risk" aria-selected="false">Risk &amp; Account</button>
+      <button type="button" role="tab" data-tab="simulate" aria-selected="false">Simulate</button>
+      <button type="button" role="tab" data-tab="reports" aria-selected="false">Reports</button>
       <button type="button" role="tab" data-tab="journal" aria-selected="false">Journal</button>
       <button type="button" role="tab" data-tab="calendar" aria-selected="false">Calendar</button>
     </nav>
@@ -320,6 +322,96 @@
         </section>
       </section>
 
+      <section data-panel="simulate" hidden>
+        <section class="card section-gap">
+          <div class="card-head sim-head">
+            <div>
+              <h2>Historical Rule Simulator</h2>
+              <small>Test "what if I had skipped trades matching…" on actual closed trades in the active global filter scope</small>
+            </div>
+            <div class="sim-builder" data-sim-builder>
+              <label class="filter-field">
+                <span>Exclude where</span>
+                <select data-sim-dim></select>
+              </label>
+              <label class="filter-field sim-val-field">
+                <span>Matches</span>
+                <select data-sim-val></select>
+              </label>
+              <button type="button" class="btn-primary btn-sm" data-sim-add>Add exclusion rule</button>
+              <button type="button" class="btn-clear" data-sim-clear hidden>Clear rules</button>
+            </div>
+          </div>
+          <div class="sim-rules-bar" data-sim-rules></div>
+        </section>
+
+        <div class="sim-kpi-grid section-gap" data-sim-kpis></div>
+
+        <section class="card section-gap">
+          <div class="card-head">
+            <div>
+              <h2>Actual vs Simulated Cumulative Gross P/L</h2>
+              <small data-sim-chart-sub>Dashed slate = actual closed trades · solid green = simulated after active exclusion rules · click any point to inspect trade</small>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><i class="dot dot-sim-actual"></i>Actual</span>
+              <span class="legend-item"><i class="dot dot-early"></i>Simulated</span>
+              <span class="legend-item"><i class="dot dot-sim-excluded"></i>Excluded trade</span>
+            </div>
+          </div>
+          <div class="chart-wrap" data-sim-chart></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-sim-excluded-title>Excluded Trades</h2>
+              <small>Click any excluded trade row to inspect legs, fills, fees, and marks in the Trade Detail Drawer</small>
+            </div>
+          </div>
+          <div data-sim-excluded-list></div>
+        </section>
+      </section>
+
+      <section data-panel="reports" hidden>
+        <section class="card section-gap">
+          <div class="card-head reports-head">
+            <div>
+              <h2>Close-Month Summary Grid</h2>
+              <small data-close-month-sub>Monthly realised Gross P/L, YTD cumulative total, and opened/closed counts · click any month to open Calendar</small>
+            </div>
+            <div class="reports-actions">
+              <label class="filter-field">
+                <span>Year</span>
+                <select data-close-month-year></select>
+              </label>
+              <button type="button" class="btn-primary" data-build-report>Build Report</button>
+            </div>
+          </div>
+          <div class="close-month-grid" data-close-month-grid></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head reports-head">
+            <div>
+              <h2>Year-over-Year Comparison &amp; P&amp;L Bridge</h2>
+              <small data-yoy-sub>Exact algebraic decomposition of Net P/L change into Volume, Win Rate, Avg Win, and Avg Loss effects</small>
+            </div>
+            <div class="reports-actions" data-yoy-controls>
+              <label class="filter-field">
+                <span>Baseline Year</span>
+                <select data-yoy-base></select>
+              </label>
+              <label class="filter-field">
+                <span>Compare Year</span>
+                <select data-yoy-curr></select>
+              </label>
+            </div>
+          </div>
+          <div data-yoy-body></div>
+        </section>
+      </section>
+
       <section data-panel="journal" hidden>
         <div class="card table-card">
           <div class="card-head">
@@ -382,6 +474,24 @@
     </div>
     <div class="drawer-body" data-drawer-body></div>
   </aside>
+
+  <div class="modal-backdrop" data-report-backdrop hidden></div>
+  <section class="report-modal" data-report-modal hidden role="dialog" aria-modal="true" aria-labelledby="report-modal-title">
+    <div class="report-modal-head">
+      <div>
+        <h2 id="report-modal-title" data-report-title>Performance Report</h2>
+        <small data-report-meta></small>
+      </div>
+      <div class="report-modal-actions">
+        <button type="button" class="btn-nav" data-report-download-html>Download HTML</button>
+        <button type="button" class="btn-nav" data-report-download-md>Download Markdown</button>
+        <button type="button" class="btn-primary btn-sm" data-report-print>Print / Save PDF</button>
+        <button type="button" class="drawer-close" data-report-close aria-label="Close report preview">✕</button>
+      </div>
+    </div>
+    <div class="report-modal-note" data-report-note hidden></div>
+    <iframe class="report-frame" data-report-frame sandbox="allow-modals allow-same-origin" title="Performance report preview"></iframe>
+  </section>
 
   <script type="module" src="/workspace/assets/js/app.js"></script>
 </body>

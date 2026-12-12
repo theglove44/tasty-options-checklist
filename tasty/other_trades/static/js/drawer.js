@@ -72,6 +72,56 @@ export function createTradeDrawer({ token }) {
     const vixHold = detail.hold_vix_observations > 0
       ? `${Number(detail.hold_vix_low).toFixed(2)} – ${Number(detail.hold_vix_high).toFixed(2)} (${detail.hold_vix_observations} trading days)`
       : "Unavailable";
+    const ivrEntry = detail.ivr_entry !== null && detail.ivr_entry !== undefined && Number.isFinite(Number(detail.ivr_entry))
+      ? `${Number(detail.ivr_entry).toFixed(1)}%`
+      : "—";
+    const hasEntrySpot = detail.underlying_price_entry !== null && detail.underlying_price_entry !== undefined && Number.isFinite(Number(detail.underlying_price_entry));
+    const hasExitSpot = detail.underlying_price_exit !== null && detail.underlying_price_exit !== undefined && Number.isFinite(Number(detail.underlying_price_exit));
+    let underlyingMoveText = "—";
+    if (hasEntrySpot && hasExitSpot) {
+      const entryPx = Number(detail.underlying_price_entry);
+      const exitPx = Number(detail.underlying_price_exit);
+      const pctMove = entryPx > 0 ? ((exitPx - entryPx) / entryPx) * 100 : null;
+      const pctSuffix = pctMove !== null ? ` (${pctMove >= 0 ? "+" : ""}${pctMove.toFixed(1)}%)` : "";
+      underlyingMoveText = `${formatDollars(entryPx)} → ${formatDollars(exitPx)}${pctSuffix}`;
+    } else if (hasEntrySpot) {
+      underlyingMoveText = `${formatDollars(detail.underlying_price_entry)} → —`;
+    } else if (hasExitSpot) {
+      underlyingMoveText = `— → ${formatDollars(detail.underlying_price_exit)}`;
+    }
+
+    const marks = Array.isArray(detail.marks) ? detail.marks : [];
+    const excursion = detail.excursion || { mae: null, mfe: null, mark_count: marks.length };
+    const rawMarkCount = excursion.mark_count ?? marks.length;
+    const markCount = Number.isFinite(Number(rawMarkCount)) ? Number(rawMarkCount) : marks.length;
+    const marksHtml = marks.length
+      ? `<table class="drawer-table">
+           <thead>
+             <tr>
+               <th>Date</th>
+               <th class="num">Spot</th>
+               <th class="num">Mark Val</th>
+               <th class="num">Unrealised P/L</th>
+               <th class="num">% Max</th>
+               <th class="num">DTE</th>
+               <th class="num">IVR</th>
+               <th>Source</th>
+             </tr>
+           </thead>
+           <tbody>${marks.map((m) => `
+             <tr>
+               <td>${escapeHtml(m.mark_date || "—")}</td>
+               <td class="num">${m.underlying_price !== null && m.underlying_price !== undefined ? escapeHtml(formatDollars(m.underlying_price)) : "—"}</td>
+               <td class="num">${m.mark_value !== null && m.mark_value !== undefined ? escapeHtml(formatDollars(m.mark_value)) : "—"}</td>
+               <td class="num ${pnlClass(m.unrealised_pnl)}"><strong>${escapeHtml(formatMoney(m.unrealised_pnl))}</strong></td>
+               <td class="num ${pnlClass(m.pnl_pct_of_max)}">${escapeHtml(formatPct(m.pnl_pct_of_max))}</td>
+               <td class="num">${m.dte_remaining !== null && m.dte_remaining !== undefined ? escapeHtml(String(m.dte_remaining)) : "—"}</td>
+               <td class="num">${m.ivr !== null && m.ivr !== undefined ? `${Number(m.ivr).toFixed(1)}%` : "—"}</td>
+               <td>${escapeHtml(m.source || "—")}</td>
+             </tr>`).join("")}
+           </tbody>
+         </table>`
+      : `<small>No daily marks recorded yet.</small>`;
 
     const legs = detail.legs || [];
     const legsHtml = legs.length
@@ -170,12 +220,33 @@ export function createTradeDrawer({ token }) {
         </div>
       </section>
 
-      <section class="drawer-section">
-        <h3>Market VIX Context</h3>
+      <section class="drawer-section" data-drawer-market-context>
+        <h3>Market Context</h3>
         <div class="drawer-kv">
           <div><span>Prior-Close Entry VIX</span><strong>${escapeHtml(vixEntry)}</strong></div>
           <div><span>Hold-Period VIX Range</span><strong>${escapeHtml(vixHold)}</strong></div>
+          <div><span>Entry IVR</span><strong>${escapeHtml(ivrEntry)}</strong></div>
+          <div><span>Underlying Entry / Exit</span><strong>${escapeHtml(underlyingMoveText)}</strong></div>
         </div>
+      </section>
+
+      <section class="drawer-section" data-drawer-marks>
+        <h3>Daily Marks &amp; Excursion (${markCount})</h3>
+        <div class="drawer-metrics" style="margin-bottom:8px">
+          <div class="drawer-metric">
+            <span>MAE (Worst Unrealised)</span>
+            <strong class="${pnlClass(excursion.mae)}">${escapeHtml(formatMoney(excursion.mae))}</strong>
+          </div>
+          <div class="drawer-metric">
+            <span>MFE (Best Unrealised)</span>
+            <strong class="${pnlClass(excursion.mfe)}">${escapeHtml(formatMoney(excursion.mfe))}</strong>
+          </div>
+          <div class="drawer-metric">
+            <span>Marks Recorded</span>
+            <strong>${markCount}</strong>
+          </div>
+        </div>
+        ${marksHtml}
       </section>
 
       <section class="drawer-section">

@@ -4,6 +4,7 @@ import {
   renderHistogramChart,
   renderNlvVsPnlChart,
   renderRollingExpectancyChart,
+  renderSimulatedEquityChart,
 } from "./charts.js";
 import { createTradeDrawer } from "./drawer.js";
 import {
@@ -38,6 +39,20 @@ import {
   computeRollChainComparison,
   computeRollingExpectancy,
 } from "./risk.js";
+import {
+  buildPerformanceReportQuery,
+  computeCloseMonthGrid,
+  computeYearSummary,
+  computeYoyBridge,
+  discoverClosedYears,
+  discoverTradeYears,
+} from "./reports.js";
+import {
+  discoverRuleOptions,
+  ruleLabel,
+  simulateExclusionRules,
+  SIMULATOR_DIMENSIONS,
+} from "./simulator.js";
 import {
   ALLOWED_TABS,
   applyFilters,
@@ -74,6 +89,17 @@ const state = {
     colDim: "dte",
     metric: "expectancy",
     selectedCell: null,
+  },
+  simulate: {
+    dim: "strategy",
+    rules: [],
+    nextRuleId: 1,
+  },
+  reports: {
+    closeMonthYear: null,
+    yoyBase: null,
+    yoyCurr: null,
+    currentReport: null,
   },
 };
 
@@ -125,6 +151,35 @@ const els = {
   exposureSub: document.querySelector("[data-exposure-sub]"),
   exposureGroups: document.querySelector("[data-exposure-groups]"),
   openTradesTable: document.querySelector("[data-open-trades-table]"),
+  simDim: document.querySelector("[data-sim-dim]"),
+  simVal: document.querySelector("[data-sim-val]"),
+  simAdd: document.querySelector("[data-sim-add]"),
+  simClear: document.querySelector("[data-sim-clear]"),
+  simRules: document.querySelector("[data-sim-rules]"),
+  simKpis: document.querySelector("[data-sim-kpis]"),
+  simChartSub: document.querySelector("[data-sim-chart-sub]"),
+  simChart: document.querySelector("[data-sim-chart]"),
+  simExcludedTitle: document.querySelector("[data-sim-excluded-title]"),
+  simExcludedList: document.querySelector("[data-sim-excluded-list]"),
+  closeMonthYear: document.querySelector("[data-close-month-year]"),
+  closeMonthSub: document.querySelector("[data-close-month-sub]"),
+  closeMonthGrid: document.querySelector("[data-close-month-grid]"),
+  yoyControls: document.querySelector("[data-yoy-controls]"),
+  yoyBase: document.querySelector("[data-yoy-base]"),
+  yoyCurr: document.querySelector("[data-yoy-curr]"),
+  yoySub: document.querySelector("[data-yoy-sub]"),
+  yoyBody: document.querySelector("[data-yoy-body]"),
+  buildReportBtn: document.querySelector("[data-build-report]"),
+  reportBackdrop: document.querySelector("[data-report-backdrop]"),
+  reportModal: document.querySelector("[data-report-modal]"),
+  reportTitle: document.querySelector("[data-report-title]"),
+  reportMeta: document.querySelector("[data-report-meta]"),
+  reportNote: document.querySelector("[data-report-note]"),
+  reportFrame: document.querySelector("[data-report-frame]"),
+  reportDownloadHtml: document.querySelector("[data-report-download-html]"),
+  reportDownloadMd: document.querySelector("[data-report-download-md]"),
+  reportPrint: document.querySelector("[data-report-print]"),
+  reportClose: document.querySelector("[data-report-close]"),
   journalBody: document.querySelector("[data-journal-body]"),
   journalCaption: document.querySelector("[data-journal-caption]"),
   sortHeaders: [...document.querySelectorAll("th[data-sort]")],
@@ -1228,6 +1283,466 @@ function renderRiskAndAccount(filtered) {
   });
 }
 
+function populateSimulatorDims() {
+  els.simDim.innerHTML = SIMULATOR_DIMENSIONS.map(
+    (d) => `<option value="${escapeHtml(d.key)}">${escapeHtml(d.label)}</option>`
+  ).join("");
+  els.simDim.value = state.simulate.dim;
+}
+
+function populateSimulatorValues(filtered) {
+  const options = discoverRuleOptions(filtered, state.simulate.dim);
+  const prevVal = els.simVal.value;
+  if (!options.length) {
+    els.simVal.innerHTML = '<option value="">No values in scope</option>';
+    els.simVal.disabled = true;
+    els.simAdd.disabled = true;
+    return;
+  }
+  els.simVal.disabled = false;
+  els.simAdd.disabled = false;
+  els.simVal.innerHTML = options
+    .map(
+      (opt) =>
+        `<option value="${escapeHtml(opt.key)}" data-label="${escapeHtml(opt.label)}">${escapeHtml(opt.label)} (${opt.count})</option>`
+    )
+    .join("");
+  if (options.some((o) => o.key === prevVal)) {
+    els.simVal.value = prevVal;
+  }
+}
+
+function formatDeltaPts(diffRatio) {
+  if (diffRatio === null || diffRatio === undefined || Number.isNaN(diffRatio)) return "—";
+  const pts = diffRatio * 100;
+  return `${pts >= 0 ? "+" : ""}${pts.toFixed(1)} pts`;
+}
+
+function formatDeltaPf(diff) {
+  if (diff === null || diff === undefined || Number.isNaN(diff)) return "—";
+  return `${diff >= 0 ? "+" : ""}${diff.toFixed(2)}`;
+}
+
+function renderSimulator(filtered) {
+  populateSimulatorValues(filtered);
+  const sim = simulateExclusionRules(filtered, state.simulate.rules);
+  const actual = sim.actualSummary;
+  const simulated = sim.simulatedSummary;
+
+  els.simClear.hidden = state.simulate.rules.length === 0;
+  if (!state.simulate.rules.length) {
+    els.simRules.innerHTML = '<span class="sim-rules-empty">No exclusion rules active. Choose a dimension and value above to simulate skipping matching trades.</span>';
+  } else {
+    els.simRules.innerHTML = state.simulate.rules
+      .map((rule) => {
+        const count = sim.ruleMatchCounts[rule.id] ?? 0;
+        return `
+          <span class="sim-rule-chip ${rule.enabled ? "" : "disabled"}" data-rule-id="${escapeHtml(rule.id)}">
+            <label>
+              <input type="checkbox" data-toggle-rule="${escapeHtml(rule.id)}" ${rule.enabled ? "checked" : ""}>
+              <span>Exclude ${escapeHtml(ruleLabel(rule))}</span>
+            </label>
+            <span class="sim-rule-count" title="Matching closed trades in scope">${count}</span>
+            <button type="button" class="sim-rule-remove" data-remove-rule="${escapeHtml(rule.id)}" aria-label="Remove rule">✕</button>
+          </span>
+        `;
+      })
+      .join("");
+
+    els.simRules.querySelectorAll("[data-toggle-rule]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const rule = state.simulate.rules.find((r) => r.id === cb.dataset.toggleRule);
+        if (rule) {
+          rule.enabled = cb.checked;
+          renderSimulator(applyFilters(state.allTrades, state.filters));
+        }
+      });
+    });
+    els.simRules.querySelectorAll("[data-remove-rule]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.simulate.rules = state.simulate.rules.filter((r) => r.id !== btn.dataset.removeRule);
+        renderSimulator(applyFilters(state.allTrades, state.filters));
+      });
+    });
+  }
+
+  const pfDelta = sim.deltas.pf;
+  const ddDelta = sim.deltas.maxDd;
+  const ddDeltaTone = ddDelta > 0 ? "profit" : ddDelta < 0 ? "loss" : "flat";
+  const ddDeltaLabel = ddDelta === 0 ? "$0" : ddDelta > 0 ? `+${formatDollars(ddDelta)} shallower` : `-${formatDollars(Math.abs(ddDelta))} deeper`;
+
+  els.simKpis.innerHTML = `
+    <div class="kpi">
+      <span class="kpi-label">Trades Kept / Excluded</span>
+      <div class="sim-kpi-pair">
+        <strong class="kpi-val">${sim.keptCount} / ${sim.totalRealised}</strong>
+        <span class="sim-delta-badge ${sim.excludedCount ? "loss" : "flat"}">${sim.excludedCount} excl.</span>
+      </div>
+      <span class="kpi-sub">Actual: ${actual.knownPnlCount} closed w/ P/L</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Simulated Gross P/L</span>
+      <div class="sim-kpi-pair">
+        <strong class="kpi-val ${pnlClass(simulated.grossNet)}">${escapeHtml(formatMoney(simulated.grossNet))}</strong>
+        <span class="sim-delta-badge ${pnlClass(sim.deltas.grossNet)}">${escapeHtml(formatMoney(sim.deltas.grossNet))}</span>
+      </div>
+      <span class="kpi-sub">Actual: ${escapeHtml(formatMoney(actual.grossNet))}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Simulated Win Rate</span>
+      <div class="sim-kpi-pair">
+        <strong class="kpi-val">${escapeHtml(formatPct(simulated.winRate))}</strong>
+        <span class="sim-delta-badge ${pnlClass(sim.deltas.winRate)}">${escapeHtml(formatDeltaPts(sim.deltas.winRate))}</span>
+      </div>
+      <span class="kpi-sub">Actual: ${escapeHtml(formatPct(actual.winRate))}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Simulated Expectancy</span>
+      <div class="sim-kpi-pair">
+        <strong class="kpi-val ${pnlClass(simulated.expectancy)}">${escapeHtml(formatMoney(simulated.expectancy))}</strong>
+        <span class="sim-delta-badge ${pnlClass(sim.deltas.expectancy)}">${escapeHtml(formatMoney(sim.deltas.expectancy))}</span>
+      </div>
+      <span class="kpi-sub">Actual: ${escapeHtml(formatMoney(actual.expectancy))}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Simulated Profit Factor</span>
+      <div class="sim-kpi-pair">
+        <strong class="kpi-val">${escapeHtml(formatPf(simulated.pf))}</strong>
+        <span class="sim-delta-badge ${pnlClass(pfDelta)}">${escapeHtml(formatDeltaPf(pfDelta))}</span>
+      </div>
+      <span class="kpi-sub">Actual: ${escapeHtml(formatPf(actual.pf))}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Simulated Max Drawdown</span>
+      <div class="sim-kpi-pair">
+        <strong class="kpi-val ${simulated.maxDd < 0 ? "loss" : ""}">${escapeHtml(formatMoney(simulated.maxDd))}</strong>
+        <span class="sim-delta-badge ${ddDeltaTone}">${escapeHtml(ddDeltaLabel)}</span>
+      </div>
+      <span class="kpi-sub">Actual: ${escapeHtml(formatMoney(actual.maxDd))}</span>
+    </div>
+  `;
+
+  els.simChartSub.textContent = sim.activeRuleCount
+    ? `${sim.activeRuleCount} active rule${sim.activeRuleCount === 1 ? "" : "s"} excluding ${sim.excludedCount} of ${sim.totalRealised} closed trades · click any point to inspect trade`
+    : "Dashed slate = actual closed trades · solid green = simulated after active exclusion rules · click any point to inspect trade";
+  renderSimulatedEquityChart(els.simChart, sim.equityComparison, { onSelectTrade: (id) => drawer.open(id) });
+
+  els.simExcludedTitle.textContent = `Excluded Trades (${sim.excludedCount})`;
+  if (!sim.excludedTrades.length) {
+    els.simExcludedList.innerHTML = '<div class="empty-state">No trades are currently excluded. Add or enable an exclusion rule above to inspect excluded trades.</div>';
+    return;
+  }
+
+  els.simExcludedList.innerHTML = `
+    <div class="table-scroll">
+      <table class="compact-table clickable-rows">
+        <thead>
+          <tr>
+            <th>Closed</th>
+            <th>Symbol</th>
+            <th>Strategy</th>
+            <th class="num">DTE</th>
+            <th class="num">Hold</th>
+            <th class="num">Entry VIX</th>
+            <th>Matched Rule(s)</th>
+            <th class="num">Gross P/L</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${sim.excludedTrades
+            .map(({ trade: t, matchedRules }) => {
+              const vixText =
+                t.entry_vix_prior_close !== null && t.entry_vix_prior_close !== undefined
+                  ? Number(t.entry_vix_prior_close).toFixed(1)
+                  : "—";
+              return `
+                <tr data-open-trade="${escapeHtml(t.trade_id)}" tabindex="0">
+                  <td>${escapeHtml(formatShortDate(t.closed_at))}</td>
+                  <td><strong>${escapeHtml(t.symbol)}</strong></td>
+                  <td>${escapeHtml(strategyLabel(t.strategy_type))}</td>
+                  <td class="num">${t.dte_at_entry ?? "—"}</td>
+                  <td class="num">${t.hold_days !== null && t.hold_days !== undefined ? `${t.hold_days}d` : "—"}</td>
+                  <td class="num">${escapeHtml(vixText)}</td>
+                  <td>${escapeHtml(matchedRules.join("; "))}</td>
+                  <td class="num ${pnlClass(t.gross_pnl)}"><strong>${escapeHtml(formatMoney(t.gross_pnl))}</strong></td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  els.simExcludedList.querySelectorAll("tr[data-open-trade]").forEach((row) => {
+    row.addEventListener("click", () => drawer.open(row.dataset.openTrade));
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        drawer.open(row.dataset.openTrade);
+      }
+    });
+  });
+}
+
+function renderReports() {
+  // Apply dimension/status/search filters across all years so multi-year YoY & Close-Month selectors stay functional
+  const reportTrades = applyFilters(state.allTrades, { ...state.filters, period: "all" });
+  const allYears = discoverTradeYears(reportTrades);
+  const closedYears = discoverClosedYears(reportTrades);
+  const fallbackYear = new Date().getUTCFullYear();
+  const selectableYears = allYears.length ? allYears : [fallbackYear];
+
+  if (!state.reports.closeMonthYear || !selectableYears.includes(Number(state.reports.closeMonthYear))) {
+    state.reports.closeMonthYear = closedYears.length ? closedYears[0] : selectableYears[0];
+  }
+
+  els.closeMonthYear.innerHTML = selectableYears
+    .map((yr) => `<option value="${yr}">${yr}</option>`)
+    .join("");
+  els.closeMonthYear.value = String(state.reports.closeMonthYear);
+
+  const grid = computeCloseMonthGrid(reportTrades, state.reports.closeMonthYear);
+  const periodHint = state.filters.period !== "all" ? ` · Ignoring top period "${state.filters.period}" for full-year view` : "";
+  els.closeMonthSub.textContent = `${grid.year}: ${grid.yearClosedCount} closed · ${grid.yearOpenedCount} opened · YTD Gross ${formatMoney(grid.yearGrossNet)} · Click any month to open Calendar${periodHint}`;
+
+  els.closeMonthGrid.innerHTML = grid.months
+    .map((m) => {
+      const isEmpty = m.closedCount === 0 && m.openedCount === 0;
+      return `
+        <button type="button" class="month-card ${isEmpty ? "empty-month" : ""}" data-open-month="${escapeHtml(m.monthKey)}" title="Open ${escapeHtml(m.label)} in Calendar">
+          <div class="month-card-head">
+            <span>${escapeHtml(m.shortLabel)} ${grid.year}</span>
+            <small>YTD ${escapeHtml(formatMoney(m.ytdCum))}</small>
+          </div>
+          <strong class="month-card-pnl ${m.knownPnlCount ? pnlClass(m.grossNet) : "flat"}">${m.knownPnlCount ? escapeHtml(formatMoney(m.grossNet)) : "—"}</strong>
+          <div class="month-card-meta">
+            <span>Closed ${m.closedCount}</span>
+            <span>Opened ${m.openedCount}</span>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  els.closeMonthGrid.querySelectorAll("[data-open-month]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const monthKey = btn.dataset.openMonth;
+      const [y, m] = monthKey.split("-").map(Number);
+      state.calMonth = { year: y, month: m };
+      state.filters.month = monthKey;
+      if (state.filters.period !== "all" && state.filters.period !== `y${y}`) {
+        state.filters.period = "all";
+      }
+      state.filters.tab = "calendar";
+      renderAll(true);
+    });
+  });
+
+  // Year-over-Year Comparison & P&L Bridge
+  if (closedYears.length < 2) {
+    els.yoyControls.hidden = true;
+    els.yoySub.textContent = "Need at least 2 calendar years with closed trades (known P/L) in the active filters to compute a YoY P&L bridge.";
+    els.yoyBody.innerHTML = `<div class="empty-state">Only ${closedYears.length} year${closedYears.length === 1 ? "" : "s"} of closed trades with known P/L available under the active filters.</div>`;
+    return;
+  }
+
+  els.yoyControls.hidden = false;
+  if (!state.reports.yoyCurr || !closedYears.includes(Number(state.reports.yoyCurr))) {
+    state.reports.yoyCurr = closedYears[0];
+  }
+  if (!state.reports.yoyBase || !closedYears.includes(Number(state.reports.yoyBase)) || Number(state.reports.yoyBase) === Number(state.reports.yoyCurr)) {
+    state.reports.yoyBase = closedYears.find((y) => y !== Number(state.reports.yoyCurr)) ?? closedYears[1];
+  }
+
+  const yearOptsHtml = closedYears.map((yr) => `<option value="${yr}">${yr}</option>`).join("");
+  els.yoyBase.innerHTML = yearOptsHtml;
+  els.yoyCurr.innerHTML = yearOptsHtml;
+  els.yoyBase.value = String(state.reports.yoyBase);
+  els.yoyCurr.value = String(state.reports.yoyCurr);
+
+  const baseSum = computeYearSummary(reportTrades, state.reports.yoyBase);
+  const currSum = computeYearSummary(reportTrades, state.reports.yoyCurr);
+  const bridge = computeYoyBridge(baseSum, currSum);
+
+  els.yoySub.textContent = `Comparing ${currSum.year} vs ${baseSum.year} baseline · Exact algebraic decomposition into Volume, Win Rate, Avg Win, and Avg Loss`;
+
+  const wrDelta = currSum.winRate !== null && baseSum.winRate !== null ? currSum.winRate - baseSum.winRate : null;
+  const avgDelta = currSum.avg !== null && baseSum.avg !== null ? currSum.avg - baseSum.avg : null;
+  const awDelta = currSum.aw !== null && baseSum.aw !== null ? currSum.aw - baseSum.aw : null;
+  const alDelta = currSum.al !== null && baseSum.al !== null ? currSum.al - baseSum.al : null;
+  const pfDelta =
+    currSum.pf !== null && baseSum.pf !== null && Number.isFinite(currSum.pf) && Number.isFinite(baseSum.pf)
+      ? currSum.pf - baseSum.pf
+      : null;
+  const ddDelta = Number((currSum.maxDd - baseSum.maxDd).toFixed(2));
+
+  const maxStep = bridge
+    ? Math.max(
+        Math.abs(bridge.volume),
+        Math.abs(bridge.winRate),
+        Math.abs(bridge.avgWin),
+        Math.abs(bridge.avgLoss),
+        Math.abs(bridge.delta),
+        1
+      )
+    : 1;
+
+  const bridgeStepRow = (label, value, isTotal = false) => {
+    const pct = Math.min((Math.abs(value) / maxStep) * 48, 48).toFixed(1);
+    const barClass = value >= 0 ? "pos" : "neg";
+    return `
+      <div class="bridge-row ${isTotal ? "total" : ""}">
+        <span>${escapeHtml(label)}</span>
+        <span class="bridge-track"><i class="bridge-bar ${barClass}" style="width:${pct}%"></i></span>
+        <span class="bridge-val ${pnlClass(value)}">${escapeHtml(formatMoney(value))}</span>
+      </div>
+    `;
+  };
+
+  els.yoyBody.innerHTML = `
+    <div class="yoy-layout">
+      <div class="table-scroll">
+        <table class="compact-table">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th class="num">${baseSum.year} (Base)</th>
+              <th class="num">${currSum.year} (Compare)</th>
+              <th class="num">Delta</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Closed Trades (w/ P/L)</strong></td>
+              <td class="num">${baseSum.n}</td>
+              <td class="num">${currSum.n}</td>
+              <td class="num">${currSum.n - baseSum.n >= 0 ? "+" : ""}${currSum.n - baseSum.n}</td>
+            </tr>
+            <tr>
+              <td><strong>Gross Realised P/L</strong></td>
+              <td class="num ${pnlClass(baseSum.net)}">${escapeHtml(formatMoney(baseSum.net))}</td>
+              <td class="num ${pnlClass(currSum.net)}"><strong>${escapeHtml(formatMoney(currSum.net))}</strong></td>
+              <td class="num ${pnlClass(currSum.net - baseSum.net)}"><strong>${escapeHtml(formatMoney(currSum.net - baseSum.net))}</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Win Rate</strong></td>
+              <td class="num">${escapeHtml(formatPct(baseSum.winRate))}</td>
+              <td class="num">${escapeHtml(formatPct(currSum.winRate))}</td>
+              <td class="num ${pnlClass(wrDelta)}">${escapeHtml(formatDeltaPts(wrDelta))}</td>
+            </tr>
+            <tr>
+              <td><strong>Expectancy ($/trade)</strong></td>
+              <td class="num ${pnlClass(baseSum.avg)}">${escapeHtml(formatMoney(baseSum.avg))}</td>
+              <td class="num ${pnlClass(currSum.avg)}">${escapeHtml(formatMoney(currSum.avg))}</td>
+              <td class="num ${pnlClass(avgDelta)}">${escapeHtml(formatMoney(avgDelta))}</td>
+            </tr>
+            <tr>
+              <td><strong>Avg Winner</strong></td>
+              <td class="num profit">${escapeHtml(formatMoney(baseSum.aw))}</td>
+              <td class="num profit">${escapeHtml(formatMoney(currSum.aw))}</td>
+              <td class="num ${pnlClass(awDelta)}">${escapeHtml(formatMoney(awDelta))}</td>
+            </tr>
+            <tr>
+              <td><strong>Avg Loser</strong></td>
+              <td class="num loss">${escapeHtml(formatMoney(baseSum.al))}</td>
+              <td class="num loss">${escapeHtml(formatMoney(currSum.al))}</td>
+              <td class="num ${pnlClass(alDelta)}">${escapeHtml(formatMoney(alDelta))}</td>
+            </tr>
+            <tr>
+              <td><strong>Profit Factor</strong></td>
+              <td class="num">${escapeHtml(formatPf(baseSum.pf))}</td>
+              <td class="num">${escapeHtml(formatPf(currSum.pf))}</td>
+              <td class="num ${pnlClass(pfDelta)}">${escapeHtml(formatDeltaPf(pfDelta))}</td>
+            </tr>
+            <tr>
+              <td><strong>Max Drawdown</strong></td>
+              <td class="num loss">${escapeHtml(formatMoney(baseSum.maxDd))}</td>
+              <td class="num loss">${escapeHtml(formatMoney(currSum.maxDd))}</td>
+              <td class="num ${pnlClass(ddDelta)}">${escapeHtml(formatMoney(ddDelta))}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="yoy-bridge-box">
+        <h3>P&amp;L Bridge: ${baseSum.year} → ${currSum.year}</h3>
+        ${bridge ? `
+          <div class="bridge-list">
+            <div class="bridge-row">
+              <span>${bridge.baseYear} Baseline</span>
+              <span></span>
+              <span class="bridge-val ${pnlClass(bridge.baseNet)}">${escapeHtml(formatMoney(bridge.baseNet))}</span>
+            </div>
+            ${bridgeStepRow("Volume Effect", bridge.volume)}
+            ${bridgeStepRow("Win Rate Effect", bridge.winRate)}
+            ${bridgeStepRow("Avg Win Effect", bridge.avgWin)}
+            ${bridgeStepRow("Avg Loss Effect", bridge.avgLoss)}
+            ${bridgeStepRow("Total Change (Δ)", bridge.delta, true)}
+            <div class="bridge-row total">
+              <span>${bridge.currYear} Actual</span>
+              <span></span>
+              <span class="bridge-val ${pnlClass(bridge.currNet)}">${escapeHtml(formatMoney(bridge.currNet))}</span>
+            </div>
+          </div>
+          <p class="bridge-note">Exact algebraic decomposition: Baseline (${escapeHtml(formatMoney(bridge.baseNet))}) + Volume + Win Rate + Avg Win + Avg Loss = ${escapeHtml(formatMoney(bridge.currNet))}.</p>
+        ` : '<div class="empty-state">Unable to compute P&L bridge for selected years.</div>'}
+      </div>
+    </div>
+  `;
+}
+
+function downloadTextFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+let lastReportTrigger = null;
+
+function openReportModal(report, { unmappedFilters = [], notes = [], trigger = null } = {}) {
+  if (trigger) {
+    lastReportTrigger = trigger;
+  } else if (document.activeElement && document.activeElement !== document.body && !els.reportModal.contains(document.activeElement)) {
+    lastReportTrigger = document.activeElement;
+  }
+  state.reports.currentReport = report;
+  els.reportTitle.textContent = report.title || "Performance Report";
+  els.reportMeta.textContent = report.generated_at ? `Generated ${report.generated_at}` : "";
+  const noteParts = [...notes];
+  if (unmappedFilters.length) {
+    noteParts.push(`Legacy server report omits Trade Lab-only filters: ${unmappedFilters.join(", ")}.`);
+  }
+  if (noteParts.length) {
+    els.reportNote.textContent = `Note: ${noteParts.join(" ")}`;
+    els.reportNote.hidden = false;
+  } else {
+    els.reportNote.hidden = true;
+    els.reportNote.textContent = "";
+  }
+  els.reportFrame.srcdoc = report.html || "";
+  els.reportBackdrop.hidden = false;
+  els.reportModal.hidden = false;
+  document.body.style.overflow = "hidden";
+  els.reportClose.focus();
+}
+
+function closeReportModal() {
+  els.reportModal.hidden = true;
+  els.reportBackdrop.hidden = true;
+  document.body.style.overflow = "";
+  if (lastReportTrigger && typeof lastReportTrigger.focus === "function" && lastReportTrigger.isConnected) {
+    lastReportTrigger.focus();
+  }
+  lastReportTrigger = null;
+}
+
 function sortValue(trade, key) {
   if (key === "fees_total") return trade.fees ? Number(trade.fees.total) : null;
   return trade[key];
@@ -1372,6 +1887,8 @@ function renderAll(updateUrl = false) {
   renderExitsAndReturns(filtered);
   renderExplore(filtered);
   renderRiskAndAccount(filtered);
+  renderSimulator(filtered);
+  renderReports();
   renderJournal(filtered);
   renderCalendar(filtered);
   selectTab(state.filters.tab, updateUrl);
@@ -1379,6 +1896,130 @@ function renderAll(updateUrl = false) {
 
 // Wire controls
 populatePivotControls();
+populateSimulatorDims();
+
+els.simDim.addEventListener("change", () => {
+  state.simulate.dim = els.simDim.value;
+  populateSimulatorValues(applyFilters(state.allTrades, state.filters));
+});
+
+els.simAdd.addEventListener("click", () => {
+  const dimension = els.simDim.value;
+  const value = els.simVal.value;
+  if (!dimension || !value) return;
+  const existing = state.simulate.rules.find((r) => r.dimension === dimension && r.value === value);
+  if (existing) {
+    existing.enabled = true;
+  } else {
+    const selectedOpt = els.simVal.options[els.simVal.selectedIndex];
+    const label = selectedOpt?.dataset?.label || value;
+    state.simulate.rules.push({
+      id: `r${state.simulate.nextRuleId++}`,
+      dimension,
+      value,
+      label,
+      enabled: true,
+    });
+  }
+  renderSimulator(applyFilters(state.allTrades, state.filters));
+});
+
+els.simClear.addEventListener("click", () => {
+  state.simulate.rules = [];
+  renderSimulator(applyFilters(state.allTrades, state.filters));
+});
+
+els.closeMonthYear.addEventListener("change", () => {
+  state.reports.closeMonthYear = Number(els.closeMonthYear.value);
+  renderReports();
+});
+
+els.yoyBase.addEventListener("change", () => {
+  const nextBase = Number(els.yoyBase.value);
+  if (nextBase === Number(state.reports.yoyCurr)) {
+    state.reports.yoyCurr = state.reports.yoyBase;
+  }
+  state.reports.yoyBase = nextBase;
+  renderReports();
+});
+
+els.yoyCurr.addEventListener("change", () => {
+  const nextCurr = Number(els.yoyCurr.value);
+  if (nextCurr === Number(state.reports.yoyBase)) {
+    state.reports.yoyBase = state.reports.yoyCurr;
+  }
+  state.reports.yoyCurr = nextCurr;
+  renderReports();
+});
+
+els.buildReportBtn.addEventListener("click", async () => {
+  els.buildReportBtn.disabled = true;
+  const prevLabel = els.buildReportBtn.textContent;
+  els.buildReportBtn.textContent = "Building…";
+  els.errorBanner.hidden = true;
+  try {
+    const { params, unmapped, notes } = buildPerformanceReportQuery(state.filters, {
+      fromYear: state.reports.yoyBase,
+      toYear: state.reports.yoyCurr,
+    });
+    const res = await fetch(`/api/performance-report?${params.toString()}`, {
+      headers: { "X-Dashboard-Token": token },
+      cache: "no-store",
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body || !body.html) {
+      throw new Error((body && body.error) || `Report failed (${res.status})`);
+    }
+    openReportModal(body, { unmappedFilters: unmapped, notes, trigger: els.buildReportBtn });
+  } catch (err) {
+    els.errorBanner.textContent = err.message || "Could not build performance report.";
+    els.errorBanner.hidden = false;
+  } finally {
+    els.buildReportBtn.disabled = false;
+    els.buildReportBtn.textContent = prevLabel;
+  }
+});
+
+els.reportDownloadHtml.addEventListener("click", () => {
+  const r = state.reports.currentReport;
+  if (r) downloadTextFile(r.filename_html || "performance-report.html", r.html || "", "text/html;charset=utf-8");
+});
+els.reportDownloadMd.addEventListener("click", () => {
+  const r = state.reports.currentReport;
+  if (r) downloadTextFile(r.filename_md || "performance-report.md", r.markdown || "", "text/markdown;charset=utf-8");
+});
+els.reportPrint.addEventListener("click", () => {
+  els.reportFrame?.contentWindow?.print();
+});
+els.reportClose.addEventListener("click", closeReportModal);
+els.reportBackdrop.addEventListener("click", closeReportModal);
+els.reportFrame.addEventListener("load", () => {
+  try {
+    els.reportFrame.contentDocument?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !els.reportModal.hidden) closeReportModal();
+    });
+  } catch { /* ignore cross-origin restrictions if any */ }
+});
+document.addEventListener("keydown", (event) => {
+  if (els.reportModal.hidden) return;
+  if (event.key === "Escape") {
+    closeReportModal();
+    return;
+  }
+  if (event.key === "Tab") {
+    const focusables = [...els.reportModal.querySelectorAll('button:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])')];
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+});
 
 els.pivotRow.addEventListener("change", () => {
   const next = els.pivotRow.value;

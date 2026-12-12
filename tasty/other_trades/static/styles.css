@@ -1094,9 +1094,293 @@ small { color: var(--muted); font-size: 0.78rem; }
 .bias-pill.neutral { background: var(--accent-bg); color: var(--accent); }
 .bias-pill.unknown { background: var(--surface-soft); color: var(--muted); border: 1px solid var(--line); }
 
+/* Historical Rule Simulator */
+.sim-head, .reports-head {
+  align-items: flex-end;
+}
+.sim-builder, .reports-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sim-val-field {
+  min-width: 170px;
+}
+.sim-rules-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+.sim-rules-empty {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.sim-rule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  border: 1px solid rgba(29, 79, 122, 0.28);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+.sim-rule-chip.disabled {
+  background: var(--surface-soft);
+  color: var(--muted);
+  border-color: var(--line);
+  text-decoration: line-through;
+}
+.sim-rule-chip label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.sim-rule-chip input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+}
+.sim-rule-count {
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-variant-numeric: tabular-nums;
+}
+.sim-rule-remove {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+}
+.sim-rule-remove:hover {
+  color: var(--loss);
+}
+.sim-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+.sim-kpi-pair {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+}
+.sim-kpi-pair .kpi-val {
+  margin-top: 0;
+}
+.sim-delta-badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sim-delta-badge.profit { background: var(--profit-bg); color: var(--profit); }
+.sim-delta-badge.loss { background: var(--loss-bg); color: var(--loss); }
+.sim-delta-badge.flat { background: var(--surface-soft); color: var(--muted); }
+.dot-sim-actual { background: #64748b; }
+.dot-sim-excluded { background: #ffffff; border: 2px solid var(--loss); }
+
+/* Reports & Parity (Close-Month Grid + YoY Bridge + Modal) */
+.close-month-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.month-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  text-align: left;
+  font: inherit;
+  color: var(--ink);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.month-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.month-card.empty-month {
+  opacity: 0.68;
+}
+.month-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+.month-card-head span {
+  font-size: 0.78rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+.month-card-pnl {
+  font-size: 1.12rem;
+  font-weight: 800;
+}
+.month-card-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.yoy-layout {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 16px;
+  align-items: start;
+}
+.yoy-bridge-box {
+  background: var(--surface-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+.yoy-bridge-box h3 {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.bridge-list {
+  display: grid;
+  gap: 8px;
+}
+.bridge-row {
+  display: grid;
+  grid-template-columns: 112px 1fr 86px;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+.bridge-row.total {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-weight: 800;
+}
+.bridge-track {
+  position: relative;
+  height: 14px;
+  background: #ece9e1;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.bridge-track::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--line);
+}
+.bridge-bar {
+  position: absolute;
+  top: 2px;
+  height: 10px;
+  border-radius: 3px;
+}
+.bridge-bar.pos { left: 50%; background: #319b6c; }
+.bridge-bar.neg { right: 50%; background: #d6564a; }
+.bridge-bar.base { left: 0; background: var(--accent); opacity: 0.8; }
+.bridge-val { text-align: right; font-weight: 750; }
+.bridge-note {
+  margin-top: 10px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+/* Report Preview Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 28, 36, 0.45);
+  z-index: 60;
+}
+.report-modal {
+  position: fixed;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(1120px, calc(100vw - 32px));
+  height: calc(100vh - 48px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.report-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-soft);
+  flex-wrap: wrap;
+}
+.report-modal-head h2 {
+  font-size: 1.02rem;
+}
+.report-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.report-modal-note {
+  padding: 8px 16px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 0.78rem;
+  border-bottom: 1px solid var(--line-soft);
+}
+.report-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #ffffff;
+}
+
 @media (max-width: 1100px) {
-  .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-grid, .sim-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .kpi-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .close-month-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .yoy-layout { grid-template-columns: 1fr; }
   .fee-drag-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .dd-recovery-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .three-col-grid { grid-template-columns: 1fr; }
@@ -1104,7 +1388,8 @@ small { color: var(--muted); font-size: 0.78rem; }
 }
 @media (max-width: 680px) {
   .shell { width: calc(100vw - 20px); }
-  .kpi-grid, .kpi-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-grid, .kpi-grid-4, .sim-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .close-month-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fee-drag-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dd-recovery-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sizing-grid { grid-template-columns: 1fr; }

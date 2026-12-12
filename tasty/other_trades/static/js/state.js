@@ -1,7 +1,7 @@
 import { dteBucket } from "./format.js";
 
 export const TERMINAL_STATUSES = new Set(["CLOSED", "EXPIRED"]);
-export const ALLOWED_TABS = new Set(["overview", "exits", "explore", "risk", "journal", "calendar"]);
+export const ALLOWED_TABS = new Set(["overview", "exits", "explore", "risk", "simulate", "reports", "journal", "calendar"]);
 
 export function defaultFilters() {
   return {
