@@ -10234,7 +10234,11 @@ def show_other_trades_dashboard(args: argparse.Namespace) -> None:
     if getattr(args, "serve", False):
         port = int(getattr(args, "port", 8766))
         host, host_status = resolve_dashboard_host(getattr(args, "host", "127.0.0.1"))
+        requested_month = getattr(args, "month", None)
         url = f"http://{host}:{port}/"
+        if requested_month:
+            month_start = parse_dashboard_month(requested_month)
+            url = f"{url}?tab=calendar&month={month_start:%Y-%m}"
 
         def render_requested_month(month_value: str) -> str:
             parse_dashboard_month(month_value)

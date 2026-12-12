@@ -1036,6 +1036,42 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
     assert captured["server"].closed is True
 
 
+def test_other_dashboard_served_url_preserves_requested_month_in_trade_lab(monkeypatch, tmp_path):
+    output = tmp_path / "other-dashboard.html"
+    opened_urls = []
+    printed = []
+
+    def fake_write(path, account=None, month=None):
+        path.write_text("ok", encoding="utf-8")
+        return path
+
+    class FakeServer:
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(checklist_module, "write_other_trades_dashboard", fake_write)
+    monkeypatch.setattr(checklist_module, "create_dashboard_server", lambda *args, **kwargs: FakeServer())
+    monkeypatch.setattr(checklist_module.webbrowser, "open", lambda url: opened_urls.append(url))
+    monkeypatch.setattr(checklist_module.console, "print", lambda obj: printed.append(str(getattr(obj, "renderable", obj))))
+
+    show_other_trades_dashboard(
+        Namespace(output=str(output), account=None, month="2025-02", serve=True, port=8877, open=True)
+    )
+    show_other_trades_dashboard(
+        Namespace(output=str(output), account=None, month=None, serve=True, port=8877, open=True)
+    )
+
+    assert opened_urls == [
+        "http://127.0.0.1:8877/?tab=calendar&month=2025-02",
+        "http://127.0.0.1:8877/",
+    ]
+    assert any("http://127.0.0.1:8877/?tab=calendar&month=2025-02" in text for text in printed)
+    assert any("Dashboard available at http://127.0.0.1:8877/\n" in text for text in printed)
+
+
 def test_other_dashboard_passes_background_sync_callback(monkeypatch, tmp_path):
     output = tmp_path / "other-dashboard.html"
     captured = {}
