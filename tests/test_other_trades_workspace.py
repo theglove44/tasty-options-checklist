@@ -14,8 +14,7 @@ from tasty.dashboard_server import (
     DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER,
     create_dashboard_server,
 )
-from tasty_checklist import render_other_trades_dashboard_html
-from datetime import date
+import tasty_checklist as checklist_module
 
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent / "tasty" / "other_trades" / "static"
@@ -45,10 +44,10 @@ def _stop_server(server, thread) -> None:
     thread.join(timeout=2)
 
 
-def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
+def test_workspace_cutover_serves_root_and_workspace_and_retires_legacy(tmp_path: Path):
     server, thread, base_url = _start_server(tmp_path, with_workspace=True)
     try:
-        for path in ("/workspace", "/workspace/"):
+        for path in ("/", "/workspace", "/workspace/"):
             with urllib.request.urlopen(f"{base_url}{path}") as resp:
                 assert resp.status == 200
                 assert resp.headers["Content-Type"] == "text/html; charset=utf-8"
@@ -58,32 +57,33 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert server.upload_token in body
             assert DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER not in body
             assert '/workspace/assets/js/app.js' in body
-            assert 'data-tab="exits"' in body
-            assert 'data-panel="exits"' in body
-            assert 'data-tab="explore"' in body
-            assert 'data-panel="explore"' in body
-            assert 'data-tab="risk"' in body
-            assert 'data-panel="risk"' in body
-            assert 'data-tab="simulate"' in body
-            assert 'data-panel="simulate"' in body
-            assert 'data-tab="reports"' in body
-            assert 'data-panel="reports"' in body
+            assert '/legacy' not in body
+            assert 'Legacy view' not in body
+            for tab in ("overview", "exits", "explore", "risk", "simulate", "reports", "journal", "calendar"):
+                assert f'data-tab="{tab}"' in body
+                assert f'data-panel="{tab}"' in body
             assert 'data-report-modal' in body
             assert 'sandbox="allow-modals allow-same-origin"' in body
 
-        with urllib.request.urlopen(f"{base_url}/legacy") as resp:
-            assert resp.status == 200
-            legacy_body = resp.read().decode("utf-8")
-        assert server.upload_token in legacy_body
-        assert "Legacy" in legacy_body
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{base_url}/legacy")
+        assert exc.value.code == 404
     finally:
         _stop_server(server, thread)
 
 
-def test_workspace_returns_404_when_not_configured(tmp_path: Path):
+def test_workspace_returns_404_when_not_configured_and_preserves_0dte_root(tmp_path: Path):
     server, thread, base_url = _start_server(tmp_path, with_workspace=False)
     try:
-        for path in ("/workspace", "/workspace/assets/styles.css"):
+        with urllib.request.urlopen(f"{base_url}/") as resp:
+            assert resp.status == 200
+            root_body = resp.read().decode("utf-8")
+        assert server.upload_token in root_body
+        assert DASHBOARD_UPLOAD_TOKEN_PLACEHOLDER not in root_body
+        assert "Legacy" in root_body
+        assert "/workspace/assets/js/app.js" not in root_body
+
+        for path in ("/workspace", "/workspace/", "/workspace/assets/styles.css", "/legacy"):
             with pytest.raises(urllib.error.HTTPError) as exc:
                 urllib.request.urlopen(f"{base_url}{path}")
             assert exc.value.code == 404
@@ -126,9 +126,23 @@ def test_workspace_serves_static_es_modules_and_blocks_traversal(tmp_path: Path)
         _stop_server(server, thread)
 
 
-def test_legacy_other_dashboard_links_to_workspace():
-    html_text = render_other_trades_dashboard_html([], date(2026, 6, 1))
-    assert 'href="/workspace"' in html_text
+def test_legacy_inline_performance_ui_retired_while_backend_analytics_remain():
+    for retired in (
+        "OTHER_PERFORMANCE_CSS",
+        "OTHER_PERFORMANCE_SCRIPT",
+        "render_other_trades_performance_html",
+        "render_other_trades_projection_html",
+    ):
+        assert not hasattr(checklist_module, retired)
+
+    for preserved in (
+        "other_trades_rows",
+        "other_trades_performance_payload",
+        "build_other_trades_performance_report",
+        "other_trades_filtered_performance",
+        "other_trades_filtered_report",
+    ):
+        assert callable(getattr(checklist_module, preserved))
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
