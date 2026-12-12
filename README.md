@@ -203,7 +203,7 @@ the previous page available. Use `--other-port PORT` to change port `8766`, or
 `--dry-run` to validate both rendered services without changing files or
 launchctl state.
 
-On Linux (the always-on `mini-ubuntu` host), use the systemd equivalent. It takes
+On Linux (the always-on `hivemind` host), use the systemd equivalent. It takes
 the same options and gives the services write access to the `TOC_PRIVATE_DATA_ROOT`
 folder named in `.env`:
 
