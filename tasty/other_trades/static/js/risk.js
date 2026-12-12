@@ -1,5 +1,8 @@
 import { TERMINAL_STATUSES } from "./state.js";
 
+export const ACTIVE_OPEN_STATUSES = new Set(["OPEN", "ADJUSTED", "REVIEW"]);
+export const EXCLUDED_OPEN_MARKERS = new Set(["[POSSIBLE-ADJUSTMENT]", "[ADJ-PNL-UNKNOWN]"]);
+
 function isRealised(trade) {
   return (
     TERMINAL_STATUSES.has(trade.status) &&
@@ -9,11 +12,33 @@ function isRealised(trade) {
   );
 }
 
+export function isActiveOpenTrade(trade) {
+  if (!trade || !ACTIVE_OPEN_STATUSES.has(trade.status)) return false;
+  const tags = Array.isArray(trade.tags) ? trade.tags : [];
+  return !tags.some((tag) => EXCLUDED_OPEN_MARKERS.has(String(tag).trim()));
+}
+
 function medianOf(values) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export function parseTimestampInfo(raw) {
+  if (!raw) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const ms = Date.parse(`${str}T00:00:00Z`);
+    if (!Number.isFinite(ms)) return null;
+    return { ms, isDateOnly: true, dateIso: str };
+  }
+  const hasTz = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(str);
+  const normalized = str.includes("T") ? (hasTz ? str : `${str}Z`) : str.replace(" ", "T") + (hasTz ? "" : "Z");
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms)) return null;
+  return { ms, isDateOnly: false, dateIso: new Date(ms).toISOString().slice(0, 10) };
 }
 
 function daysBetweenIso(startIso, endIso) {
@@ -24,13 +49,29 @@ function daysBetweenIso(startIso, endIso) {
   return Math.max(0, Math.round((b - a) / 86_400_000));
 }
 
-function sortByCloseAsc(trades) {
-  return [...trades].sort(
-    (a, b) =>
-      String(a.closed_at || "").localeCompare(String(b.closed_at || "")) ||
-      String(a.opened_at || "").localeCompare(String(b.opened_at || "")) ||
-      String(a.trade_id).localeCompare(String(b.trade_id))
-  );
+function maxIsoDate(...dates) {
+  const valid = dates.filter((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d));
+  if (!valid.length) return null;
+  return valid.sort()[valid.length - 1];
+}
+
+function compareTimestampInfo(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  if (a.dateIso !== b.dateIso) return a.dateIso.localeCompare(b.dateIso);
+  if (a.isDateOnly !== b.isDateOnly) return a.isDateOnly ? 1 : -1;
+  return a.ms - b.ms;
+}
+
+export function sortByCloseAsc(trades) {
+  return [...trades].sort((a, b) => {
+    const closeCmp = compareTimestampInfo(parseTimestampInfo(a.closed_at), parseTimestampInfo(b.closed_at));
+    if (closeCmp !== 0) return closeCmp;
+    const openCmp = compareTimestampInfo(parseTimestampInfo(a.opened_at), parseTimestampInfo(b.opened_at));
+    if (openCmp !== 0) return openCmp;
+    return String(a.trade_id).localeCompare(String(b.trade_id));
+  });
 }
 
 export function expiryWeekBucket(expiration) {
@@ -61,7 +102,8 @@ function summarizeRollGroup(trades) {
   let holdCount = 0;
   let totalRollEvents = 0;
   let adjPnlSum = 0;
-  let adjPnlCount = 0;
+  let adjPnlTradeCount = 0;
+  let knownAdjustmentEventCount = 0;
 
   for (const t of trades) {
     const pnl = Number(t.gross_pnl);
@@ -72,10 +114,16 @@ function summarizeRollGroup(trades) {
       holdSum += Number(t.hold_days);
       holdCount += 1;
     }
-    totalRollEvents += Math.max(0, Number(t.roll_count || 0));
+    const rollCount = Math.max(0, Number(t.roll_count || 0));
+    totalRollEvents += rollCount;
     if (t.adjustment_pnl !== null && t.adjustment_pnl !== undefined && Number.isFinite(Number(t.adjustment_pnl))) {
       adjPnlSum += Number(t.adjustment_pnl);
-      adjPnlCount += 1;
+      adjPnlTradeCount += 1;
+      const knownEvents =
+        t.adjustment_pnl_known_count !== null && t.adjustment_pnl_known_count !== undefined
+          ? Math.max(0, Number(t.adjustment_pnl_known_count))
+          : Math.max(1, rollCount);
+      knownAdjustmentEventCount += knownEvents;
     }
   }
 
@@ -89,8 +137,11 @@ function summarizeRollGroup(trades) {
     avgPnl: count ? Number((grossNet / count).toFixed(2)) : null,
     avgHoldDays: holdCount ? holdSum / holdCount : null,
     totalRollEvents,
-    knownAdjustmentPnlCount: adjPnlCount,
-    totalAdjustmentPnl: adjPnlCount ? Number(adjPnlSum.toFixed(2)) : null,
+    knownAdjustmentPnlCount: adjPnlTradeCount,
+    knownAdjustmentEventCount,
+    totalAdjustmentPnl: adjPnlTradeCount ? Number(adjPnlSum.toFixed(2)) : null,
+    avgPnlPerAdjustment:
+      knownAdjustmentEventCount > 0 ? Number((adjPnlSum / knownAdjustmentEventCount).toFixed(2)) : null,
   };
 }
 
@@ -98,32 +149,39 @@ export function computeRollChainComparison(trades) {
   const realised = trades.filter(isRealised);
   const rolledList = realised.filter((t) => Boolean(t.is_rolled));
   const nonRolledList = realised.filter((t) => !t.is_rolled);
+  const nonRolledLossList = nonRolledList.filter((t) => Number(t.gross_pnl) < 0);
 
-  const rolledTrades = [...rolledList]
-    .sort(
-      (a, b) =>
-        String(b.closed_at || "").localeCompare(String(a.closed_at || "")) ||
-        String(a.trade_id).localeCompare(String(b.trade_id))
-    )
-    .map((t) => ({
-      trade_id: t.trade_id,
-      symbol: t.symbol,
-      strategy_type: t.strategy_type,
-      closed_at: String(t.closed_at || "").slice(0, 10),
-      gross_pnl: Number(t.gross_pnl),
-      roll_count: Math.max(0, Number(t.roll_count || 0)),
-      adjustment_pnl:
-        t.adjustment_pnl !== null && t.adjustment_pnl !== undefined && Number.isFinite(Number(t.adjustment_pnl))
-          ? Number(t.adjustment_pnl)
-          : null,
-      hold_days: t.hold_days ?? null,
-      status: t.status,
-    }));
+  const rolledTrades = sortByCloseAsc(rolledList)
+    .reverse()
+    .map((t) => {
+      const rollCount = Math.max(0, Number(t.roll_count || 0));
+      const hasAdjPnl =
+        t.adjustment_pnl !== null && t.adjustment_pnl !== undefined && Number.isFinite(Number(t.adjustment_pnl));
+      const knownCount =
+        t.adjustment_pnl_known_count !== null && t.adjustment_pnl_known_count !== undefined
+          ? Math.max(0, Number(t.adjustment_pnl_known_count))
+          : hasAdjPnl
+            ? Math.max(1, rollCount)
+            : 0;
+      return {
+        trade_id: t.trade_id,
+        symbol: t.symbol,
+        strategy_type: t.strategy_type,
+        closed_at: parseTimestampInfo(t.closed_at)?.dateIso || String(t.closed_at || "").slice(0, 10),
+        gross_pnl: Number(t.gross_pnl),
+        roll_count: rollCount,
+        adjustment_pnl: hasAdjPnl ? Number(t.adjustment_pnl) : null,
+        adjustment_pnl_known_count: knownCount,
+        hold_days: t.hold_days ?? null,
+        status: t.status,
+      };
+    });
 
   return {
     totalRealised: realised.length,
     rolled: summarizeRollGroup(rolledList),
     nonRolled: summarizeRollGroup(nonRolledList),
+    nonRolledLosses: summarizeRollGroup(nonRolledLossList),
     rolledTrades,
   };
 }
@@ -168,7 +226,7 @@ export function computeRollingExpectancy(trades, { targetWindow = 30, minTrades 
       trade_id: trade.trade_id,
       symbol: trade.symbol,
       strategy_type: trade.strategy_type,
-      closed_at: String(trade.closed_at || "").slice(0, 10),
+      closed_at: parseTimestampInfo(trade.closed_at)?.dateIso || String(trade.closed_at || "").slice(0, 10),
       gross_pnl: Number(trade.gross_pnl),
       windowGrossNet: Number(sumPnl.toFixed(2)),
       expectancy: Number((sumPnl / windowSize).toFixed(2)),
@@ -190,24 +248,32 @@ export function computeRollingExpectancy(trades, { targetWindow = 30, minTrades 
   };
 }
 
-export function computePostLossSizing(trades) {
+export function computePostLossSizing(entries, priorPool = entries) {
   const closedOrdered = sortByCloseAsc(
-    trades.filter((t) => isRealised(t) && Boolean(t.closed_at))
-  );
+    (priorPool || []).filter((t) => isRealised(t) && parseTimestampInfo(t.closed_at) !== null)
+  ).map((trade) => ({ trade, closeInfo: parseTimestampInfo(trade.closed_at) }));
+
   const afterLossRisks = [];
   const afterWinRisks = [];
 
-  for (const t of trades) {
+  for (const t of entries || []) {
+    if (Array.isArray(t.tags) && t.tags.some((tag) => EXCLUDED_OPEN_MARKERS.has(String(tag).trim()))) continue;
     if (t.max_risk === null || t.max_risk === undefined) continue;
     const risk = Number(t.max_risk);
-    if (!Number.isFinite(risk) || risk <= 0 || !t.opened_at) continue;
-    const opened = String(t.opened_at);
+    if (!Number.isFinite(risk) || risk <= 0) continue;
+    const openInfo = parseTimestampInfo(t.opened_at);
+    if (!openInfo) continue;
 
     let prev = null;
     for (let i = closedOrdered.length - 1; i >= 0; i -= 1) {
-      const cand = closedOrdered[i];
+      const { trade: cand, closeInfo } = closedOrdered[i];
       if (cand.trade_id === t.trade_id) continue;
-      if (String(cand.closed_at) <= opened) {
+      // Full timestamps compare exact UTC instant; if either is date-only, require strictly earlier calendar day.
+      const isPrior =
+        !closeInfo.isDateOnly && !openInfo.isDateOnly
+          ? closeInfo.ms <= openInfo.ms
+          : closeInfo.dateIso < openInfo.dateIso;
+      if (isPrior) {
         prev = cand;
         break;
       }
@@ -241,6 +307,7 @@ export function computePostLossSizing(trades) {
     deltaRisk,
     ratio,
     totalPaired: afterLoss.n + afterWin.n,
+    referenceScope: priorPool === entries ? "cohort" : "account",
   };
 }
 
@@ -287,7 +354,7 @@ export function computeEntryHourBreakdown(trades) {
   return { sample, unknownCount, eligible: realised.length, hours };
 }
 
-export function computeDrawdownAndNlvSeries(trades, snapshots = []) {
+export function computeDrawdownAndNlvSeries(trades, snapshots = [], { asOfDate = null } = {}) {
   const ordered = sortByCloseAsc(trades.filter(isRealised));
 
   let cum = 0;
@@ -302,7 +369,7 @@ export function computeDrawdownAndNlvSeries(trades, snapshots = []) {
 
   const dailyPnlMap = new Map();
   for (const t of ordered) {
-    const day = String(t.closed_at || "").slice(0, 10);
+    const day = parseTimestampInfo(t.closed_at)?.dateIso || null;
     cum = Number((cum + Number(t.gross_pnl)).toFixed(2));
     if (day) {
       lastTradeDate = day;
@@ -335,14 +402,6 @@ export function computeDrawdownAndNlvSeries(trades, snapshots = []) {
     }
   }
 
-  const currentDd = Number((cum - peak).toFixed(2));
-  const isRecovered = currentDd >= 0;
-  let currentDdDays = 0;
-  if (!isRecovered && ddStartDate && lastTradeDate) {
-    currentDdDays = daysBetweenIso(ddStartDate, lastTradeDate);
-    if (currentDdDays > longestDdDays) longestDdDays = currentDdDays;
-  }
-
   const dailyPnl = [...dailyPnlMap.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([date, cumPnl]) => ({ date, cumPnl }));
@@ -367,6 +426,15 @@ export function computeDrawdownAndNlvSeries(trades, snapshots = []) {
   const latestNlvDate = nlvPoints.length ? nlvPoints[nlvPoints.length - 1].date : null;
   const nlvDelta = nlvPoints.length >= 2 ? Number((latestNlv - firstNlv).toFixed(2)) : null;
 
+  const reportingDate = maxIsoDate(asOfDate, lastTradeDate, latestNlvDate);
+  const currentDd = Number((cum - peak).toFixed(2));
+  const isRecovered = currentDd >= 0;
+  let currentDdDays = 0;
+  if (!isRecovered && ddStartDate && reportingDate) {
+    currentDdDays = daysBetweenIso(ddStartDate, reportingDate);
+    if (currentDdDays > longestDdDays) longestDdDays = currentDdDays;
+  }
+
   return {
     realisedCount: ordered.length,
     cumRealisedPnl: cum,
@@ -375,6 +443,7 @@ export function computeDrawdownAndNlvSeries(trades, snapshots = []) {
     longestDdDays,
     currentDd,
     currentDdDays,
+    reportingDate,
     isRecovered,
     hasNlv: nlvPoints.length > 0,
     firstNlv,
@@ -412,7 +481,7 @@ function buildExposureGroup(openTrades, keyFn, totalKnownRisk, latestNlv) {
 }
 
 export function computeOpenExposureConcentration(trades, latestNlv = null) {
-  const open = trades.filter((t) => !TERMINAL_STATUSES.has(t.status));
+  const open = (trades || []).filter(isActiveOpenTrade);
   let knownRiskCount = 0;
   let unknownRiskCount = 0;
   let totalKnownRisk = 0;
@@ -427,9 +496,10 @@ export function computeOpenExposureConcentration(trades, latestNlv = null) {
     }
   }
   totalKnownRisk = Number(totalKnownRisk.toFixed(2));
-  const validNlv = latestNlv !== null && latestNlv !== undefined && Number.isFinite(Number(latestNlv)) && Number(latestNlv) > 0
-    ? Number(latestNlv)
-    : null;
+  const validNlv =
+    latestNlv !== null && latestNlv !== undefined && Number.isFinite(Number(latestNlv)) && Number(latestNlv) > 0
+      ? Number(latestNlv)
+      : null;
 
   const bySymbol = buildExposureGroup(
     open,
@@ -463,13 +533,16 @@ export function computeOpenExposureConcentration(trades, latestNlv = null) {
       const ra = a.max_risk !== null && a.max_risk !== undefined ? Number(a.max_risk) : -1;
       const rb = b.max_risk !== null && b.max_risk !== undefined ? Number(b.max_risk) : -1;
       if (rb !== ra) return rb - ra;
-      return String(a.expiration || "").localeCompare(String(b.expiration || "")) ||
-        String(a.trade_id).localeCompare(String(b.trade_id));
+      return (
+        String(a.expiration || "").localeCompare(String(b.expiration || "")) ||
+        String(a.trade_id).localeCompare(String(b.trade_id))
+      );
     })
     .map((t) => {
-      const risk = t.max_risk !== null && t.max_risk !== undefined && Number.isFinite(Number(t.max_risk)) && Number(t.max_risk) > 0
-        ? Number(t.max_risk)
-        : null;
+      const risk =
+        t.max_risk !== null && t.max_risk !== undefined && Number.isFinite(Number(t.max_risk)) && Number(t.max_risk) > 0
+          ? Number(t.max_risk)
+          : null;
       return {
         trade_id: t.trade_id,
         symbol: t.symbol,

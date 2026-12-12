@@ -385,7 +385,8 @@ export function renderRollingExpectancyChart(container, rolling, { onSelectTrade
     .join("");
 
   container.innerHTML = `
-    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Rolling ${rolling.windowSize}-trade gross expectancy and win rate">
+    <svg viewBox="0 0 ${width} ${height}" role="group" aria-label="Rolling ${rolling.windowSize}-trade gross expectancy and win rate">
+      <title>Rolling ${rolling.windowSize}-trade gross expectancy and win rate</title>
       ${gridLines.join("")}
       <line x1="${pad.left}" x2="${width - pad.right}" y1="${zeroY.toFixed(1)}" y2="${zeroY.toFixed(1)}" stroke="#b8b3a6" stroke-dasharray="4 3" stroke-width="1"/>
       <polyline fill="none" stroke="#0b7a4b" stroke-width="1.8" stroke-dasharray="5 3" stroke-linejoin="round" stroke-linecap="round" points="${wrLine}"/>
@@ -450,11 +451,14 @@ export function renderNlvVsPnlChart(container, data) {
   const plotH = height - pad.top - pad.bottom;
 
   const allDates = [...new Set([...dailyPnl.map((p) => p.date), ...nlvPoints.map((p) => p.date)])].sort();
-  const dateIndex = new Map(allDates.map((d, i) => [d, i]));
-  const xForDate = (d) => {
-    const idx = dateIndex.get(d) ?? 0;
-    return allDates.length === 1 ? pad.left + plotW / 2 : pad.left + (idx / (allDates.length - 1)) * plotW;
-  };
+  const msForDate = (d) => Date.parse(`${d}T00:00:00Z`);
+  const allMs = allDates.map(msForDate).filter(Number.isFinite);
+  const minMs = allMs.length ? Math.min(...allMs) : 0;
+  const maxMs = allMs.length ? Math.max(...allMs) : 0;
+  const spanMs = maxMs - minMs;
+  const xForMs = (ms) =>
+    spanMs <= 0 ? pad.left + plotW / 2 : pad.left + ((ms - minMs) / spanMs) * plotW;
+  const xForDate = (d) => xForMs(msForDate(d));
 
   const pnlVals = dailyPnl.length ? [0, ...dailyPnl.map((p) => p.cumPnl)] : [0, 100];
   let minPnl = Math.min(...pnlVals);
@@ -502,16 +506,37 @@ export function renderNlvVsPnlChart(container, data) {
     );
   }
 
-  const labelIndices = allDates.length <= 5
-    ? allDates.map((_, i) => i)
-    : [0, Math.floor((allDates.length - 1) / 3), Math.floor(((allDates.length - 1) * 2) / 3), allDates.length - 1];
-  const xLabels = [...new Set(labelIndices)]
-    .map((idx) => `<text x="${xForDate(allDates[idx]).toFixed(1)}" y="${height - 8}" text-anchor="middle">${escapeHtml(allDates[idx])}</text>`)
+  const xLabelTicks = spanMs <= 0
+    ? [minMs]
+    : [minMs, minMs + spanMs / 3, minMs + (spanMs * 2) / 3, maxMs];
+  const seenLabels = new Set();
+  const xLabels = xLabelTicks
+    .map((ms) => {
+      const iso = new Date(Math.round(ms)).toISOString().slice(0, 10);
+      if (seenLabels.has(iso)) return "";
+      seenLabels.add(iso);
+      return `<text x="${xForMs(ms).toFixed(1)}" y="${height - 8}" text-anchor="middle">${escapeHtml(iso)}</text>`;
+    })
     .join("");
 
   const zeroY = yPnl(0);
-  const pnlPolyline = dailyPnl.length > 1
-    ? `<polyline fill="none" stroke="#1d4f7a" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${dailyPnl.map((p) => `${xForDate(p.date).toFixed(1)},${yPnl(p.cumPnl).toFixed(1)}`).join(" ")}"/>`
+  const stepCoords = [];
+  for (let i = 0; i < dailyPnl.length; i += 1) {
+    const pt = dailyPnl[i];
+    const x = xForDate(pt.date);
+    const y = yPnl(pt.cumPnl);
+    if (i > 0) {
+      const prevY = yPnl(dailyPnl[i - 1].cumPnl);
+      stepCoords.push(`${x.toFixed(1)},${prevY.toFixed(1)}`);
+    }
+    stepCoords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+  }
+  if (dailyPnl.length && maxMs > msForDate(dailyPnl[dailyPnl.length - 1].date)) {
+    const lastY = yPnl(dailyPnl[dailyPnl.length - 1].cumPnl);
+    stepCoords.push(`${xForMs(maxMs).toFixed(1)},${lastY.toFixed(1)}`);
+  }
+  const pnlPolyline = stepCoords.length > 1
+    ? `<polyline fill="none" stroke="#1d4f7a" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${stepCoords.join(" ")}"/>`
     : "";
   const nlvPolyline = nlvPoints.length > 1
     ? `<polyline fill="none" stroke="#b45309" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${nlvPoints.map((p) => `${xForDate(p.date).toFixed(1)},${yNlv(p.nlv).toFixed(1)}`).join(" ")}"/>`

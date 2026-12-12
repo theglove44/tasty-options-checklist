@@ -884,7 +884,7 @@ function renderRiskAndAccount(filtered) {
   const snapshots = state.account?.snapshots || [];
   const rollComp = computeRollChainComparison(filtered);
   const rolling = computeRollingExpectancy(filtered);
-  const sizing = computePostLossSizing(filtered);
+  const sizing = computePostLossSizing(filtered, state.allTrades);
   const hourBreakdown = computeEntryHourBreakdown(filtered);
   const ddNlv = computeDrawdownAndNlvSeries(filtered, snapshots);
   const exposure = computeOpenExposureConcentration(filtered, ddNlv.latestNlv);
@@ -902,8 +902,8 @@ function renderRiskAndAccount(filtered) {
   const recoverySub = !ddNlv.realisedCount
     ? "No closed trades in scope"
     : ddNlv.isRecovered
-      ? `Longest DD: ${ddNlv.longestDdDays}d`
-      : `In drawdown for ${ddNlv.currentDdDays}d (longest ${ddNlv.longestDdDays}d)`;
+      ? `Longest DD: ${ddNlv.longestDdDays}d${ddNlv.reportingDate ? ` · as of ${ddNlv.reportingDate}` : ""}`
+      : `In DD ${ddNlv.currentDdDays}d${ddNlv.reportingDate ? ` as of ${ddNlv.reportingDate}` : ""} (longest ${ddNlv.longestDdDays}d)`;
 
   const openRiskSub = exposure.totalRiskPctNlv !== null
     ? `${exposure.openCount} open · ${formatPct(exposure.totalRiskPctNlv)} of NLV (${formatDollars(exposure.latestNlv)})`
@@ -949,8 +949,24 @@ function renderRiskAndAccount(filtered) {
   } else {
     const groups = [
       { label: "Rolled / Adjusted", data: rollComp.rolled },
-      { label: "Non-Rolled", data: rollComp.nonRolled },
+      { label: "Non-Rolled (Took the Loss)", data: rollComp.nonRolledLosses },
+      { label: "Non-Rolled (All)", data: rollComp.nonRolled },
     ];
+    const formatAdjPnlCell = (data) => {
+      if (data.totalAdjustmentPnl !== null) {
+        const covText = data.totalRollEvents > 0
+          ? `${data.knownAdjustmentEventCount}/${data.totalRollEvents} known`
+          : `${data.knownAdjustmentEventCount} known`;
+        const avgText = data.avgPnlPerAdjustment !== null
+          ? ` · ${formatMoney(data.avgPnlPerAdjustment)}/adj`
+          : "";
+        return `<strong>${escapeHtml(formatMoney(data.totalAdjustmentPnl))}</strong><div><small>${escapeHtml(covText + avgText)}</small></div>`;
+      }
+      if (data.totalRollEvents > 0) {
+        return `—<div><small>0/${data.totalRollEvents} known</small></div>`;
+      }
+      return "—";
+    };
     els.rollComparison.innerHTML = `
       <table class="compact-table">
         <thead>
@@ -977,7 +993,7 @@ function renderRiskAndAccount(filtered) {
                   <td class="num ${pnlClass(data.avgPnl)}">${escapeHtml(formatMoney(data.avgPnl))}</td>
                   <td class="num">${data.avgHoldDays !== null ? `${data.avgHoldDays.toFixed(1)}d` : "—"}</td>
                   <td class="num">${data.totalRollEvents}</td>
-                  <td class="num ${pnlClass(data.totalAdjustmentPnl)}">${data.totalAdjustmentPnl !== null ? escapeHtml(formatMoney(data.totalAdjustmentPnl)) : "—"}</td>
+                  <td class="num ${pnlClass(data.totalAdjustmentPnl)}">${formatAdjPnlCell(data)}</td>
                 </tr>
               `
             )
@@ -993,8 +1009,13 @@ function renderRiskAndAccount(filtered) {
         <h3 class="sub-head">Rolled / Adjusted Closed Trades (${rollComp.rolledTrades.length}) — click to inspect timeline</h3>
         <div class="recent-list">
           ${rollComp.rolledTrades
-            .map(
-              (t) => `
+            .map((t) => {
+              const adjSub = t.adjustment_pnl !== null
+                ? `Adj P/L ${formatMoney(t.adjustment_pnl)}${t.roll_count > 0 && t.adjustment_pnl_known_count < t.roll_count ? ` (${t.adjustment_pnl_known_count}/${t.roll_count} known)` : ""}`
+                : t.roll_count > 0
+                  ? `Adj P/L unknown (0/${t.roll_count})`
+                  : t.status;
+              return `
                 <button type="button" class="recent-row" data-open-trade="${escapeHtml(t.trade_id)}">
                   <div class="recent-meta">
                     <strong>${escapeHtml(t.symbol)} · ${escapeHtml(strategyLabel(t.strategy_type))}</strong>
@@ -1002,11 +1023,11 @@ function renderRiskAndAccount(filtered) {
                   </div>
                   <div class="recent-pnl">
                     <strong class="${pnlClass(t.gross_pnl)}">${escapeHtml(formatMoney(t.gross_pnl))}</strong>
-                    <small>${t.adjustment_pnl !== null ? `Adj P/L ${escapeHtml(formatMoney(t.adjustment_pnl))}` : escapeHtml(t.status)}</small>
+                    <small>${escapeHtml(adjSub)}</small>
                   </div>
                 </button>
-              `
-            )
+              `;
+            })
             .join("")}
         </div>
       `;
@@ -1042,7 +1063,7 @@ function renderRiskAndAccount(filtered) {
           <small>${escapeHtml(ratioLabel)}</small>
         </div>
       </div>
-      <p class="sizing-note">Measures average defined max risk on trades opened on or after the most recent realised close (${sizing.totalPaired} paired entries). Observational check for tilt or size reduction.</p>
+      <p class="sizing-note">Pairs filtered entries against the most recent prior realised close across the full account (${sizing.totalPaired} paired entries). Observational check for tilt or size reduction.</p>
     `;
   }
 

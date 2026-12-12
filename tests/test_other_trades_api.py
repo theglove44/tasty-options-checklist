@@ -152,7 +152,38 @@ def test_risk_and_roll_facts_enrichment(trade, fills):
     assert rolled_facts["is_rolled"] is True
     assert rolled_facts["roll_count"] == 2
     assert rolled_facts["adjustment_pnl"] == -14.5
+    assert rolled_facts["adjustment_pnl_known_count"] == 2
     assert rolled_facts["entry_hour_utc"] == 15
+
+    # Partial adjustment P/L coverage + tentative events ignored
+    mixed_events = [
+        TradeEvent(1, trade.trade_id, "2026-01-06T16:00:00Z", "ROLL", realised_pnl=-25.0),
+        TradeEvent(2, trade.trade_id, "2026-01-06T17:00:00Z", "ADJUSTMENT", realised_pnl=None),
+        TradeEvent(3, trade.trade_id, "2026-01-06T18:00:00Z", "POSSIBLE_ADJUSTMENT", realised_pnl=-99.0),
+    ]
+    mixed_facts = trade_facts(trade, FeeMatch(), len(mixed_events), vix, events=mixed_events)
+    assert mixed_facts["is_rolled"] is True
+    assert mixed_facts["roll_count"] == 2
+    assert mixed_facts["adjustment_pnl"] == -25.0
+    assert mixed_facts["adjustment_pnl_known_count"] == 1
+
+    # Tentative adjustment tag/notes alone do not classify as confirmed roll
+    tentative = replace(
+        trade,
+        tags="[OTHER-TRADES] [POSSIBLE-ADJUSTMENT]",
+        notes="possible adjustment/roll detected during audit",
+    )
+    tentative_facts = trade_facts(
+        tentative,
+        FeeMatch(),
+        1,
+        vix,
+        events=[TradeEvent(9, trade.trade_id, "2026-01-06T18:00:00Z", "POSSIBLE_ADJUSTMENT", realised_pnl=-10.0)],
+    )
+    assert tentative_facts["is_rolled"] is False
+    assert tentative_facts["roll_count"] == 0
+    assert tentative_facts["adjustment_pnl"] is None
+    assert tentative_facts["adjustment_pnl_known_count"] == 0
 
     # Roll event with no realised_pnl keeps adjustment_pnl None
     no_pnl_roll = [TradeEvent(4, trade.trade_id, "2026-01-06T16:00:00Z", "ROLL", realised_pnl=None)]
@@ -160,6 +191,7 @@ def test_risk_and_roll_facts_enrichment(trade, fills):
     assert no_pnl_facts["is_rolled"] is True
     assert no_pnl_facts["roll_count"] == 1
     assert no_pnl_facts["adjustment_pnl"] is None
+    assert no_pnl_facts["adjustment_pnl_known_count"] == 0
 
     # Lifecycle tag detection without trade_events
     tagged = replace(trade, tags="[OTHER-TRADES] [ROLLED]", opened_at="2026-01-05")
@@ -175,22 +207,31 @@ def test_risk_and_roll_facts_enrichment(trade, fills):
     assert trade_facts(replace(trade, strategy_type="long-put"), FeeMatch(), 0, vix)["directional_bias"] == "bearish"
     assert trade_facts(replace(trade, strategy_type="iron-condor"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
     assert trade_facts(replace(trade, strategy_type="short-strangle"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
+    assert trade_facts(replace(trade, strategy_type="call-calendar"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
+    assert trade_facts(replace(trade, strategy_type="put-calendar"), FeeMatch(), 0, vix)["directional_bias"] == "neutral"
 
     bull_call_legs = [
-        {"option_type": "call", "strike": 500, "quantity": 1},
-        {"option_type": "call", "strike": 505, "quantity": -1},
+        {"option_type": "call", "strike": 500, "quantity": 1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 505, "quantity": -1, "expiration": "2026-02-20"},
     ]
     bear_call_legs = [
-        {"option_type": "call", "strike": 500, "quantity": -1},
-        {"option_type": "call", "strike": 505, "quantity": 1},
+        {"option_type": "call", "strike": 500, "quantity": -1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 505, "quantity": 1, "expiration": "2026-02-20"},
     ]
+    calendar_legs_a = [
+        {"option_type": "call", "strike": 500, "quantity": -1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 500, "quantity": 1, "expiration": "2026-03-20"},
+    ]
+    calendar_legs_b = list(reversed(calendar_legs_a))
     strangle_legs = [
-        {"option_type": "put", "strike": 480, "quantity": -1},
-        {"option_type": "call", "strike": 520, "quantity": -1},
+        {"option_type": "put", "strike": 480, "quantity": -1, "expiration": "2026-02-20"},
+        {"option_type": "call", "strike": 520, "quantity": -1, "expiration": "2026-02-20"},
     ]
     custom = replace(trade, strategy_type="custom-combo", legs_json="[]")
     assert trade_facts(custom, FeeMatch(), 0, vix, legs=bull_call_legs)["directional_bias"] == "bullish"
     assert trade_facts(custom, FeeMatch(), 0, vix, legs=bear_call_legs)["directional_bias"] == "bearish"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=calendar_legs_a)["directional_bias"] == "neutral"
+    assert trade_facts(custom, FeeMatch(), 0, vix, legs=calendar_legs_b)["directional_bias"] == "neutral"
     assert trade_facts(custom, FeeMatch(), 0, vix, legs=strangle_legs)["directional_bias"] == "neutral"
     assert trade_facts(custom, FeeMatch(), 0, vix, legs=[])["directional_bias"] == "unknown"
 

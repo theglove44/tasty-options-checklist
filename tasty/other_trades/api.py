@@ -19,6 +19,7 @@ from journal.stats import (
     close_date,
     dte_remaining_at_close,
     holding_days,
+    is_marker_excluded,
     is_rolled_defined_risk,
     premium_capture,
 )
@@ -35,7 +36,15 @@ from tasty.vix import VixBar, load_vix_history, vix_regime
 
 TERMINAL_STATUSES = {"CLOSED", "EXPIRED"}
 
-ROLL_ADJUST_EVENT_KEYWORDS = ("ROLL", "ADJUST")
+CONFIRMED_ROLL_ADJUST_EVENT_TYPES = {
+    "ROLL",
+    "ROLLED",
+    "ADJUST",
+    "ADJUSTMENT",
+    "ADJUSTED",
+    "ROLL_OPEN",
+    "ROLL_CLOSE",
+}
 ROLL_ADJUST_TAGS = {"ROLLED", "ROLL", "ADJUSTED", "ADJUSTMENT"}
 
 BULLISH_STRATEGIES = {
@@ -77,8 +86,12 @@ NEUTRAL_STRATEGIES = {
     "butterfly",
     "calendar",
     "calendar-spread",
+    "call-calendar",
+    "put-calendar",
     "diagonal",
     "diagonal-spread",
+    "call-diagonal",
+    "put-diagonal",
     "double-diagonal",
     "condor",
     "box-spread",
@@ -135,8 +148,13 @@ def _finite_number(value: float | None) -> float | None:
 
 
 def _is_roll_or_adjust_event(event: TradeEvent) -> bool:
-    event_type = (event.event_type or "").upper()
-    return any(keyword in event_type for keyword in ROLL_ADJUST_EVENT_KEYWORDS)
+    event_type = (event.event_type or "").strip().upper()
+    return event_type in CONFIRMED_ROLL_ADJUST_EVENT_TYPES
+
+
+def _is_tentative_adjustment_note(notes: str | None) -> bool:
+    lower = (notes or "").lower()
+    return "possible adjustment" in lower or "possible roll" in lower
 
 
 def _parse_utc_hour(raw: str | None) -> int | None:
@@ -173,27 +191,33 @@ def _directional_bias(trade: JournalTrade, legs: list[dict] | None = None) -> st
     valid = []
     for leg in parsed_legs:
         opt_type = str(leg.get("option_type") or "").strip().lower()
+        expiration = str(leg.get("expiration") or "").strip()
         try:
             qty = float(leg.get("quantity", 0))
             strike = float(leg.get("strike", 0))
         except (TypeError, ValueError):
             continue
         if opt_type in {"call", "put"} and qty != 0 and isfinite(qty) and isfinite(strike):
-            valid.append((opt_type, qty, strike))
+            valid.append((opt_type, qty, strike, expiration))
 
     if not valid:
         return "unknown"
 
-    # Two-leg vertical spread on same option type
+    # Two-leg spread on same option type with opposite quantities
     if len(valid) == 2 and valid[0][0] == valid[1][0] and valid[0][1] * valid[1][1] < 0:
         opt_type = valid[0][0]
-        low_leg, high_leg = sorted(valid, key=lambda item: item[2])
-        if opt_type == "call":
-            return "bullish" if low_leg[1] > 0 else "bearish"
-        return "bullish" if high_leg[1] < 0 else "bearish"
+        exp_a, exp_b = valid[0][3], valid[1][3]
+        if exp_a and exp_b and exp_a != exp_b:
+            return "neutral"
+        if valid[0][2] != valid[1][2] and abs(valid[0][1]) == abs(valid[1][1]):
+            low_leg, high_leg = sorted(valid, key=lambda item: item[2])
+            if opt_type == "call":
+                return "bullish" if low_leg[1] > 0 else "bearish"
+            return "bullish" if high_leg[1] < 0 else "bearish"
+        return "neutral"
 
     signs = []
-    for opt_type, qty, _ in valid:
+    for opt_type, qty, _, _ in valid:
         sign = 1 if (opt_type == "call" and qty > 0) or (opt_type == "put" and qty < 0) else -1
         signs.append(sign)
 
@@ -246,12 +270,18 @@ def trade_facts(
         if event.realised_pnl is not None and isfinite(event.realised_pnl)
     ]
     adjustment_pnl = round(sum(roll_pnls), 2) if roll_pnls else None
+    adjustment_pnl_known_count = len(roll_pnls)
     has_roll_tag = any(tag.strip("[]").upper() in ROLL_ADJUST_TAGS for tag in tags)
+    confirmed_rolled_defined_risk = (
+        not is_marker_excluded(trade)
+        and not _is_tentative_adjustment_note(trade.notes)
+        and is_rolled_defined_risk(trade)
+    )
     is_rolled = (
         roll_count > 0
         or has_roll_tag
         or trade.status == "ADJUSTED"
-        or is_rolled_defined_risk(trade)
+        or confirmed_rolled_defined_risk
     )
     entry_hour = _entry_hour_utc(trade, match)
     bias = _directional_bias(trade, legs)
@@ -288,6 +318,7 @@ def trade_facts(
         "is_rolled": is_rolled,
         "roll_count": roll_count,
         "adjustment_pnl": adjustment_pnl,
+        "adjustment_pnl_known_count": adjustment_pnl_known_count,
         "entry_hour_utc": entry_hour,
         "directional_bias": bias,
         **context,
