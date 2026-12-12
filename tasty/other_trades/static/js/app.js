@@ -1704,12 +1704,23 @@ function downloadTextFile(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function openReportModal(report, unmappedFilters = []) {
+let lastReportTrigger = null;
+
+function openReportModal(report, { unmappedFilters = [], notes = [], trigger = null } = {}) {
+  if (trigger) {
+    lastReportTrigger = trigger;
+  } else if (document.activeElement && document.activeElement !== document.body && !els.reportModal.contains(document.activeElement)) {
+    lastReportTrigger = document.activeElement;
+  }
   state.reports.currentReport = report;
   els.reportTitle.textContent = report.title || "Performance Report";
   els.reportMeta.textContent = report.generated_at ? `Generated ${report.generated_at}` : "";
+  const noteParts = [...notes];
   if (unmappedFilters.length) {
-    els.reportNote.textContent = `Note: Legacy server report omits Trade Lab-only filters: ${unmappedFilters.join(", ")}.`;
+    noteParts.push(`Legacy server report omits Trade Lab-only filters: ${unmappedFilters.join(", ")}.`);
+  }
+  if (noteParts.length) {
+    els.reportNote.textContent = `Note: ${noteParts.join(" ")}`;
     els.reportNote.hidden = false;
   } else {
     els.reportNote.hidden = true;
@@ -1726,6 +1737,10 @@ function closeReportModal() {
   els.reportModal.hidden = true;
   els.reportBackdrop.hidden = true;
   document.body.style.overflow = "";
+  if (lastReportTrigger && typeof lastReportTrigger.focus === "function" && lastReportTrigger.isConnected) {
+    lastReportTrigger.focus();
+  }
+  lastReportTrigger = null;
 }
 
 function sortValue(trade, key) {
@@ -1943,7 +1958,7 @@ els.buildReportBtn.addEventListener("click", async () => {
   els.buildReportBtn.textContent = "Building…";
   els.errorBanner.hidden = true;
   try {
-    const { params, unmapped } = buildPerformanceReportQuery(state.filters, {
+    const { params, unmapped, notes } = buildPerformanceReportQuery(state.filters, {
       fromYear: state.reports.yoyBase,
       toYear: state.reports.yoyCurr,
     });
@@ -1955,7 +1970,7 @@ els.buildReportBtn.addEventListener("click", async () => {
     if (!res.ok || !body || !body.html) {
       throw new Error((body && body.error) || `Report failed (${res.status})`);
     }
-    openReportModal(body, unmapped);
+    openReportModal(body, { unmappedFilters: unmapped, notes, trigger: els.buildReportBtn });
   } catch (err) {
     els.errorBanner.textContent = err.message || "Could not build performance report.";
     els.errorBanner.hidden = false;
@@ -1978,8 +1993,32 @@ els.reportPrint.addEventListener("click", () => {
 });
 els.reportClose.addEventListener("click", closeReportModal);
 els.reportBackdrop.addEventListener("click", closeReportModal);
+els.reportFrame.addEventListener("load", () => {
+  try {
+    els.reportFrame.contentDocument?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !els.reportModal.hidden) closeReportModal();
+    });
+  } catch { /* ignore cross-origin restrictions if any */ }
+});
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !els.reportModal.hidden) closeReportModal();
+  if (els.reportModal.hidden) return;
+  if (event.key === "Escape") {
+    closeReportModal();
+    return;
+  }
+  if (event.key === "Tab") {
+    const focusables = [...els.reportModal.querySelectorAll('button:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])')];
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 });
 
 els.pivotRow.addEventListener("change", () => {

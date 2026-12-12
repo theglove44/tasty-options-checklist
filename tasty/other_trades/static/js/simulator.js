@@ -1,4 +1,5 @@
 import { dimensionValuesForTrade, PIVOT_DIMENSIONS } from "./pivot.js";
+import { sortByCloseAsc } from "./risk.js";
 import { computeSummary, TERMINAL_STATUSES } from "./state.js";
 
 export const SIMULATOR_DIMENSIONS = PIVOT_DIMENSIONS.map(({ key, label }) => ({ key, label }));
@@ -74,13 +75,7 @@ export function ruleLabel(rule) {
 }
 
 export function simulateExclusionRules(trades, rules = []) {
-  const realised = trades
-    .filter(isRealisedTrade)
-    .sort(
-      (a, b) =>
-        String(a.closed_at || "").localeCompare(String(b.closed_at || "")) ||
-        String(a.trade_id || "").localeCompare(String(b.trade_id || ""))
-    );
+  const realised = sortByCloseAsc(trades.filter(isRealisedTrade));
 
   const normalizedRules = (rules || []).map((r, idx) => ({
     id: r.id ?? `rule-${idx}`,
@@ -102,8 +97,10 @@ export function simulateExclusionRules(trades, rules = []) {
 
   let actualCum = 0;
   let actualPeak = 0;
+  let actualMaxDd = 0;
   let simCum = 0;
   let simPeak = 0;
+  let simMaxDd = 0;
 
   for (let index = 0; index < realised.length; index += 1) {
     const trade = realised[index];
@@ -118,9 +115,10 @@ export function simulateExclusionRules(trades, rules = []) {
     const matchedActive = activeRules.filter((r) => tradeMatchesRule(trade, r));
     const excluded = matchedActive.length > 0;
 
-    actualCum = Number((actualCum + pnl).toFixed(2));
+    actualCum += pnl;
     if (actualCum > actualPeak) actualPeak = actualCum;
-    const actualDd = Number((actualCum - actualPeak).toFixed(2));
+    const actualDd = actualCum - actualPeak;
+    if (actualDd < actualMaxDd) actualMaxDd = actualDd;
 
     if (excluded) {
       excludedTrades.push({
@@ -129,10 +127,11 @@ export function simulateExclusionRules(trades, rules = []) {
       });
     } else {
       keptTrades.push(trade);
-      simCum = Number((simCum + pnl).toFixed(2));
+      simCum += pnl;
       if (simCum > simPeak) simPeak = simCum;
     }
-    const simDd = Number((simCum - simPeak).toFixed(2));
+    const simDd = simCum - simPeak;
+    if (simDd < simMaxDd) simMaxDd = simDd;
 
     equityComparison.push({
       index,
@@ -143,15 +142,23 @@ export function simulateExclusionRules(trades, rules = []) {
       gross_pnl: pnl,
       excluded,
       matchedRules: matchedActive.map(ruleLabel),
-      actualCum,
-      actualDd,
-      simCum,
-      simDd,
+      actualCum: Number(actualCum.toFixed(2)),
+      actualDd: Number(actualDd.toFixed(2)),
+      simCum: Number(simCum.toFixed(2)),
+      simDd: Number(simDd.toFixed(2)),
     });
   }
 
-  const actualSummary = computeSummary(realised);
-  const simulatedSummary = computeSummary(keptTrades);
+  const actualSummary = {
+    ...computeSummary(realised),
+    grossNet: Number(actualCum.toFixed(2)),
+    maxDd: Number(actualMaxDd.toFixed(2)),
+  };
+  const simulatedSummary = {
+    ...computeSummary(keptTrades),
+    grossNet: Number(simCum.toFixed(2)),
+    maxDd: Number(simMaxDd.toFixed(2)),
+  };
 
   const safeDiff = (a, b) => {
     if (a === null || a === undefined || b === null || b === undefined) return null;
@@ -174,11 +181,11 @@ export function simulateExclusionRules(trades, rules = []) {
     actualSummary,
     simulatedSummary,
     deltas: {
-      grossNet: Number((simulatedSummary.grossNet - actualSummary.grossNet).toFixed(2)),
+      grossNet: Number((simCum - actualCum).toFixed(2)),
       winRate: safeDiff(simulatedSummary.winRate, actualSummary.winRate),
       expectancy: safeDiff(simulatedSummary.expectancy, actualSummary.expectancy),
       pf: safeDiff(simulatedSummary.pf, actualSummary.pf),
-      maxDd: Number((simulatedSummary.maxDd - actualSummary.maxDd).toFixed(2)),
+      maxDd: Number((simMaxDd - actualMaxDd).toFixed(2)),
     },
     excludedTrades,
     equityComparison,

@@ -69,6 +69,7 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert 'data-tab="reports"' in body
             assert 'data-panel="reports"' in body
             assert 'data-report-modal' in body
+            assert 'sandbox="allow-modals allow-same-origin"' in body
 
         with urllib.request.urlopen(f"{base_url}/legacy") as resp:
             assert resp.status == 200
@@ -1216,10 +1217,50 @@ assert.equal(q1.params.get("symbol"), "SPY");
 assert.equal(q1.params.get("vix"), "UNKNOWN");
 assert.deepEqual(q1.params.getAll("dte"), ["0DTE", "1-7"]);
 assert.equal(q1.unmapped.length, 2);
+assert.equal(q1.notes.length, 1);
+assert.equal(q1.notes[0].includes("entry-day close"), true);
 
 const q2 = buildPerformanceReportQuery({{ period: "all", dte: "22-45" }});
 assert.deepEqual(q2.params.getAll("dte"), []);
 assert.equal(q2.unmapped.length, 1);
+assert.equal(q2.notes.length, 0);
+
+// 6. Mixed-format UTC/date-only close ordering matches legacy Python drawdown (-$200, not -$100)
+const mixedOrderTrades = [
+  {{ trade_id: "m-date-only", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED", opened_at: "2026-04-01", closed_at: "2026-04-10", gross_pnl: 100 }},
+  {{ trade_id: "m-tz-early", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED", opened_at: "2026-04-02T14:00:00Z", closed_at: "2026-04-10T10:00:00-04:00", gross_pnl: -100 }},
+  {{ trade_id: "m-utc-later", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED", opened_at: "2026-04-03T14:00:00Z", closed_at: "2026-04-10T15:00:00Z", gross_pnl: -100 }},
+];
+// UTC order: m-tz-early (14:00Z, -100), m-utc-later (15:00Z, -100 -> -200 DD), m-date-only (date-only last, +100 -> -100)
+const mixedYear = computeYearSummary(mixedOrderTrades, 2026);
+assert.equal(mixedYear.maxDd, -200);
+const mixedSim = simulateExclusionRules(mixedOrderTrades, []);
+assert.equal(mixedSim.actualSummary.maxDd, -200);
+assert.deepEqual(mixedSim.equityComparison.map((p) => p.trade_id), ["m-tz-early", "m-utc-later", "m-date-only"]);
+
+// 7. Sub-cent accumulation precision (KPI and chart endpoint both equal $0.01, no per-step rounding drift)
+const tinyTrades = [
+  {{ trade_id: "tiny-1", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED", closed_at: "2026-05-01T15:00:00Z", gross_pnl: 0.004 }},
+  {{ trade_id: "tiny-2", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED", closed_at: "2026-05-02T15:00:00Z", gross_pnl: 0.004 }},
+  {{ trade_id: "tiny-3", symbol: "SPY", strategy_type: "put-credit-spread", status: "CLOSED", closed_at: "2026-05-03T15:00:00Z", gross_pnl: 0.004 }},
+];
+const tinySim = simulateExclusionRules(tinyTrades, []);
+assert.equal(tinySim.actualSummary.grossNet, 0.01);
+assert.equal(tinySim.equityComparison[2].actualCum, 0.01);
+assert.equal(tinySim.simulatedSummary.grossNet, 0.01);
+assert.equal(tinySim.equityComparison[2].simCum, 0.01);
+
+// 8. All-excluded simulator case (unavailable expectancy/PF deltas are null)
+const allExcluded = simulateExclusionRules(tinyTrades, [
+  {{ id: "all", dimension: "symbol", value: "SPY", label: "SPY", enabled: true }},
+]);
+assert.equal(allExcluded.keptCount, 0);
+assert.equal(allExcluded.excludedCount, 3);
+assert.equal(allExcluded.simulatedSummary.winRate, null);
+assert.equal(allExcluded.simulatedSummary.expectancy, null);
+assert.equal(allExcluded.simulatedSummary.pf, null);
+assert.equal(allExcluded.deltas.expectancy, null);
+assert.equal(allExcluded.deltas.pf, null);
 
 console.log("OK");
 """

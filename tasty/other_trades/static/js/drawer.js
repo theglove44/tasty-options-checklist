@@ -92,7 +92,8 @@ export function createTradeDrawer({ token }) {
 
     const marks = Array.isArray(detail.marks) ? detail.marks : [];
     const excursion = detail.excursion || { mae: null, mfe: null, mark_count: marks.length };
-    const markCount = excursion.mark_count ?? marks.length;
+    const rawMarkCount = excursion.mark_count ?? marks.length;
+    const markCount = Number.isFinite(Number(rawMarkCount)) ? Number(rawMarkCount) : marks.length;
     const marksHtml = marks.length
       ? `<table class="drawer-table">
            <thead>
@@ -114,7 +115,7 @@ export function createTradeDrawer({ token }) {
                <td class="num">${m.mark_value !== null && m.mark_value !== undefined ? escapeHtml(formatDollars(m.mark_value)) : "—"}</td>
                <td class="num ${pnlClass(m.unrealised_pnl)}"><strong>${escapeHtml(formatMoney(m.unrealised_pnl))}</strong></td>
                <td class="num ${pnlClass(m.pnl_pct_of_max)}">${escapeHtml(formatPct(m.pnl_pct_of_max))}</td>
-               <td class="num">${m.dte_remaining ?? "—"}</td>
+               <td class="num">${m.dte_remaining !== null && m.dte_remaining !== undefined ? escapeHtml(String(m.dte_remaining)) : "—"}</td>
                <td class="num">${m.ivr !== null && m.ivr !== undefined ? `${Number(m.ivr).toFixed(1)}%` : "—"}</td>
                <td>${escapeHtml(m.source || "—")}</td>
              </tr>`).join("")}

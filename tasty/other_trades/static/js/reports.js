@@ -1,3 +1,4 @@
+import { sortByCloseAsc } from "./risk.js";
 import { TERMINAL_STATUSES } from "./state.js";
 
 const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -117,13 +118,7 @@ export function computeCloseMonthGrid(trades, year) {
 export function computeYearSummary(trades, year) {
   const targetYear = Number(year);
   const closed = trades.filter((t) => TERMINAL_STATUSES.has(t.status) && isoYear(t.closed_at) === targetYear);
-  const realised = closed
-    .filter(isRealisedTrade)
-    .sort(
-      (a, b) =>
-        String(a.closed_at || "").localeCompare(String(b.closed_at || "")) ||
-        String(a.trade_id || "").localeCompare(String(b.trade_id || ""))
-    );
+  const realised = sortByCloseAsc(closed.filter(isRealisedTrade));
 
   let net = 0;
   let wins = 0;
@@ -211,6 +206,7 @@ export function computeYoyBridge(base, curr) {
 export function buildPerformanceReportQuery(filters = {}, { fromYear = null, toYear = null } = {}) {
   const params = new URLSearchParams();
   const unmapped = [];
+  const notes = [];
 
   params.set("period", filters.period || "all");
   if (fromYear) params.set("fromYear", String(fromYear));
@@ -223,6 +219,9 @@ export function buildPerformanceReportQuery(filters = {}, { fromYear = null, toY
     const normalizedVix = filters.vix === "Unknown" ? "UNKNOWN" : filters.vix;
     if (LEGACY_VIX_REGIMES.has(normalizedVix)) {
       params.append("vix", normalizedVix);
+      notes.push(
+        `VIX filter (${normalizedVix}) uses the legacy entry-day close convention in the server report (Trade Lab uses prior trading day's close), so the trade set may differ.`
+      );
     } else {
       unmapped.push(`VIX (${filters.vix})`);
     }
@@ -242,5 +241,5 @@ export function buildPerformanceReportQuery(filters = {}, { fromYear = null, toY
   if (filters.status) unmapped.push(`Status (${filters.status})`);
   if (filters.q) unmapped.push(`Search ("${filters.q}")`);
 
-  return { params, unmapped };
+  return { params, unmapped, notes };
 }
