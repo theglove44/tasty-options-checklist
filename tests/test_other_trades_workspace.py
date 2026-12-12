@@ -60,6 +60,8 @@ def test_workspace_index_and_legacy_route_inject_token(tmp_path: Path):
             assert '/workspace/assets/js/app.js' in body
             assert 'data-tab="exits"' in body
             assert 'data-panel="exits"' in body
+            assert 'data-tab="explore"' in body
+            assert 'data-panel="explore"' in body
 
         with urllib.request.urlopen(f"{base_url}/legacy") as resp:
             assert resp.status == 200
@@ -91,6 +93,7 @@ def test_workspace_serves_static_es_modules_and_blocks_traversal(tmp_path: Path)
             "/workspace/assets/js/format.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/charts.js": "application/javascript; charset=utf-8",
             "/workspace/assets/js/drawer.js": "application/javascript; charset=utf-8",
+            "/workspace/assets/js/pivot.js": "application/javascript; charset=utf-8",
         }
         for path, expected_ct in expected_assets.items():
             with urllib.request.urlopen(f"{base_url}{path}") as resp:
@@ -184,6 +187,209 @@ assert.equal(groups[1].key, "iron-condor");
 const weeks = buildCalendarWeeks(trades, 2026, 5);
 const totalTrades = weeks.reduce((acc, w) => acc + w.weekTrades, 0);
 assert.equal(totalTrades, 2);
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_pivot_explorer_and_bootstrap():
+    state_url = (WORKSPACE_DIR / "js" / "state.js").as_uri()
+    pivot_url = (WORKSPACE_DIR / "js" / "pivot.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ ALLOWED_TABS, readFiltersFromUrl }} from {json.dumps(state_url)};
+import {{
+  buildPivotMatrix,
+  cellGlobalFilterPatch,
+  computeBootstrapCI,
+  entryWeekdayBucket,
+  formatPivotMetric,
+  holdPeriodBucket,
+  pivotCellKey,
+  thinSampleLevel,
+}} from {json.dumps(pivot_url)};
+
+// URL tab state
+assert.equal(ALLOWED_TABS.has("explore"), true);
+const parsed = readFiltersFromUrl("?tab=explore&vix=15-20&dte=22-45");
+assert.equal(parsed.tab, "explore");
+assert.equal(parsed.vix, "15-20");
+assert.equal(parsed.dte, "22-45");
+
+// Bucketing helpers
+assert.equal(entryWeekdayBucket("2026-05-04T14:00:00Z"), "Mon");
+assert.equal(entryWeekdayBucket("2026-05-05T14:00:00Z"), "Tue");
+assert.equal(entryWeekdayBucket("2026-05-06T14:00:00Z"), "Wed");
+assert.equal(entryWeekdayBucket("2026-05-07T14:00:00Z"), "Thu");
+assert.equal(entryWeekdayBucket("2026-05-08T14:00:00Z"), "Fri");
+assert.equal(entryWeekdayBucket(null), "Unknown");
+
+assert.equal(holdPeriodBucket(0), "0-1d");
+assert.equal(holdPeriodBucket(1), "0-1d");
+assert.equal(holdPeriodBucket(5), "2-5d");
+assert.equal(holdPeriodBucket(14), "6-14d");
+assert.equal(holdPeriodBucket(21), "15-30d");
+assert.equal(holdPeriodBucket(45), "31+d");
+assert.equal(holdPeriodBucket(null), "Unknown");
+
+assert.equal(thinSampleLevel(0), "empty");
+assert.equal(thinSampleLevel(4), "critical");
+assert.equal(thinSampleLevel(5), "warn");
+assert.equal(thinSampleLevel(9), "warn");
+assert.equal(thinSampleLevel(10), "ok");
+
+// Build synthetic trades spanning multiple dimensions
+const trades = [
+  // 6 put-credit-spread trades in 22-45 DTE (5 wins, 1 loss) -> warn sample (n=6)
+  ...Array.from({{ length: 5 }}, (_, i) => ({{
+    trade_id: `pcs-win-${{i}}`, symbol: i < 3 ? "SPY" : "QQQ",
+    strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-05-04T14:00:00Z", closed_at: `2026-05-${{String(10 + i).padStart(2, "0")}}T15:00:00Z`,
+    dte_at_entry: 30, hold_days: 6 + i, gross_pnl: 100 + i * 10,
+    r_multiple: 0.25 + i * 0.05, entry_vix_regime: "15-20",
+    tags: i === 0 ? ["core", "high-iv"] : ["core"],
+  }})),
+  {{
+    trade_id: "pcs-loss-0", symbol: "SPY",
+    strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-05-05T14:00:00Z", closed_at: "2026-05-08T15:00:00Z",
+    dte_at_entry: 28, hold_days: 3, gross_pnl: -150,
+    r_multiple: -0.5, entry_vix_regime: "20-25",
+    tags: ["earnings"],
+  }},
+  // 2 iron-condor trades in 8-21 DTE -> critical thin sample (n=2)
+  {{
+    trade_id: "ic-1", symbol: "IWM",
+    strategy_type: "iron-condor", status: "EXPIRED",
+    opened_at: "2026-05-06T14:00:00Z", closed_at: "2026-05-20T20:00:00Z",
+    dte_at_entry: 14, hold_days: 14, gross_pnl: 200,
+    r_multiple: 0.4, entry_vix_regime: "<15",
+    tags: [],
+  }},
+  {{
+    trade_id: "ic-2", symbol: "AAPL",
+    strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2026-05-08T14:00:00Z", closed_at: "2026-05-09T15:00:00Z",
+    dte_at_entry: 18, hold_days: 1, gross_pnl: -80,
+    r_multiple: -0.2, entry_vix_regime: "25+",
+    tags: ["high-iv"],
+  }},
+  // Open trade should be excluded from realised pivot cells
+  {{
+    trade_id: "open-1", symbol: "MSFT",
+    strategy_type: "iron-condor", status: "OPEN",
+    opened_at: "2026-05-21T14:00:00Z", closed_at: null,
+    dte_at_entry: 35, hold_days: null, gross_pnl: null,
+    r_multiple: null, entry_vix_regime: "15-20",
+    tags: ["core"],
+  }},
+];
+
+// 1. Strategy x DTE matrix
+const mExp = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "expectancy" }});
+assert.equal(mExp.grandTotal.n, 8);
+assert.equal(mExp.grandTotal.grossNet, 570);
+assert.deepEqual(mExp.cols.map((c) => c.key), ["8-21", "22-45"]);
+assert.deepEqual(mExp.rows.map((r) => r.key), ["put-credit-spread", "iron-condor"]);
+
+const pcsCell = mExp.cells[pivotCellKey("put-credit-spread", "22-45")];
+assert.equal(pcsCell.n, 6);
+assert.equal(pcsCell.thinLevel, "warn");
+assert.equal(pcsCell.grossNet, 450);
+assert.equal(pcsCell.expectancy, 75);
+assert.equal(pcsCell.profitFactor, 600 / 150);
+
+const icCell = mExp.cells[pivotCellKey("iron-condor", "8-21")];
+assert.equal(icCell.n, 2);
+assert.equal(icCell.thinLevel, "critical");
+assert.equal(icCell.grossNet, 120);
+assert.equal(icCell.expectancy, 60);
+
+const emptyCell = mExp.cells[pivotCellKey("put-credit-spread", "8-21")];
+assert.equal(emptyCell.n, 0);
+assert.equal(emptyCell.thinLevel, "empty");
+
+// 2. Metric switching (win_rate, profit_factor, avg_r, gross_pnl)
+const mWr = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "win_rate" }});
+assert.equal(mWr.cells[pivotCellKey("put-credit-spread", "22-45")].metricValue, 5 / 6);
+assert.equal(formatPivotMetric("win_rate", 0.5), "50%");
+
+const mPf = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "profit_factor" }});
+assert.equal(mPf.cells[pivotCellKey("put-credit-spread", "22-45")].metricValue, 4);
+assert.equal(formatPivotMetric("profit_factor", Infinity), "∞");
+
+const mR = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "avg_r" }});
+assert.ok(Math.abs(mR.cells[pivotCellKey("iron-condor", "8-21")].metricValue - 0.1) < 1e-9);
+
+// 3. Tag multi-valued dimension & deduplicated totals
+const mTag = buildPivotMatrix(trades, {{ rowDim: "tag", colDim: "strategy", metric: "gross_pnl" }});
+assert.equal(mTag.isMultiValued, true);
+assert.equal(mTag.cells[pivotCellKey("core", "put-credit-spread")].n, 5);
+assert.equal(mTag.cells[pivotCellKey("high-iv", "put-credit-spread")].n, 1);
+assert.equal(mTag.cells[pivotCellKey("__untagged__", "iron-condor")].n, 1);
+// Column total for put-credit-spread deduplicates pcs-win-0 which had 2 tags
+assert.equal(mTag.colTotals["put-credit-spread"].n, 6);
+
+// 4. Symbol top-N + Other bucketing
+const mSym = buildPivotMatrix(trades, {{ rowDim: "symbol", colDim: "vix", metric: "gross_pnl", maxSymbols: 2 }});
+assert.deepEqual(mSym.rows.map((r) => r.key), ["SPY", "QQQ", "__other__"]);
+assert.equal(mSym.rowTotals["__other__"].n, 2);
+assert.deepEqual(mSym.cols.map((c) => c.key), ["<15", "15-20", "20-25", "25+"]);
+
+// 5. Weekday x Hold natural ordering
+const mWh = buildPivotMatrix(trades, {{ rowDim: "weekday", colDim: "hold", metric: "expectancy" }});
+assert.deepEqual(mWh.rows.map((r) => r.key), ["Mon", "Tue", "Wed", "Fri"]);
+assert.deepEqual(mWh.cols.map((c) => c.key), ["0-1d", "2-5d", "6-14d"]);
+
+// 6. Cross-filter patch generation
+const p1 = cellGlobalFilterPatch("strategy", "put-credit-spread", "dte", "22-45");
+assert.equal(p1.supported, true);
+assert.deepEqual(p1.patch, {{ strategy: "put-credit-spread", dte: "22-45" }});
+
+const p2 = cellGlobalFilterPatch("symbol", "__other__", "weekday", "Mon");
+assert.equal(p2.supported, false);
+assert.deepEqual(p2.patch, {{}});
+
+const p3 = cellGlobalFilterPatch("tag", "earnings", "vix", "20-25");
+assert.equal(p3.supported, true);
+assert.deepEqual(p3.patch, {{ q: "earnings", vix: "20-25" }});
+
+const p4 = cellGlobalFilterPatch("tag", "__untagged__", "hold", "2-5d");
+assert.equal(p4.supported, false);
+
+// 7. Deterministic seeded bootstrap CIs
+const ciThin = computeBootstrapCI(icCell.trades);
+assert.equal(ciThin.sufficient, false);
+assert.equal(ciThin.n, 2);
+assert.equal(ciThin.expectancy.lower, null);
+assert.equal(ciThin.profitFactor.upper, null);
+
+const ci1 = computeBootstrapCI(trades, {{ iterations: 500, confidence: 0.95, seed: 424242 }});
+const ci2 = computeBootstrapCI(trades, {{ iterations: 500, confidence: 0.95, seed: 424242 }});
+assert.equal(ci1.sufficient, true);
+assert.equal(ci1.n, 8);
+assert.equal(ci1.expectancy.lower, ci2.expectancy.lower);
+assert.equal(ci1.expectancy.upper, ci2.expectancy.upper);
+assert.equal(ci1.profitFactor.lower, ci2.profitFactor.lower);
+assert.equal(ci1.profitFactor.upper, ci2.profitFactor.upper);
+assert.ok(ci1.expectancy.lower <= ci1.expectancy.point && ci1.expectancy.point <= ci1.expectancy.upper);
+assert.ok(ci1.profitFactor.lower <= ci1.profitFactor.point && ci1.profitFactor.point <= ci1.profitFactor.upper);
+
+// All-win bootstrap produces Infinity profit factor without NaN
+const allWins = trades.filter((t) => (t.gross_pnl || 0) > 0);
+const ciWins = computeBootstrapCI(allWins, {{ iterations: 200, seed: 99 }});
+assert.equal(ciWins.sufficient, true);
+assert.equal(ciWins.profitFactor.point, Infinity);
+assert.equal(ciWins.profitFactor.lower, Infinity);
+assert.equal(ciWins.profitFactor.upper, Infinity);
+
 console.log("OK");
 """
     result = subprocess.run(
@@ -320,6 +526,209 @@ assert.equal(feeDrag.verifiedGrossNet, 32);
 assert.equal(feeDrag.verifiedAfterCostNet, 19.5);
 assert.equal(feeDrag.flippedTrades.length, 1);
 assert.equal(feeDrag.flippedTrades[0].trade_id, "fee-flipped");
+console.log("OK");
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "OK"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_workspace_es_modules_pivot_explorer_and_bootstrap():
+    state_url = (WORKSPACE_DIR / "js" / "state.js").as_uri()
+    pivot_url = (WORKSPACE_DIR / "js" / "pivot.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ ALLOWED_TABS, readFiltersFromUrl }} from {json.dumps(state_url)};
+import {{
+  buildPivotMatrix,
+  cellGlobalFilterPatch,
+  computeBootstrapCI,
+  entryWeekdayBucket,
+  formatPivotMetric,
+  holdPeriodBucket,
+  pivotCellKey,
+  thinSampleLevel,
+}} from {json.dumps(pivot_url)};
+
+// URL tab state
+assert.equal(ALLOWED_TABS.has("explore"), true);
+const parsed = readFiltersFromUrl("?tab=explore&vix=15-20&dte=22-45");
+assert.equal(parsed.tab, "explore");
+assert.equal(parsed.vix, "15-20");
+assert.equal(parsed.dte, "22-45");
+
+// Bucketing helpers
+assert.equal(entryWeekdayBucket("2026-05-04T14:00:00Z"), "Mon");
+assert.equal(entryWeekdayBucket("2026-05-05T14:00:00Z"), "Tue");
+assert.equal(entryWeekdayBucket("2026-05-06T14:00:00Z"), "Wed");
+assert.equal(entryWeekdayBucket("2026-05-07T14:00:00Z"), "Thu");
+assert.equal(entryWeekdayBucket("2026-05-08T14:00:00Z"), "Fri");
+assert.equal(entryWeekdayBucket(null), "Unknown");
+
+assert.equal(holdPeriodBucket(0), "0-1d");
+assert.equal(holdPeriodBucket(1), "0-1d");
+assert.equal(holdPeriodBucket(5), "2-5d");
+assert.equal(holdPeriodBucket(14), "6-14d");
+assert.equal(holdPeriodBucket(21), "15-30d");
+assert.equal(holdPeriodBucket(45), "31+d");
+assert.equal(holdPeriodBucket(null), "Unknown");
+
+assert.equal(thinSampleLevel(0), "empty");
+assert.equal(thinSampleLevel(4), "critical");
+assert.equal(thinSampleLevel(5), "warn");
+assert.equal(thinSampleLevel(9), "warn");
+assert.equal(thinSampleLevel(10), "ok");
+
+// Build synthetic trades spanning multiple dimensions
+const trades = [
+  // 6 put-credit-spread trades in 22-45 DTE (5 wins, 1 loss) -> warn sample (n=6)
+  ...Array.from({{ length: 5 }}, (_, i) => ({{
+    trade_id: `pcs-win-${{i}}`, symbol: i < 3 ? "SPY" : "QQQ",
+    strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-05-04T14:00:00Z", closed_at: `2026-05-${{String(10 + i).padStart(2, "0")}}T15:00:00Z`,
+    dte_at_entry: 30, hold_days: 6 + i, gross_pnl: 100 + i * 10,
+    r_multiple: 0.25 + i * 0.05, entry_vix_regime: "15-20",
+    tags: i === 0 ? ["core", "high-iv"] : ["core"],
+  }})),
+  {{
+    trade_id: "pcs-loss-0", symbol: "SPY",
+    strategy_type: "put-credit-spread", status: "CLOSED",
+    opened_at: "2026-05-05T14:00:00Z", closed_at: "2026-05-08T15:00:00Z",
+    dte_at_entry: 28, hold_days: 3, gross_pnl: -150,
+    r_multiple: -0.5, entry_vix_regime: "20-25",
+    tags: ["earnings"],
+  }},
+  // 2 iron-condor trades in 8-21 DTE -> critical thin sample (n=2)
+  {{
+    trade_id: "ic-1", symbol: "IWM",
+    strategy_type: "iron-condor", status: "EXPIRED",
+    opened_at: "2026-05-06T14:00:00Z", closed_at: "2026-05-20T20:00:00Z",
+    dte_at_entry: 14, hold_days: 14, gross_pnl: 200,
+    r_multiple: 0.4, entry_vix_regime: "<15",
+    tags: [],
+  }},
+  {{
+    trade_id: "ic-2", symbol: "AAPL",
+    strategy_type: "iron-condor", status: "CLOSED",
+    opened_at: "2026-05-08T14:00:00Z", closed_at: "2026-05-09T15:00:00Z",
+    dte_at_entry: 18, hold_days: 1, gross_pnl: -80,
+    r_multiple: -0.2, entry_vix_regime: "25+",
+    tags: ["high-iv"],
+  }},
+  // Open trade should be excluded from realised pivot cells
+  {{
+    trade_id: "open-1", symbol: "MSFT",
+    strategy_type: "iron-condor", status: "OPEN",
+    opened_at: "2026-05-21T14:00:00Z", closed_at: null,
+    dte_at_entry: 35, hold_days: null, gross_pnl: null,
+    r_multiple: null, entry_vix_regime: "15-20",
+    tags: ["core"],
+  }},
+];
+
+// 1. Strategy x DTE matrix
+const mExp = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "expectancy" }});
+assert.equal(mExp.grandTotal.n, 8);
+assert.equal(mExp.grandTotal.grossNet, 570);
+assert.deepEqual(mExp.cols.map((c) => c.key), ["8-21", "22-45"]);
+assert.deepEqual(mExp.rows.map((r) => r.key), ["put-credit-spread", "iron-condor"]);
+
+const pcsCell = mExp.cells[pivotCellKey("put-credit-spread", "22-45")];
+assert.equal(pcsCell.n, 6);
+assert.equal(pcsCell.thinLevel, "warn");
+assert.equal(pcsCell.grossNet, 450);
+assert.equal(pcsCell.expectancy, 75);
+assert.equal(pcsCell.profitFactor, 600 / 150);
+
+const icCell = mExp.cells[pivotCellKey("iron-condor", "8-21")];
+assert.equal(icCell.n, 2);
+assert.equal(icCell.thinLevel, "critical");
+assert.equal(icCell.grossNet, 120);
+assert.equal(icCell.expectancy, 60);
+
+const emptyCell = mExp.cells[pivotCellKey("put-credit-spread", "8-21")];
+assert.equal(emptyCell.n, 0);
+assert.equal(emptyCell.thinLevel, "empty");
+
+// 2. Metric switching (win_rate, profit_factor, avg_r, gross_pnl)
+const mWr = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "win_rate" }});
+assert.equal(mWr.cells[pivotCellKey("put-credit-spread", "22-45")].metricValue, 5 / 6);
+assert.equal(formatPivotMetric("win_rate", 0.5), "50%");
+
+const mPf = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "profit_factor" }});
+assert.equal(mPf.cells[pivotCellKey("put-credit-spread", "22-45")].metricValue, 4);
+assert.equal(formatPivotMetric("profit_factor", Infinity), "∞");
+
+const mR = buildPivotMatrix(trades, {{ rowDim: "strategy", colDim: "dte", metric: "avg_r" }});
+assert.ok(Math.abs(mR.cells[pivotCellKey("iron-condor", "8-21")].metricValue - 0.1) < 1e-9);
+
+// 3. Tag multi-valued dimension & deduplicated totals
+const mTag = buildPivotMatrix(trades, {{ rowDim: "tag", colDim: "strategy", metric: "gross_pnl" }});
+assert.equal(mTag.isMultiValued, true);
+assert.equal(mTag.cells[pivotCellKey("core", "put-credit-spread")].n, 5);
+assert.equal(mTag.cells[pivotCellKey("high-iv", "put-credit-spread")].n, 1);
+assert.equal(mTag.cells[pivotCellKey("__untagged__", "iron-condor")].n, 1);
+// Column total for put-credit-spread deduplicates pcs-win-0 which had 2 tags
+assert.equal(mTag.colTotals["put-credit-spread"].n, 6);
+
+// 4. Symbol top-N + Other bucketing
+const mSym = buildPivotMatrix(trades, {{ rowDim: "symbol", colDim: "vix", metric: "gross_pnl", maxSymbols: 2 }});
+assert.deepEqual(mSym.rows.map((r) => r.key), ["SPY", "QQQ", "__other__"]);
+assert.equal(mSym.rowTotals["__other__"].n, 2);
+assert.deepEqual(mSym.cols.map((c) => c.key), ["<15", "15-20", "20-25", "25+"]);
+
+// 5. Weekday x Hold natural ordering
+const mWh = buildPivotMatrix(trades, {{ rowDim: "weekday", colDim: "hold", metric: "expectancy" }});
+assert.deepEqual(mWh.rows.map((r) => r.key), ["Mon", "Tue", "Wed", "Fri"]);
+assert.deepEqual(mWh.cols.map((c) => c.key), ["0-1d", "2-5d", "6-14d"]);
+
+// 6. Cross-filter patch generation
+const p1 = cellGlobalFilterPatch("strategy", "put-credit-spread", "dte", "22-45");
+assert.equal(p1.supported, true);
+assert.deepEqual(p1.patch, {{ strategy: "put-credit-spread", dte: "22-45" }});
+
+const p2 = cellGlobalFilterPatch("symbol", "__other__", "weekday", "Mon");
+assert.equal(p2.supported, false);
+assert.deepEqual(p2.patch, {{}});
+
+const p3 = cellGlobalFilterPatch("tag", "earnings", "vix", "20-25");
+assert.equal(p3.supported, true);
+assert.deepEqual(p3.patch, {{ q: "earnings", vix: "20-25" }});
+
+const p4 = cellGlobalFilterPatch("tag", "__untagged__", "hold", "2-5d");
+assert.equal(p4.supported, false);
+
+// 7. Deterministic seeded bootstrap CIs
+const ciThin = computeBootstrapCI(icCell.trades);
+assert.equal(ciThin.sufficient, false);
+assert.equal(ciThin.n, 2);
+assert.equal(ciThin.expectancy.lower, null);
+assert.equal(ciThin.profitFactor.upper, null);
+
+const ci1 = computeBootstrapCI(trades, {{ iterations: 500, confidence: 0.95, seed: 424242 }});
+const ci2 = computeBootstrapCI(trades, {{ iterations: 500, confidence: 0.95, seed: 424242 }});
+assert.equal(ci1.sufficient, true);
+assert.equal(ci1.n, 8);
+assert.equal(ci1.expectancy.lower, ci2.expectancy.lower);
+assert.equal(ci1.expectancy.upper, ci2.expectancy.upper);
+assert.equal(ci1.profitFactor.lower, ci2.profitFactor.lower);
+assert.equal(ci1.profitFactor.upper, ci2.profitFactor.upper);
+assert.ok(ci1.expectancy.lower <= ci1.expectancy.point && ci1.expectancy.point <= ci1.expectancy.upper);
+assert.ok(ci1.profitFactor.lower <= ci1.profitFactor.point && ci1.profitFactor.point <= ci1.profitFactor.upper);
+
+// All-win bootstrap produces Infinity profit factor without NaN
+const allWins = trades.filter((t) => (t.gross_pnl || 0) > 0);
+const ciWins = computeBootstrapCI(allWins, {{ iterations: 200, seed: 99 }});
+assert.equal(ciWins.sufficient, true);
+assert.equal(ciWins.profitFactor.point, Infinity);
+assert.equal(ciWins.profitFactor.lower, Infinity);
+assert.equal(ciWins.profitFactor.upper, Infinity);
+
 console.log("OK");
 """
     result = subprocess.run(
