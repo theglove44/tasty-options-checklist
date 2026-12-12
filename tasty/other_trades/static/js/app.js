@@ -17,6 +17,17 @@ import {
   strategyLabel,
 } from "./format.js";
 import {
+  buildPivotMatrix,
+  cellGlobalFilterPatch,
+  computeBootstrapCI,
+  formatPivotMetric,
+  metricIntensity,
+  metricTone,
+  pivotCellKey,
+  PIVOT_DIMENSIONS,
+  PIVOT_METRICS,
+} from "./pivot.js";
+import {
   ALLOWED_TABS,
   applyFilters,
   buildCalendarWeeks,
@@ -47,6 +58,12 @@ const state = {
   filters: readFiltersFromUrl(),
   sort: { key: "closed_at", dir: "desc" },
   calMonth: null,
+  explore: {
+    rowDim: "strategy",
+    colDim: "dte",
+    metric: "expectancy",
+    selectedCell: null,
+  },
 };
 
 const els = {
@@ -75,6 +92,14 @@ const els = {
   feeDragCoverage: document.querySelector("[data-fee-drag-coverage]"),
   feeDragMetrics: document.querySelector("[data-fee-drag-metrics]"),
   feeFlippedBlock: document.querySelector("[data-fee-flipped-block]"),
+  exploreKpiGrid: document.querySelector("[data-explore-kpi-grid]"),
+  pivotRow: document.querySelector("[data-pivot-row]"),
+  pivotCol: document.querySelector("[data-pivot-col]"),
+  pivotSwap: document.querySelector("[data-pivot-swap]"),
+  pivotMetric: document.querySelector("[data-pivot-metric]"),
+  pivotNote: document.querySelector("[data-pivot-note]"),
+  pivotMatrix: document.querySelector("[data-pivot-matrix]"),
+  pivotDetail: document.querySelector("[data-pivot-detail]"),
   journalBody: document.querySelector("[data-journal-body]"),
   journalCaption: document.querySelector("[data-journal-caption]"),
   sortHeaders: [...document.querySelectorAll("th[data-sort]")],
@@ -514,6 +539,322 @@ function renderExitsAndReturns(filtered) {
   }
 }
 
+function formatCiRange(ciObj, fmtFn) {
+  if (!ciObj || ciObj.lower === null || ciObj.upper === null) return "Insufficient sample (n < 5)";
+  return `95% CI [${fmtFn(ciObj.lower)}, ${fmtFn(ciObj.upper)}]`;
+}
+
+function cellBgStyle(metric, value, scaleMax, thinLevel) {
+  if (thinLevel === "empty" || value === null || value === undefined) return "";
+  const tone = metricTone(metric, value);
+  if (tone === "flat") return "";
+  const intensity = metricIntensity(metric, value, scaleMax);
+  const alpha =
+    thinLevel === "ok"
+      ? 0.08 + intensity * 0.26
+      : thinLevel === "warn"
+        ? 0.05 + intensity * 0.14
+        : 0.03 + intensity * 0.08;
+  const rgb = tone === "profit" ? "11, 122, 75" : "180, 35, 24";
+  return `background-color: rgba(${rgb}, ${alpha.toFixed(3)});`;
+}
+
+function populatePivotControls() {
+  const dimOptions = PIVOT_DIMENSIONS.map(
+    (d) => `<option value="${escapeHtml(d.key)}">${escapeHtml(d.label)}</option>`
+  ).join("");
+  els.pivotRow.innerHTML = dimOptions;
+  els.pivotCol.innerHTML = dimOptions;
+  els.pivotMetric.innerHTML = PIVOT_METRICS.map(
+    (m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`
+  ).join("");
+  els.pivotRow.value = state.explore.rowDim;
+  els.pivotCol.value = state.explore.colDim;
+  els.pivotMetric.value = state.explore.metric;
+}
+
+function renderExploreCellDetail(matrix) {
+  const cellKey = state.explore.selectedCell;
+  const cell = cellKey ? matrix.cells[cellKey] : null;
+  if (!cell || !cell.n) {
+    state.explore.selectedCell = null;
+    els.pivotDetail.hidden = true;
+    els.pivotDetail.innerHTML = "";
+    return;
+  }
+
+  const ci = computeBootstrapCI(cell.trades);
+  const filterInfo = cellGlobalFilterPatch(matrix.rowDim, cell.rowKey, matrix.colDim, cell.colKey);
+  const sampleBadge =
+    cell.thinLevel === "critical"
+      ? `<span class="sample-badge critical">Thin sample (n = ${cell.n} &lt; 5)</span>`
+      : cell.thinLevel === "warn"
+        ? `<span class="sample-badge warn">Moderate sample (n = ${cell.n} &lt; 10)</span>`
+        : `<span class="sample-badge ok">Solid sample (n = ${cell.n})</span>`;
+
+  const applyBtnHtml = filterInfo.supported
+    ? `<button type="button" class="btn-primary btn-sm" data-apply-cell-filter title="${escapeHtml(filterInfo.labels.join(" · "))}">Apply as global filter</button>`
+    : `<span class="pivot-filter-unavail">Pivot-only dimensions (not in global filter bar)</span>`;
+
+  els.pivotDetail.hidden = false;
+  els.pivotDetail.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="pivot-detail-title-row">
+          <h2>${escapeHtml(cell.rowLabel)} × ${escapeHtml(cell.colLabel)}</h2>
+          ${sampleBadge}
+        </div>
+        <small>Click any trade below to open the Trade Detail Drawer</small>
+      </div>
+      <div class="pivot-detail-actions">
+        ${applyBtnHtml}
+        <button type="button" class="btn-clear" data-close-cell-detail>Close</button>
+      </div>
+    </div>
+
+    <div class="fee-drag-metrics">
+      <div class="drawer-metric">
+        <span>Trades</span>
+        <strong>${cell.n}</strong>
+        <small>${cell.wins}W / ${cell.losses}L</small>
+      </div>
+      <div class="drawer-metric">
+        <span>Gross P/L</span>
+        <strong class="${pnlClass(cell.grossNet)}">${escapeHtml(formatMoney(cell.grossNet))}</strong>
+        <small>Win rate ${escapeHtml(formatPct(cell.winRate))}</small>
+      </div>
+      <div class="drawer-metric">
+        <span>Expectancy ($/trade)</span>
+        <strong class="${pnlClass(cell.expectancy)}">${escapeHtml(formatMoney(cell.expectancy))}</strong>
+        <small>${escapeHtml(ci.sufficient ? formatCiRange(ci.expectancy, formatMoney) : "Insufficient sample (n < 5)")}</small>
+      </div>
+      <div class="drawer-metric">
+        <span>Profit Factor</span>
+        <strong class="${metricTone("profit_factor", cell.profitFactor)}">${escapeHtml(formatPf(cell.profitFactor))}</strong>
+        <small>${escapeHtml(ci.sufficient ? formatCiRange(ci.profitFactor, formatPf) : "Insufficient sample (n < 5)")}</small>
+      </div>
+      <div class="drawer-metric">
+        <span>Avg R-Multiple</span>
+        <strong class="${pnlClass(cell.avgR)}">${escapeHtml(formatR(cell.avgR))}</strong>
+        <small>${cell.rSample}/${cell.n} with risk</small>
+      </div>
+      <div class="drawer-metric">
+        <span>Bootstrap Method</span>
+        <strong>${ci.sufficient ? `${Math.round(ci.confidence * 100)}% CI` : "n < 5"}</strong>
+        <small>${ci.sufficient ? `${ci.iterations} seeded resamples` : "Need ≥ 5 realised trades"}</small>
+      </div>
+    </div>
+
+    <div class="table-scroll pivot-detail-scroll">
+      <table class="compact-table clickable-rows">
+        <thead>
+          <tr>
+            <th>Closed</th>
+            <th>Symbol</th>
+            <th>Strategy</th>
+            <th class="num">DTE</th>
+            <th class="num">Hold</th>
+            <th class="num">Gross P/L</th>
+            <th class="num">R-Mult</th>
+            <th class="num">Entry VIX</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${cell.trades
+            .map((t) => {
+              const vixText =
+                t.entry_vix_prior_close !== null && t.entry_vix_prior_close !== undefined
+                  ? Number(t.entry_vix_prior_close).toFixed(1)
+                  : "—";
+              return `
+                <tr data-open-trade="${escapeHtml(t.trade_id)}" tabindex="0">
+                  <td>${escapeHtml(formatShortDate(t.closed_at))}</td>
+                  <td><strong>${escapeHtml(t.symbol)}</strong></td>
+                  <td>${escapeHtml(strategyLabel(t.strategy_type))}</td>
+                  <td class="num">${t.dte_at_entry ?? "—"}</td>
+                  <td class="num">${t.hold_days !== null && t.hold_days !== undefined ? `${t.hold_days}d` : "—"}</td>
+                  <td class="num ${pnlClass(t.gross_pnl)}"><strong>${escapeHtml(formatMoney(t.gross_pnl))}</strong></td>
+                  <td class="num ${pnlClass(t.r_multiple)}">${escapeHtml(formatR(t.r_multiple))}</td>
+                  <td class="num">${escapeHtml(vixText)}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  const applyBtn = els.pivotDetail.querySelector("[data-apply-cell-filter]");
+  if (applyBtn) {
+    applyBtn.addEventListener("click", () => {
+      Object.assign(state.filters, filterInfo.patch);
+      state.explore.selectedCell = null;
+      renderAll(true);
+    });
+  }
+  els.pivotDetail.querySelector("[data-close-cell-detail]")?.addEventListener("click", () => {
+    state.explore.selectedCell = null;
+    renderExplore(applyFilters(state.allTrades, state.filters));
+  });
+  els.pivotDetail.querySelectorAll("tr[data-open-trade]").forEach((row) => {
+    row.addEventListener("click", () => drawer.open(row.dataset.openTrade));
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        drawer.open(row.dataset.openTrade);
+      }
+    });
+  });
+}
+
+function renderExplore(filtered) {
+  const { rowDim, colDim, metric } = state.explore;
+  els.pivotRow.value = rowDim;
+  els.pivotCol.value = colDim;
+  els.pivotMetric.value = metric;
+
+  const matrix = buildPivotMatrix(filtered, { rowDim, colDim, metric });
+  const globalCi = computeBootstrapCI(filtered);
+  const solidCells = matrix.nonEmptyCellCount - matrix.thinCriticalCount - matrix.thinWarnCount;
+
+  els.exploreKpiGrid.innerHTML = `
+    <div class="kpi">
+      <span class="kpi-label">Expectancy (Active Filter)</span>
+      <strong class="kpi-val ${pnlClass(globalCi.expectancy.point)}">${escapeHtml(formatMoney(globalCi.expectancy.point))}</strong>
+      <span class="kpi-sub">${escapeHtml(globalCi.sufficient ? formatCiRange(globalCi.expectancy, formatMoney) : "Insufficient sample (n < 5)")}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Profit Factor (Active Filter)</span>
+      <strong class="kpi-val ${metricTone("profit_factor", globalCi.profitFactor.point)}">${escapeHtml(formatPf(globalCi.profitFactor.point))}</strong>
+      <span class="kpi-sub">${escapeHtml(globalCi.sufficient ? formatCiRange(globalCi.profitFactor, formatPf) : "Insufficient sample (n < 5)")}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Realised Sample</span>
+      <strong class="kpi-val">${matrix.grandTotal.n}</strong>
+      <span class="kpi-sub">Gross ${escapeHtml(formatMoney(matrix.grandTotal.grossNet))} · Win rate ${escapeHtml(formatPct(matrix.grandTotal.winRate))}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Matrix Sample Confidence</span>
+      <strong class="kpi-val">${solidCells} / ${matrix.nonEmptyCellCount}</strong>
+      <span class="kpi-sub">cells n ≥ 10 · ${matrix.thinWarnCount} thin (5–9) · ${matrix.thinCriticalCount} very thin (&lt;5)</span>
+    </div>
+  `;
+
+  els.pivotNote.textContent = matrix.isMultiValued
+    ? "Note: Multi-tag trades appear in each tag cell; row/column totals deduplicate by trade."
+    : "";
+
+  if (!matrix.rows.length || !matrix.cols.length) {
+    els.pivotMatrix.innerHTML = '<div class="empty-state">No closed trades with known P/L match the active filters.</div>';
+    state.explore.selectedCell = null;
+    els.pivotDetail.hidden = true;
+    els.pivotDetail.innerHTML = "";
+    return;
+  }
+
+  const rowDimMeta = PIVOT_DIMENSIONS.find((d) => d.key === rowDim);
+  const colDimMeta = PIVOT_DIMENSIONS.find((d) => d.key === colDim);
+
+  const headerCells = matrix.cols
+    .map((c) => `<th scope="col">${escapeHtml(c.label)}</th>`)
+    .join("");
+
+  const bodyRows = matrix.rows
+    .map((r) => {
+      const rowCells = matrix.cols
+        .map((c) => {
+          const cellKey = pivotCellKey(r.key, c.key);
+          const cell = matrix.cells[cellKey];
+          if (!cell || !cell.n) {
+            return `<td class="pivot-cell empty"><span>—</span></td>`;
+          }
+          const isSelected = state.explore.selectedCell === cellKey;
+          const valText = formatPivotMetric(metric, cell.metricValue);
+          const tone = metricTone(metric, cell.metricValue);
+          const bgStyle = cellBgStyle(metric, cell.metricValue, matrix.scaleMax, cell.thinLevel);
+          return `
+            <td class="pivot-cell-td">
+              <button
+                type="button"
+                class="pivot-cell thin-${escapeHtml(cell.thinLevel)} ${isSelected ? "selected" : ""}"
+                style="${bgStyle}"
+                data-pivot-cell="${escapeHtml(cellKey)}"
+                aria-pressed="${String(isSelected)}"
+                title="${escapeHtml(`${r.label} × ${c.label}: ${valText} (n=${cell.n})`)}">
+                <strong class="${tone}">${escapeHtml(valText)}</strong>
+                <span class="pivot-n">n=${cell.n}</span>
+              </button>
+            </td>
+          `;
+        })
+        .join("");
+
+      const rt = matrix.rowTotals[r.key];
+      const rtText = formatPivotMetric(metric, rt.metricValue);
+      return `
+        <tr>
+          <th scope="row" class="pivot-row-head">${escapeHtml(r.label)}</th>
+          ${rowCells}
+          <td class="pivot-total-cell">
+            <strong class="${metricTone(metric, rt.metricValue)}">${escapeHtml(rtText)}</strong>
+            <span class="pivot-n">n=${rt.n}</span>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  const colTotalCells = matrix.cols
+    .map((c) => {
+      const ct = matrix.colTotals[c.key];
+      return `
+        <td class="pivot-total-cell">
+          <strong class="${metricTone(metric, ct.metricValue)}">${escapeHtml(formatPivotMetric(metric, ct.metricValue))}</strong>
+          <span class="pivot-n">n=${ct.n}</span>
+        </td>
+      `;
+    })
+    .join("");
+
+  const gt = matrix.grandTotal;
+
+  els.pivotMatrix.innerHTML = `
+    <table class="pivot-table" aria-label="2D pivot heatmap">
+      <thead>
+        <tr>
+          <th class="pivot-corner">${escapeHtml(rowDimMeta?.label || rowDim)} \\ ${escapeHtml(colDimMeta?.label || colDim)}</th>
+          ${headerCells}
+          <th scope="col" class="pivot-total-head">Total</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${bodyRows}
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row" class="pivot-row-head pivot-total-head">Total</th>
+          ${colTotalCells}
+          <td class="pivot-total-cell pivot-grand-total">
+            <strong class="${metricTone(metric, gt.metricValue)}">${escapeHtml(formatPivotMetric(metric, gt.metricValue))}</strong>
+            <span class="pivot-n">n=${gt.n}</span>
+          </td>
+        </tr>
+      </tfoot>
+    </table>
+  `;
+
+  els.pivotMatrix.querySelectorAll("[data-pivot-cell]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.pivotCell;
+      state.explore.selectedCell = state.explore.selectedCell === key ? null : key;
+      renderExplore(applyFilters(state.allTrades, state.filters));
+    });
+  });
+
+  renderExploreCellDetail(matrix);
+}
+
 function sortValue(trade, key) {
   if (key === "fees_total") return trade.fees ? Number(trade.fees.total) : null;
   return trade[key];
@@ -656,12 +997,48 @@ function renderAll(updateUrl = false) {
   renderActiveChips();
   renderOverview(filtered);
   renderExitsAndReturns(filtered);
+  renderExplore(filtered);
   renderJournal(filtered);
   renderCalendar(filtered);
   selectTab(state.filters.tab, updateUrl);
 }
 
 // Wire controls
+populatePivotControls();
+
+els.pivotRow.addEventListener("change", () => {
+  const next = els.pivotRow.value;
+  if (next === state.explore.colDim) {
+    state.explore.colDim = state.explore.rowDim;
+  }
+  state.explore.rowDim = next;
+  state.explore.selectedCell = null;
+  renderExplore(applyFilters(state.allTrades, state.filters));
+});
+
+els.pivotCol.addEventListener("change", () => {
+  const next = els.pivotCol.value;
+  if (next === state.explore.rowDim) {
+    state.explore.rowDim = state.explore.colDim;
+  }
+  state.explore.colDim = next;
+  state.explore.selectedCell = null;
+  renderExplore(applyFilters(state.allTrades, state.filters));
+});
+
+els.pivotSwap.addEventListener("click", () => {
+  const prevRow = state.explore.rowDim;
+  state.explore.rowDim = state.explore.colDim;
+  state.explore.colDim = prevRow;
+  state.explore.selectedCell = null;
+  renderExplore(applyFilters(state.allTrades, state.filters));
+});
+
+els.pivotMetric.addEventListener("change", () => {
+  state.explore.metric = els.pivotMetric.value;
+  renderExplore(applyFilters(state.allTrades, state.filters));
+});
+
 els.tabs.forEach((btn) => {
   btn.addEventListener("click", () => selectTab(btn.dataset.tab, true));
 });

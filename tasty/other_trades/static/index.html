@@ -81,6 +81,7 @@
     <nav class="tabs" role="tablist" aria-label="Workspace views">
       <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
       <button type="button" role="tab" data-tab="exits" aria-selected="false">Exits &amp; Returns</button>
+      <button type="button" role="tab" data-tab="explore" aria-selected="false">Explore</button>
       <button type="button" role="tab" data-tab="journal" aria-selected="false">Journal</button>
       <button type="button" role="tab" data-tab="calendar" aria-selected="false">Calendar</button>
     </nav>
@@ -200,6 +201,45 @@
           <div class="fee-drag-metrics" data-fee-drag-metrics></div>
           <div class="fee-flipped-block" data-fee-flipped-block></div>
         </section>
+      </section>
+
+      <section data-panel="explore" hidden>
+        <div class="kpi-grid kpi-grid-4" data-explore-kpi-grid></div>
+
+        <section class="card section-gap">
+          <div class="card-head pivot-head">
+            <div>
+              <h2>2D Pivot Explorer</h2>
+              <small>Cross-tabulate realised trades by any two dimensions · click any cell to inspect trades &amp; bootstrap CIs</small>
+            </div>
+            <div class="pivot-controls">
+              <label class="filter-field">
+                <span>Rows</span>
+                <select data-pivot-row></select>
+              </label>
+              <button type="button" class="btn-nav btn-swap" data-pivot-swap title="Swap row and column dimensions" aria-label="Swap row and column dimensions">⇄</button>
+              <label class="filter-field">
+                <span>Columns</span>
+                <select data-pivot-col></select>
+              </label>
+              <label class="filter-field">
+                <span>Metric</span>
+                <select data-pivot-metric></select>
+              </label>
+            </div>
+          </div>
+
+          <div class="pivot-legend-row" data-pivot-legend>
+            <span class="pivot-legend-item"><i class="swatch swatch-solid"></i>n ≥ 10 (solid sample)</span>
+            <span class="pivot-legend-item"><i class="swatch swatch-warn"></i>5 ≤ n &lt; 10 (thin sample)</span>
+            <span class="pivot-legend-item"><i class="swatch swatch-critical"></i>n &lt; 5 (very thin · striped)</span>
+            <span class="pivot-legend-note" data-pivot-note></span>
+          </div>
+
+          <div class="pivot-scroll" data-pivot-matrix></div>
+        </section>
+
+        <section class="card pivot-detail-card" data-pivot-detail hidden></section>
       </section>
 
       <section data-panel="journal" hidden>
