@@ -8,7 +8,7 @@ Terminal-first Python 3.11 CLI for tastytrade options checklist workflows. It au
 
 ## Where It Runs
 
-Since 2026-11-05 the always-on `mini-ubuntu` host is the only place this project runs and is developed. Its systemd user services are `tasty-options-checklist-dashboard` (8765), `tasty-options-checklist-other-dashboard` (8766) and `toc-alert-stream`. Live data is in `~/Private/ProjectsData/trading/tasty-options-checklist` (`TOC_PRIVATE_DATA_ROOT`). The MacBook's launchd dashboards are disabled, and its checkout and journal are a stale fallback. Do not run journal-writing commands there.
+This project runs and is developed on the always-on `hivemind` Linux host. Its systemd user services are `tasty-options-checklist-dashboard` (8765), `tasty-options-checklist-other-dashboard` (8766) and `toc-alert-stream`. Live data is in `~/Private/ProjectsData/trading/tasty-options-checklist` (`TOC_PRIVATE_DATA_ROOT`). The MacBook's launchd dashboards are disabled, and its checkout and journal are a stale fallback. Do not run journal-writing commands there.
 
 ## Commands
 
