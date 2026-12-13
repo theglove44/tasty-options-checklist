@@ -636,6 +636,7 @@ small { color: var(--muted); font-size: 0.78rem; }
   gap: 16px;
   align-content: start;
 }
+.drawer-section { min-width: 0; }
 .drawer-section h3 {
   font-size: 0.74rem;
   text-transform: uppercase;

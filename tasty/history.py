@@ -135,6 +135,7 @@ def stock_option_history_records_from_csv(
                 continue
             records.append(
                 {
+                    "csv_row": row,
                     "raw": {
                         "transaction-type": row.get("Type"),
                         "transaction-sub-type": row.get("Sub Type"),

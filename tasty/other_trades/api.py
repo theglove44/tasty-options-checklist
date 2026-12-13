@@ -13,7 +13,7 @@ from datetime import date, timezone
 from math import isfinite
 from pathlib import Path
 
-from journal import db
+from journal import db, csv_evidence
 from journal.models import JournalTrade, TradeEvent, TradeMark
 from journal.stats import (
     close_date,
@@ -23,7 +23,7 @@ from journal.stats import (
     is_rolled_defined_risk,
     premium_capture,
 )
-from tasty.other_trades.fees import FEE_FIELDS, FeeMatch, match_trade_fees
+from tasty.other_trades.fees import FEE_FIELDS, FeeMatch, csv_fee_match, match_trade_fees
 from tasty.other_trades.performance import default_vix_history_path, other_trade_has_undefined_risk
 from tasty.other_trades.rows import (
     dashboard_account_for_rows,
@@ -307,6 +307,7 @@ def trade_facts(
         "pnl_per_day": pnl_per_day,
         "gross_pnl": gross_pnl,
         "fees": match.fees,
+        "realised_pnl_source": trade.realised_pnl_source,
         "fee_match_status": match.status,
         "after_cost_pnl": round(gross_pnl - match.fees["total"], 2)
         if gross_pnl is not None and match.fees is not None else None,
@@ -451,6 +452,7 @@ def other_trades_api_payload(
                 records = conn.execute(query)
             fills = [db.row_to_normalized_history_fill(row) for row in records]
 
+        evidence = csv_evidence.evidence_rows(conn) if rows and "csv_trade_evidence" in tables else {}
         snapshots = []
         if resource == "account" and balance_account and "account_balance_snapshots" in tables:
             snapshots = [
@@ -463,6 +465,9 @@ def other_trades_api_payload(
 
     legs = {trade.trade_id: parse_legs(trade.legs_json) for trade in rows}
     matches = match_trade_fees(rows, legs, fills, claimants=trades)
+    for trade in rows:
+        if trade.trade_id in evidence:
+            matches[trade.trade_id] = csv_fee_match(trade, evidence[trade.trade_id])
     vix = VixContext(load_vix_history(vix_history_path or default_vix_history_path()), today or date.today())
     facts = [
         trade_facts(

@@ -152,7 +152,17 @@ def test_workspace_es_modules_state_and_format_logic():
     script = f"""
 import assert from "node:assert/strict";
 import {{ applyFilters, computeSummary, computeEquitySeries, groupByStrategy, buildCalendarWeeks }} from {json.dumps(state_url)};
-import {{ formatMoney, dteBucket }} from {json.dumps(format_url)};
+import {{ formatMoney, dteBucket, closeLabel, feeStatusLabel }} from {json.dumps(format_url)};
+
+for (const [source, label] of [
+  ["FILL_RECONCILED", "Closed by fill"], ["CSV_RECONCILED", "Closed (CSV)"],
+  ["EXPIRED", "Expired"], ["CASH_SETTLED", "Cash settled"], ["UNKNOWN", "Close unconfirmed"],
+]) {{
+  const row = {{ status: "CLOSED", realised_pnl_source: source, fee_match_status: "unmatched" }};
+  assert.equal(closeLabel(row), label);
+  assert.equal(feeStatusLabel(row.fee_match_status), "Fees unverified");
+}}
+assert.equal(closeLabel({{ status: "EXPIRED" }}), "Expired");
 
 const trades = [
   {{

@@ -67,6 +67,7 @@ Do not describe planned or desired behavior as current behavior.
 - `sync-journal` upserts currently open grouped strategies, including credit spreads, iron condors, single-leg long/short options, and unknown/complex option groups.
 - `sync-journal` keeps the stored `opened_at` and `dte_at_entry` of an already-tracked open trade. New open trades are stamped with the sync date (first seen), not the broker fill time.
 - `realised_pnl` is gross of commissions and fees for every exit. Index cash settlements use the broker `value`, not `net-value`, because `net-value` includes the settlement fee. The dashboard transaction view compares on the same gross basis.
+- On the other-trades dashboard, Recently Closed and the trade drawer use `realised_pnl_source` to distinguish fills, CSV reconciliation, expiry and cash settlement. Fee verification separately requires complete order-level evidence in `normalized_history_fills`. A recorded close can have unverified fees and no after-cost P/L.
 - `sync-journal` keeps overlapping same-underlying/same-expiration adjusted structures in one lifecycle when retained legs connect the old and current structure.
 - Adjusted journal rows use status `ADJUSTED` and store `ROLL` or `ADJUSTMENT` rows in `trade_events`.
 - `sync-journal` repairs already-split lifecycles by linking `CLOSED` unknown rows to related same-symbol/same-expiration open rows with a `POSSIBLE_ADJUSTMENT` event and no invented P/L.
@@ -130,3 +131,10 @@ Do not describe planned or desired behavior as current behavior.
 - Do not commit personal trading data or account numbers.
 - Do not document generic manual `journal add` or `journal close` as current CLI behavior; `spx-0dte-add` and `journal-set-exit` are the confirmed manual commands.
 - Do not infer IVR, exits, or realised P/L when source data is missing.
+
+### Reconciled broker exports
+
+- The account-scoped option CSV import stores verified transaction groups in `csv_trade_evidence`. The linked `csv_order_owners` table prevents a later backfill from importing individual orders from those groups again. A journal edit to the account, legs, timestamps or gross result invalidates the association.
+- Expiration removals can carry closing actions. Use the Receive Deliver subtype and exact contract quantities. A cash assignment or exercise has a removal and a separate cash row. Count the quantity once and include both cash flows.
+- Trade Lab uses the sum of the broker's rounded USD Total column for after-cost results. The CSV combines non-commission fees. Show these with rounding included and never infer separate clearing, regulatory or exchange fees. Unallocated account adjustments stay outside individual trades.
+- Adjusted 0DTE butterflies retain the initial spread on the index dashboard. CSV evidence records the entire adjusted position. The standard option CSV importer excludes futures. Separately audited futures groups can appear in the journal with CSV evidence.
