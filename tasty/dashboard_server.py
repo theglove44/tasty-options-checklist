@@ -170,7 +170,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/other/"):
             self.send_other_trades(path)
             return
-        if path in {"/workspace", "/workspace/"}:
+        if path in {"/workspace", "/workspace/"} or (path == "/" and self.server.workspace_dir is not None):
             self.send_workspace_index()
             return
         if path.startswith("/workspace/assets/"):
@@ -230,7 +230,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             self.send_json(payload)
             return
-        if path in {"/", "/legacy", f"/{self.server.dashboard_path.name}"}:
+        if path in {"/", f"/{self.server.dashboard_path.name}"}:
             try:
                 requested_month = parse_qs(parsed_url.query).get("month", [None])[0]
                 if requested_month and self.server.render_month:

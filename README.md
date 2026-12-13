@@ -231,13 +231,18 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.tasty-options-checkl
 ```
 
 `other-dashboard` syncs first, backfills up to one year of safely matched
-non-index option history by default, and opens the all-other-trades dashboard.
-That view shows every journaled trade except same-day two-leg `SPX`/`RUT` credit spreads, which have their own dashboard, so XSP and other index trades appear there.
-Its Performance tab separates realised close-date performance from open
-exposure, groups known-P/L results by strategy and symbol, and shows a clearly
-labelled account-NLV plus journal-P/L scenario only when one account has a
-verified broker NLV snapshot. The scenario uses completed calendar months only;
-it is not a forecast and does not treat deposits or withdrawals as trade P/L.
+non-index option history by default, and serves the interactive Trade Lab
+workspace on `/` (with `/workspace` kept as an alias). That view shows every
+journaled trade except same-day two-leg `SPX`/`RUT` credit spreads, which have
+their own dashboard, so XSP and other index trades appear there. It separates
+realised close-date performance from open exposure across `Overview`, `Exits &
+Returns`, `Explore`, `Risk & Account`, `Simulate`, `Reports`, `Journal`, and
+`Calendar`, compares Gross P/L against verified after-cost fees, and builds
+printable HTML/Markdown reports (including an additive account-NLV scenario
+only when one account has a verified broker NLV snapshot, without treating
+deposits or withdrawals as trade P/L). Using `--no-serve` writes a standalone
+static HTML summary (`Calendar`, `Close-month view`, and `Trade history`) to
+`--output`.
 
 Import closed stock-option history from a downloaded tastytrade transaction CSV
 without contacting the API:

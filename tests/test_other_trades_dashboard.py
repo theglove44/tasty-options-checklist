@@ -218,19 +218,12 @@ def test_other_dashboard_renders_history_and_backfilled_metrics():
     assert "except SPX/RUT 0DTE spreads" in rendered
     assert "Win Rate" in rendered
     assert "Avg Premium Capture" in rendered
-    assert "Performance" in rendered
-    assert "Net by close month" in rendered
-    assert "What the numbers are saying" in rendered
-    assert "Strategy scorecard" in rendered
-    assert 'id="perf-data"' in rendered
-    assert "Account NLV + journal P/L scenario (excluding SPX/RUT 0DTE spreads)" in rendered
-    assert "No verified broker NLV snapshot" in rendered
+    assert 'id="perf-data"' not in rendered
     assert "SPY" in rendered
     assert "44 DTE" in rendered
     assert "Fill Reconciled" in rendered
     assert '<meta http-equiv="refresh"' not in rendered
-    assert "window.setTimeout(reloadWhenIdle,30000)" in rendered
-    assert "busy()?window.setTimeout(reloadWhenIdle,5000)" in rendered
+    assert "window.setTimeout(()=>window.location.reload(),30000)" in rendered
     assert "url.searchParams.set('symbol',symbol.value)" in rendered
     assert "url.searchParams.set('strategy',strategy.value)" in rendered
     assert "requestedSymbol=params.get('symbol')" in rendered
@@ -1043,6 +1036,42 @@ def test_other_dashboard_server_regenerates_requested_month(monkeypatch, tmp_pat
     assert captured["server"].closed is True
 
 
+def test_other_dashboard_served_url_preserves_requested_month_in_trade_lab(monkeypatch, tmp_path):
+    output = tmp_path / "other-dashboard.html"
+    opened_urls = []
+    printed = []
+
+    def fake_write(path, account=None, month=None):
+        path.write_text("ok", encoding="utf-8")
+        return path
+
+    class FakeServer:
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(checklist_module, "write_other_trades_dashboard", fake_write)
+    monkeypatch.setattr(checklist_module, "create_dashboard_server", lambda *args, **kwargs: FakeServer())
+    monkeypatch.setattr(checklist_module.webbrowser, "open", lambda url: opened_urls.append(url))
+    monkeypatch.setattr(checklist_module.console, "print", lambda obj: printed.append(str(getattr(obj, "renderable", obj))))
+
+    show_other_trades_dashboard(
+        Namespace(output=str(output), account=None, month="2025-02", serve=True, port=8877, open=True)
+    )
+    show_other_trades_dashboard(
+        Namespace(output=str(output), account=None, month=None, serve=True, port=8877, open=True)
+    )
+
+    assert opened_urls == [
+        "http://127.0.0.1:8877/?tab=calendar&month=2025-02",
+        "http://127.0.0.1:8877/",
+    ]
+    assert any("http://127.0.0.1:8877/?tab=calendar&month=2025-02" in text for text in printed)
+    assert any("Dashboard available at http://127.0.0.1:8877/\n" in text for text in printed)
+
+
 def test_other_dashboard_passes_background_sync_callback(monkeypatch, tmp_path):
     output = tmp_path / "other-dashboard.html"
     captured = {}
@@ -1293,38 +1322,6 @@ def test_performance_payload_rejects_unknown_dte_bucket():
         checklist_module.other_trades_performance_payload(performance_filter_rows(), date(2026, 6, 30), {"dte": ["2-5"]})
 
 
-def test_performance_page_embeds_unfiltered_filter_keys():
-    import json as json_module
-    import re
-
-    rendered = checklist_module.render_other_trades_performance_html(performance_filter_rows(), None, date(2026, 6, 30))
-    embedded = re.search(r'<script type="application/json" id="perf-data">(.*?)</script>', rendered).group(1)
-    payload = json_module.loads(embedded.replace("<\\/", "</"))
-
-    assert payload["filters"] == {"strategy": [], "symbol": [], "dte": [], "vix": []}
-    assert [option["key"] for option in payload["filter_options"]["symbol"]] == ["SPY", "IWM", "QQQ"]
-
-def test_performance_filter_chips_are_wired_into_the_page():
-    rendered = render_other_trades_dashboard_html([trade("SPY")], date(2026, 6, 1))
-
-    assert '<div class="perf-filters" data-perf-filters hidden>' in rendered
-    for key, label in (("strategy", "Strategy"), ("symbol", "Symbol"), ("dte", "DTE")):
-        assert f'data-perf-filter="{key}"' in rendered
-        assert f'aria-controls="perf-pop-{key}">+ {label}</button>' in rendered
-        assert f'id="perf-pop-{key}"' in rendered
-    for hook in ("data-perf-chips", "data-perf-clear", "data-perf-filter-msg", "data-perf-filtered"):
-        assert hook in rendered
-    for param in ("perfStrategy", "perfSymbol", "perfDte"):
-        assert f"'{param}'" in rendered
-    assert "fetch('/api/performance?' + query" in rendered
-    assert "'X-Dashboard-Token':token" in rendered
-    # The server rewrites every copy of the placeholder, so the served check must not contain it verbatim.
-    assert "['__INDEX', '0DTE', 'UPLOAD', 'TOKEN__'].join('_')" in rendered
-    assert "if (!loadedOnce) return message(" in rendered
-    assert "controller && controller.abort(); pending = setTimeout(load, wait)" in rendered
-    assert "INITIAL.filter_options" in rendered
-
-
 def test_performance_payload_includes_calendar_year_periods_loss_severity_and_plan_adherence():
     rows = [
         # 2025: 45 DTE winner closed >=21 DTE remaining, and a small <25% max-risk loss.
@@ -1423,7 +1420,7 @@ def test_performance_yoy_bridge_exact_decomposition_with_breakevens():
     assert bridge["avg_loss"] < 0
 
 
-def test_build_other_trades_performance_report_and_dashboard_hooks():
+def test_build_other_trades_performance_report():
     rows = [
         replace(trade("SPY", 100.0, "2025-05-01T14:00:00+00:00"), trade_id="r1", closed_at="2025-05-10T14:00:00+00:00", expiration="2025-06-20", dte_at_entry=50),
         replace(trade("QQQ", -120.0, "2026-04-01T14:00:00+00:00"), trade_id="r2", closed_at="2026-04-28T14:00:00+00:00", expiration="2026-05-15", dte_at_entry=44),
@@ -1440,13 +1437,6 @@ def test_build_other_trades_performance_report_and_dashboard_hooks():
     assert "$3,100.00" in report["markdown"]
     assert "Year-over-Year Comparison (2026 YTD vs 2025)" in report["html"]
     assert "P&amp;L Bridge Decomposition" in report["html"]
-
-    rendered = render_other_trades_dashboard_html(rows, date(2026, 11, 1), snapshot)
-    assert 'data-perf-period="y2025"' in rendered
-    assert 'data-perf-yoy' in rendered
-    assert 'data-yoy-curr' in rendered and 'data-yoy-base' in rendered
-    assert 'data-perf-report' in rendered and 'data-perf-report-modal' in rendered
-    assert "fetch('/api/performance-report?' + query" in rendered
 
 
 def test_adjustment_pnl_unknown_long_and_short_markers_are_both_recognised():
@@ -1546,9 +1536,3 @@ def test_vix_history_parsing_regimes_filtering_and_report_integration(tmp_path):
     assert "By Entry VIX Regime" in report["markdown"]
     assert "VIX 25+ (High Vol)" in report["markdown"]
     assert "By Entry VIX Regime" in report["html"]
-
-    rendered = checklist_module.render_other_trades_performance_html(rows, None, date(2026, 11, 29), vix_history=vix_map)
-    assert 'data-perf-vix-toggle' in rendered
-    assert 'data-perf-vix-section' in rendered
-    assert 'data-perf-filter="vix"' in rendered
-    assert "'perfVixFilter'" in rendered
