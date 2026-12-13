@@ -1,5 +1,6 @@
 import {
   escapeHtml,
+  closeLabel,
   feeStatusLabel,
   formatDollars,
   formatMoney,
@@ -40,7 +41,8 @@ export function createTradeDrawer({ token }) {
 
   function renderDetail(detail) {
     titleEl.textContent = `${detail.symbol || "—"} · ${strategyLabel(detail.strategy_type)}`;
-    statusEl.textContent = detail.status || "UNKNOWN";
+    statusEl.textContent = ["CLOSED", "EXPIRED"].includes(detail.status)
+      ? closeLabel(detail) : detail.status || "UNKNOWN";
     statusEl.className = `status-pill ${["OPEN", "ADJUSTED", "REVIEW"].includes(detail.status) ? "open" : ""}`;
     subEl.textContent =
       `Opened ${formatShortDate(detail.opened_at)} → Closed ${detail.closed_at ? formatShortDate(detail.closed_at) : "Open"} · ` +
@@ -59,9 +61,11 @@ export function createTradeDrawer({ token }) {
     const feeBreakdownHtml = fees
       ? `<div class="drawer-kv">
            <div><span>Commission</span><strong>${escapeHtml(formatDollars(fees.commission))}</strong></div>
-           <div><span>Clearing fees</span><strong>${escapeHtml(formatDollars(fees.clearing_fees))}</strong></div>
+           ${fees.other_fees !== undefined
+             ? `<div><span>Other fees incl. rounding (CSV)</span><strong>${escapeHtml(formatDollars(fees.other_fees))}</strong></div>`
+             : `<div><span>Clearing fees</span><strong>${escapeHtml(formatDollars(fees.clearing_fees))}</strong></div>
            <div><span>Regulatory fees</span><strong>${escapeHtml(formatDollars(fees.regulatory_fees))}</strong></div>
-           <div><span>Index option fees</span><strong>${escapeHtml(formatDollars(fees.proprietary_index_option_fees))}</strong></div>
+           <div><span>Index option fees</span><strong>${escapeHtml(formatDollars(fees.proprietary_index_option_fees))}</strong></div>`}
          </div>`
       : `<p><span class="fee-badge ${escapeHtml(detail.fee_match_status)}">${escapeHtml(feeStatusLabel(detail.fee_match_status))}</span> ` +
         `<small>After-cost P/L is left blank unless opening and closing fills are verified with complete fee fields.</small></p>`;
@@ -134,7 +138,7 @@ export function createTradeDrawer({ token }) {
                <td>${escapeHtml(String(leg.option_type || "—").toUpperCase())}</td>
                <td class="num">${escapeHtml(leg.strike ?? "—")}</td>
                <td class="num">${escapeHtml(leg.quantity ?? "—")}</td>
-               <td class="num">${escapeHtml(leg.multiplier ?? 100)}</td>
+               <td class="num">${escapeHtml(leg.multiplier ?? "—")}</td>
              </tr>`).join("")}
            </tbody>
          </table>`
@@ -160,11 +164,12 @@ export function createTradeDrawer({ token }) {
     const fills = detail.matched_fills || detail.fills || [];
     const fillsHtml = fills.length
       ? `<table class="drawer-table">
-           <thead><tr><th>Executed</th><th>Order</th><th>Action</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Comm</th></tr></thead>
+           <thead><tr><th>Executed</th><th>Order</th><th>Contract</th><th>Action</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Comm</th></tr></thead>
            <tbody>${fills.map((f) => `
              <tr>
                <td>${escapeHtml(String(f.executed_at || "—").replace("T", " ").slice(0, 16))}</td>
                <td>${escapeHtml(f.order_id || "—")}</td>
+               <td>${escapeHtml(f.symbol || "—")}</td>
                <td>${escapeHtml(f.action || "—")}</td>
                <td class="num">${escapeHtml(f.quantity ?? "—")}</td>
                <td class="num">${f.price !== null && f.price !== undefined ? escapeHtml(formatDollars(f.price)) : "—"}</td>
@@ -250,7 +255,7 @@ export function createTradeDrawer({ token }) {
       </section>
 
       <section class="drawer-section">
-        <h3>Option Legs (${legs.length})</h3>
+        <h3>Trade Legs (${legs.length})</h3>
         ${legsHtml}
       </section>
 
@@ -260,8 +265,8 @@ export function createTradeDrawer({ token }) {
       </section>
 
       <section class="drawer-section">
-        <h3>Verified Fills (${fills.length})</h3>
-        ${fillsHtml}
+        <h3>Verified Transactions (${fills.length})</h3>
+        <div style="overflow-x:auto">${fillsHtml}</div>
       </section>
 
       <section class="drawer-section">

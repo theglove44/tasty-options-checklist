@@ -70,8 +70,17 @@ export function formatShortDate(iso) {
   return String(iso).slice(0, 10);
 }
 
+export function closeLabel(trade) {
+  if (trade.status === "EXPIRED" || trade.realised_pnl_source === "EXPIRED") return "Expired";
+  if (trade.realised_pnl_source === "CASH_SETTLED") return "Cash settled";
+  if (trade.realised_pnl_source === "FILL_RECONCILED") return "Closed by fill";
+  if (trade.realised_pnl_source === "CSV_RECONCILED") return "Closed (CSV)";
+  if (trade.realised_pnl_source === "PARTIAL_FILL_RECONCILED") return "Partially reconciled";
+  return trade.realised_pnl_source === "UNKNOWN" ? "Close unconfirmed" : "Closed";
+}
+
 export function feeStatusLabel(status) {
-  if (status === "verified") return "Verified";
-  if (status === "fees_incomplete") return "Incomplete";
-  return "Unmatched";
+  if (status === "verified") return "Fees verified";
+  if (status === "fees_incomplete") return "Fees incomplete";
+  return "Fees unverified";
 }

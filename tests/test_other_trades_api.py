@@ -69,6 +69,7 @@ def test_verified_fees_and_gross_vs_after_cost(trade, fills):
         "proprietary_index_option_fees": 0.0, "total": 1.24,
     }
     facts = trade_facts(trade, verified, 2, VixContext({}, date(2026, 1, 7)))
+    assert facts["realised_pnl_source"] == "FILL_RECONCILED"
     assert (facts["gross_pnl"], facts["after_cost_pnl"]) == (50.0, 48.76)
     assert (facts["max_risk"], facts["r_multiple"], facts["return_on_risk_pct"]) == (200.0, 0.25, 25.0)
     assert (facts["hold_days"], facts["dte_at_entry"], facts["event_count"]) == (2, 11, 2)

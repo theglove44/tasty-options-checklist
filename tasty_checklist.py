@@ -39,7 +39,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
-from journal import db as journal_db
+from journal import csv_evidence, db as journal_db
 from journal.history_journal_audit import (
     AUDIT_STATUS_ORDER,
     build_history_journal_audit,
@@ -269,6 +269,7 @@ OTHER_TRADES_HISTORY_STRATEGIES = {
     "short-call",
     "short-put",
     "short-strangle",
+    "long-strangle",
     "long-call-butterfly",
     "long-put-butterfly",
     "call-broken-wing-butterfly",
@@ -5805,6 +5806,9 @@ def normalize_history_subtype(value: Any) -> str:
 
 
 def history_fill_from_raw(payload: dict[str, Any]) -> ClosingFill | None:
+    # CSV expiry removals also carry BUY_TO_CLOSE / SELL_TO_CLOSE actions.
+    if normalize_history_subtype(raw_history_value(payload, "transaction-type", "transaction_type")) == "receive deliver":
+        return None
     symbol = str(raw_history_value(payload, "symbol", "instrument-symbol", "instrument_symbol") or "")
     parsed = parse_option_symbol(symbol)
     if not parsed:
@@ -6305,6 +6309,16 @@ def history_strategy_from_open_group(group: HistoryOrderFills) -> OpenStrategy |
     strategies = group_open_strategies(
         [position_leg_from_open_history_fill(fill) for fill in group.fills]
     )
+    legs = merged_history_opening_legs(group)
+    if (len(legs) == 2 and {leg.option_type for leg in legs} == {"put", "call"}
+            and len({leg.expiration for leg in legs}) == len({leg.underlying for leg in legs}) == 1
+            and legs[0].quantity == legs[1].quantity > 0):
+        put, call = sorted(legs, key=lambda leg: leg.strike)
+        if put.option_type == "put" and put.strike < call.strike:
+            credit = strategy_net_credit(legs)
+            return OpenStrategy(strategy="long-strangle", underlying=put.underlying, expiration=put.expiration,
+                                quantity=put.quantity, legs=legs, net_credit=credit, max_loss=-credit,
+                                opening_side="DEBIT", created_at=group.executed_at)
     if len(strategies) == 1 and strategies[0].strategy != "unknown-complex":
         return strategies[0]
     return (
@@ -6608,7 +6622,7 @@ def history_settlement_close_for_strategy(
             closed_qty += abs(settlement.quantity)
             if closed_qty >= needed:
                 break
-        if closed_qty < needed:
+        if closed_qty != needed:
             return None
     effective_opening_cashflow = (
         strategy_net_credit(strategy.legs) if opening_cashflow is None else opening_cashflow
@@ -6824,7 +6838,7 @@ def journal_trade_from_other_history(
         else None
     )
     # Debit spreads and butterflies carry their own payoff-based risk and profit.
-    payoff_defined = strategy.strategy.endswith(("butterfly", "debit-spread"))
+    payoff_defined = strategy.strategy.endswith(("butterfly", "debit-spread")) or strategy.strategy == "long-strangle"
     max_risk = strategy.max_loss if payoff_defined else strategy_width_risk(strategy, entry_credit_dollars)
     premium_capture_value = (
         round(close.realised_pnl / entry_credit_dollars, 4)
@@ -6974,6 +6988,24 @@ def index_0dte_history_trades_from_records(
     return trades, skipped
 
 
+def uncovered_history(
+    records: list[dict[str, Any]], source_account: str | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Do not rebuild fragments of an already reconciled order or roll."""
+    owners = csv_evidence.covered_orders(DB_PATH, source_account)
+    if not owners:
+        return records, 0
+    remaining, covered = [], set()
+    for record in records:
+        raw = record.get("raw", record)
+        owner = owners.get(history_order_id(raw)) if isinstance(raw, dict) else None
+        if owner:
+            covered.add(owner)
+        else:
+            remaining.append(record)
+    return remaining, len(covered)
+
+
 async def backfill_index_0dte_history_trades(
     session: Any,
     account: Any,
@@ -6990,7 +7022,9 @@ async def backfill_index_0dte_history_trades(
             console.print(f"[yellow]Index 0DTE history backfill unavailable: {type(exc).__name__}: {exc}[/yellow]")
         return 0, 0
     existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
-    trades, skipped = index_0dte_history_trades_from_records(records, source_account, existing)
+    pending, covered = uncovered_history(records, source_account)
+    trades, skipped = index_0dte_history_trades_from_records(pending, source_account, existing)
+    skipped += covered
     imported = 0
     for trade in trades:
         if journal_db.upsert_trade(trade, DB_PATH):
@@ -7114,7 +7148,9 @@ async def backfill_other_history_trades(
             )
         return 0, 0
     existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
-    trades, skipped = other_history_trades_from_records(records, source_account, existing)
+    pending, covered = uncovered_history(records, source_account)
+    trades, skipped = other_history_trades_from_records(pending, source_account, existing)
+    skipped += covered
     imported = sum(1 for trade in trades if journal_db.upsert_trade(trade, DB_PATH))
     if debug:
         console.print(
@@ -7131,8 +7167,13 @@ def import_other_history_trades_csv(
         raise ValueError(f"transactions CSV not found: {path}")
     records = stock_option_history_records_from_csv(path)
     existing = journal_db.list_trades({"limit": 100000}, DB_PATH)
-    trades, skipped = other_history_trades_from_records(records, source_account, existing)
+    pending, covered = uncovered_history(records, source_account)
+    trades, skipped = other_history_trades_from_records(pending, source_account, existing)
+    skipped += covered
     imported = sum(1 for trade in trades if journal_db.upsert_trade(trade, DB_PATH))
+    if source_account and pending:
+        candidates = {t.trade_id: t for t in existing + trades if t.source_account == source_account}
+        csv_evidence.attach_orders(DB_PATH, source_account, pending, list(candidates.values()))
     return len(records), imported, skipped
 
 

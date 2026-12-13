@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import isfinite
 from typing import NamedTuple
 
+from journal.csv_evidence import amount, order_references as _order_references
 from journal.models import JournalTrade, NormalizedHistoryFill
 from tasty.history_normalization import NORMALIZED
 from tasty.other_trades.rows import history_close_time_key, zero_dte_display_symbol
 
 FEE_FIELDS = ("commission", "clearing_fees", "regulatory_fees", "proprietary_index_option_fees")
-BACKFILL_ORDERS = re.compile(
-    r"\bhistory backfill; open order ([\w.:-]+(?:\+[\w.:-]+)*); close order ([\w.:-]+(?:\+[\w.:-]+)*)(?=;|$)"
-)
 
 
 class Contract(NamedTuple):
@@ -30,14 +27,6 @@ class FeeMatch:
     status: str = "unmatched"
     fills: tuple[NormalizedHistoryFill, ...] = ()
     fees: dict[str, float] | None = None
-
-
-def _order_references(trade: JournalTrade) -> tuple[list[str], list[str]] | None:
-    references = BACKFILL_ORDERS.findall(trade.notes)
-    if "[HISTORY-BACKFILL]" not in trade.tags or len(references) != 1:
-        return None
-    opened, closed = references[0]
-    return opened.split("+"), closed.split("+")
 
 
 def _contracts(trade: JournalTrade, legs: list[dict]) -> dict[Contract, tuple[int, int, str]]:
@@ -179,3 +168,26 @@ def match_trade_fees(
             trade, legs_by_trade[trade.trade_id], opening, closing, len(reference[0]) > 1,
         )
     return matches
+
+def csv_fee_match(trade: JournalTrade, rows: list[dict]) -> FeeMatch:
+    """Broker totals include per-row rounding. The export has no exchange fee breakdown."""
+    net = sum(amount(row["Total"]) for row in rows)
+    commission = -sum(amount(row["Commissions"]) for row in rows)
+    cost = round(trade.realised_pnl - float(net), 2)
+    fills = []
+    for position, row in enumerate(sorted(rows, key=lambda r: history_close_time_key(r["Date"]))):
+        multiplier = int(row["Multiplier"] or 1)
+        quantity = int(row["Quantity"])
+        price = None
+        if row["Type"] == "Trade" and row["Instrument Type"] != "Future":
+            price = float(abs(amount(row["Value"])) / (quantity * multiplier))
+        fills.append(NormalizedHistoryFill(
+            fill_id=None, raw_id=position, source_account=trade.source_account,
+            executed_at=row["Date"], symbol=row["Symbol"], order_id=row["Order #"] or None,
+            action=row["Sub Type"], quantity=quantity, price=price,
+            commission=float(abs(amount(row["Commissions"]))),
+            open_close="OPEN" if row["Action"].endswith("OPEN") else "CLOSE",
+        ))
+    return FeeMatch("verified", tuple(fills), {
+        "commission": float(commission), "other_fees": round(cost - float(commission), 2), "total": cost,
+    })

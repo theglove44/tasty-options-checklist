@@ -9,6 +9,7 @@ import {
 import { createTradeDrawer } from "./drawer.js";
 import {
   escapeHtml,
+  closeLabel,
   feeStatusLabel,
   formatDollars,
   formatMoney,
@@ -386,7 +387,7 @@ function renderOverview(filtered) {
           <button type="button" class="recent-row" data-open-trade="${escapeHtml(t.trade_id)}">
             <div class="recent-meta">
               <strong>${escapeHtml(t.symbol)} · ${escapeHtml(strategyLabel(t.strategy_type))}</strong>
-              <small>Closed ${escapeHtml(formatShortDate(t.closed_at))} · ${t.hold_days ?? "—"}d hold · <span class="fee-badge ${escapeHtml(t.fee_match_status)}">${escapeHtml(feeStatusLabel(t.fee_match_status))}</span></small>
+              <small>${escapeHtml(closeLabel(t))} ${escapeHtml(formatShortDate(t.closed_at))} · ${t.hold_days ?? "—"}d hold · <span class="fee-badge ${escapeHtml(t.fee_match_status)}">${escapeHtml(feeStatusLabel(t.fee_match_status))}</span></small>
             </div>
             <div class="recent-pnl">
               <strong class="${pnlClass(t.gross_pnl)}">${escapeHtml(formatMoney(t.gross_pnl))}</strong>
@@ -550,7 +551,7 @@ function renderExitsAndReturns(filtered) {
   els.feeDragCoverage.innerHTML = `
     <span class="cov-pill ${covTier}"><i class="cov-dot"></i>Verified Match Coverage: <strong>${feeDrag.verifiedCount}/${feeDrag.eligibleCount}</strong> (${covPct})</span>
     ${feeDrag.incompleteCount ? `<span class="cov-pill partial"><i class="cov-dot"></i>Incomplete Fees: <strong>${feeDrag.incompleteCount}</strong></span>` : ""}
-    ${feeDrag.unmatchedCount ? `<span class="cov-pill"><i class="cov-dot"></i>Unmatched: <strong>${feeDrag.unmatchedCount}</strong></span>` : ""}
+    ${feeDrag.unmatchedCount ? `<span class="cov-pill"><i class="cov-dot"></i>Unverified fees: <strong>${feeDrag.unmatchedCount}</strong></span>` : ""}
   `;
 
   if (!feeDrag.verifiedCount) {

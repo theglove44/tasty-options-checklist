@@ -1280,8 +1280,9 @@ def test_filter_performance_rows_ors_within_and_ands_across_dimensions():
 
 
 def test_performance_payload_echoes_filters_and_builds_options_from_unfiltered_rows():
+    # Keep the empty-VIX fixture independent of any private history on this host.
     rows = performance_filter_rows()
-    unfiltered = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30))
+    unfiltered = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30), vix_history={})
 
     assert unfiltered["filters"] == {"strategy": [], "symbol": [], "dte": [], "vix": []}
     assert unfiltered["filter_options"] == {
@@ -1303,7 +1304,7 @@ def test_performance_payload_echoes_filters_and_builds_options_from_unfiltered_r
     }
 
     filtered = checklist_module.other_trades_performance_payload(
-        rows, date(2026, 6, 30), {"symbol": ["spy"], "strategy": ["put-credit-spread"]},
+        rows, date(2026, 6, 30), {"symbol": ["spy"], "strategy": ["put-credit-spread"]}, vix_history={},
     )
     assert filtered["filters"] == {"strategy": ["put-credit-spread"], "symbol": ["SPY"], "dte": [], "vix": []}
     assert filtered["filter_options"] == unfiltered["filter_options"]
@@ -1311,7 +1312,7 @@ def test_performance_payload_echoes_filters_and_builds_options_from_unfiltered_r
     assert filtered["periods"]["all"]["summary"]["net"] == 100.0
     assert [item["symbol"] for item in filtered["open"]] == ["SPY"]
 
-    no_open = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30), {"symbol": ["QQQ"]})
+    no_open = checklist_module.other_trades_performance_payload(rows, date(2026, 6, 30), {"symbol": ["QQQ"]}, vix_history={})
     assert no_open["open"] == []
 
 
@@ -1536,3 +1537,41 @@ def test_vix_history_parsing_regimes_filtering_and_report_integration(tmp_path):
     assert "By Entry VIX Regime" in report["markdown"]
     assert "VIX 25+ (High Vol)" in report["markdown"]
     assert "By Entry VIX Regime" in report["html"]
+
+
+def test_expiry_csv_verifies_both_legs_and_uses_broker_rounding(tmp_path, monkeypatch):
+    path = tmp_path / "expiry.csv"
+    database = tmp_path / "journal.sqlite3"
+    monkeypatch.setattr(checklist_module, "DB_PATH", database)
+    path.write_text(
+        "Date,Type,Sub Type,Action,Symbol,Instrument Type,Value,Quantity,Average Price,Commissions,Fees,Multiplier,Root Symbol,Underlying Symbol,Order #,Total,Currency\n"
+        "2026-03-06T21:00:00Z,Receive Deliver,Expiration,SELL_TO_CLOSE,QQQ 260306C00550000,Equity Option,0,1,0,--,0,100,QQQ,QQQ,,0,USD\n"
+        "2026-03-06T21:00:00Z,Receive Deliver,Expiration,SELL_TO_CLOSE,QQQ 260306P00450000,Equity Option,0,1,0,--,0,100,QQQ,QQQ,,0,USD\n"
+        "2026-03-03T15:00:00Z,Trade,Buy to Open,BUY_TO_OPEN,QQQ 260306C00550000,Equity Option,-30,1,30,-1,-0.123,100,QQQ,QQQ,777,-31.12,USD\n"
+        "2026-03-03T15:00:00Z,Trade,Buy to Open,BUY_TO_OPEN,QQQ 260306P00450000,Equity Option,-60,1,60,-1,-0.123,100,QQQ,QQQ,777,-61.12,USD\n",
+        encoding="utf-8",
+    )
+    assert import_other_history_trades_csv(path, "acct") == (4, 1, 0)
+    assert import_other_history_trades_csv(path, "acct") == (4, 0, 1)
+    facts = checklist_module.other_trades_api_payload(database, "acct", "facts")["trades"]
+    assert len(facts) == 1
+    row = facts[0]
+    assert row["strategy_type"] == "long-strangle"
+    assert row["realised_pnl_source"] == "EXPIRED"
+    assert row["gross_pnl"] == -90 and row["after_cost_pnl"] == -92.24
+    assert row["fees"] == {"commission": 2, "other_fees": 0.24, "total": 2.24}
+    assert row["fee_match_status"] == "verified"
+    detail = checklist_module.other_trades_api_payload(database, "acct", "trade", row["trade_id"])
+    assert len(detail["matched_fills"]) == 4
+    assert checklist_module.csv_evidence.covered_orders(database, "other") == {}
+    with journal_db.connect(database) as conn:
+        conn.execute("UPDATE trades SET realised_pnl=-99")
+    assert checklist_module.csv_evidence.covered_orders(database, "acct") == {}
+    changed = checklist_module.other_trades_api_payload(database, "acct", "facts")["trades"][0]
+    assert changed["after_cost_pnl"] is None
+
+
+def test_settlement_cannot_consume_more_contracts_than_opened():
+    records = xsp_expiry_settlement_records()
+    records[2]["raw"]["quantity"] = 2
+    assert other_history_trades_from_records(records, "acct", [])[0] == []
