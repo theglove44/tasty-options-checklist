@@ -73,6 +73,7 @@ Read before touching the relevant area:
 - `docs/agent/journal-rules.md` — SQLite journal, sync, trade record structure.
 - `docs/agent/dxlink-troubleshooting.md` — DXLink timeouts, degraded data, debug flags.
 - `docs/agent/testing-and-validation.md` — required commands before handoff.
+- `docs/claude_config_audit.md` — December 2026 audit of this project's Claude Code instructions: what was fixed and what's still open.
 
 ## Key Invariants
 
