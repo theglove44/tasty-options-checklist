@@ -91,4 +91,4 @@ Read before touching the relevant area:
 - `snake_case` for functions/variables/modules; `PascalCase` for Pydantic models and enums.
 - Sparse comments — only for non-obvious trading or data assumptions.
 - No new frameworks or heavy abstractions without clear need; prefer small helpers near related logic.
-- Do not add order submission. Do not fabricate market data. Do not remove liquidity filters.
+- Do not add order submission or live trading. Do not fabricate market data. Do not remove liquidity filters.
