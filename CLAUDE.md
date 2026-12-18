@@ -25,9 +25,10 @@ python3.11 -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"
 .venv/bin/python tasty_checklist.py scan SPY --width auto
 .venv/bin/python tasty_checklist.py scan-watchlist SPY QQQ IWM --max-symbols 3
 .venv/bin/python tasty_checklist.py monitor
-.venv/bin/python tasty_checklist.py journal add --symbol SPY --strategy iron-condor --expiration 2026-06-19 --credit 1.25 --risk 375
-.venv/bin/python tasty_checklist.py journal close 1 --debit 0.55
-.venv/bin/python tasty_checklist.py journal stats
+.venv/bin/python tasty_checklist.py sync-journal
+.venv/bin/python tasty_checklist.py journal --open --show-ids
+.venv/bin/python tasty_checklist.py journal-set-exit TRADE_ID --exit-price 0.55
+.venv/bin/python tasty_checklist.py stats
 ```
 
 Live CLI smoke checks (require credentials/network):
@@ -60,7 +61,7 @@ Key symbols to search for: `Settings`, `StrategyCandidate`, `PortfolioState`, `R
 Supporting packages:
 - `tasty/` — `watchlists.py` (watchlist resolution via the `tastytrade` SDK), `history.py` and `history_normalization.py` (transaction history import and fill normalization), `dashboard_server.py` and `dashboard_transactions.py` (local dashboard server and transaction views).
 - `journal/` — SQLite CRUD (`db.py`), `JournalTrade` model (`models.py`), stats aggregation (`stats.py`), and the history import lifecycle pipeline: `history_lifecycle_preview.py`, `history_lifecycle_matches_preview.py`, `history_journal_audit.py`, `history_journal_repair_preview.py`, `history_journal_apply.py`. This pipeline is documented stage-by-stage in `docs/history_import_stage1_findings.md` through `docs/history_import_stage8_manual_apply.md` — read the relevant stage doc before touching import/lifecycle/audit/repair code.
-- `tests/test_risk.py` — deterministic tests covering risk, scan, monitor, journal, and output helpers (run `pytest -q --collect-only -q | tail -1` for the current count rather than trusting a remembered number).
+- `tests/` — deterministic tests. `test_risk.py` covers risk, scan, monitor, journal and output helpers; the other files cover history import/lifecycle/audit/repair, dashboards, alerts, other trades and trade marks (run `pytest -q --collect-only -q | tail -1` for the current count rather than trusting a remembered number).
 
 ## Supplemental Docs
 
