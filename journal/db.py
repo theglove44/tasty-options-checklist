@@ -540,6 +540,25 @@ def upsert_raw_account_transaction(
         return "inserted" if cur.rowcount else "skipped"
 
 
+def known_raw_transaction_hashes(source_account: str, path: Path = DEFAULT_DB_PATH) -> set[str]:
+    init_db(path)
+    with connect(path) as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT raw_hash FROM raw_account_transactions WHERE source_account = ?", (source_account,),
+        )}
+
+
+def unnormalized_raw_transactions(source_account: str, path: Path = DEFAULT_DB_PATH) -> list[RawAccountTransaction]:
+    init_db(path)
+    with connect(path) as conn:
+        return [row_to_raw_account_transaction(row) for row in conn.execute(
+            """SELECT * FROM raw_account_transactions r
+               WHERE source_account = ? AND normalization_status = 'RAW'
+                 AND NOT EXISTS (SELECT 1 FROM normalized_history_fills f WHERE f.raw_id = r.raw_id)
+               ORDER BY raw_id""", (source_account,),
+        )]
+
+
 def list_raw_account_transactions(
     filters: dict[str, Any] | None = None,
     path: Path = DEFAULT_DB_PATH,

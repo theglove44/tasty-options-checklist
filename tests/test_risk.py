@@ -4587,3 +4587,30 @@ def test_live_pnl_uses_mid_when_natural_is_materially_wide():
 
     assert row.close_debit == 1.8
     assert row.pnl == -80.0
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_sync_journal_refreshes_fee_evidence_and_warns_on_failure(monkeypatch, tmp_path, fails):
+    db_path = tmp_path / "journal.sqlite3"
+    install_sync_journal_fakes(monkeypatch, [gm_iron_condor()], db_path, [])
+    calls = []
+
+    async def fake_refresh(session, account, source_account, days):
+        calls.append((source_account, days))
+        if fails:
+            raise RuntimeError("offline")
+        return 4
+
+    async def fake_other_backfill(*_args):
+        return 0, 0
+
+    monkeypatch.setattr(checklist_module, "refresh_fee_evidence", fake_refresh)
+    monkeypatch.setattr(checklist_module, "backfill_other_history_trades", fake_other_backfill)
+    outcome = asyncio.run(sync_journal(SimpleNamespace(
+        account=None, quote_timeout=0, debug=False, other_history_backfill_days=365,
+    )))
+
+    assert calls == [("acct", 365)]
+    assert outcome.status == ("warning" if fails else "success")
+    assert ("Fee evidence refresh failed" in outcome.message) is fails
+    assert len(journal_db.list_trades({"limit": 10}, db_path)) == 1

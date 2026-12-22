@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import closing
 from dataclasses import asdict, replace
@@ -10,9 +11,11 @@ from threading import Thread
 
 import pytest
 
+import tasty_checklist
 from journal import db
 from journal.models import AccountBalanceSnapshot, JournalTrade, NormalizedHistoryFill, TradeEvent, TradeMark
 from tasty.dashboard_server import create_dashboard_server
+from tasty.history_normalization import settlement_fill
 from tasty.other_trades.api import VixContext, other_trades_api_payload, parse_legs, trade_facts
 from tasty.other_trades.fees import FeeMatch, match_trade_fees
 from tasty.vix import VixBar
@@ -428,3 +431,135 @@ def test_other_trades_http_endpoints(tmp_path, dataset, trade, legacy):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def synced(trade):
+    """A trade tracked by live sync, which records no broker order references."""
+    return replace(trade, notes="", tags="[REVIEW]")
+
+
+def settlement(fill, raw_id, sub_type, gross=0.0, fee=None, quantity=1, executed_at="2026-01-07T18:00:00Z"):
+    row = replace(
+        fill, raw_id=raw_id, order_id=None, executed_at=executed_at, price=None, quantity=None, side=None,
+        gross_value=gross, net_value=gross - (fee or 0.0), commission=None, clearing_fees=None if fee is None else -fee,
+        regulatory_fees=None, proprietary_index_option_fees=None, open_close=None, action=sub_type,
+        transaction_type="Receive Deliver", transaction_sub_type=sub_type, normalization_status="NON_TRADE",
+    )
+    return settlement_fill(row, json.dumps({"quantity": str(quantity)}))
+
+
+def test_live_synced_trade_is_matched_by_contract_inventory(synced, fills):
+    verified = match(synced, fills)
+    assert verified.status == "verified" and verified.fees["total"] == 1.24
+    # Sync stamps a date-only opening when it first sees the trade, which can be after the fill.
+    assert match(replace(synced, opened_at="2026-01-06"), fills).status == "verified"
+    assert match(replace(synced, opened_at="2026-01-04"), fills) == FeeMatch()
+    assert match(replace(synced, opened_at="2026-01-05T15:00:09Z"), fills) == FeeMatch()
+    assert match(replace(synced, realised_pnl=51.0), fills) == FeeMatch()
+    assert match(replace(synced, realised_pnl_source="MANUAL"), fills) == FeeMatch()
+    assert match(synced, fills[1:]) == FeeMatch()
+
+
+def test_inferred_match_uses_only_the_round_trip_that_ended_at_the_close(synced, fills):
+    earlier = [
+        replace(fills[0], raw_id=11, order_id="90", executed_at="2026-01-02T15:00:00Z"),
+        replace(fills[1], raw_id=12, order_id="91", executed_at="2026-01-02T18:00:00Z"),
+    ]
+    later = [replace(fills[0], raw_id=13, order_id="110", executed_at="2026-01-08T15:00:00Z")]
+    assert match(synced, [*earlier, *fills, *later]).fills == tuple(fills)
+
+
+def test_inferred_match_needs_a_single_owner(synced, trade, fills):
+    twin = replace(synced, trade_id="twin")
+    assert match(synced, fills, [synced, twin]) == FeeMatch()
+    recorded = replace(trade, trade_id="recorded")
+    assert match(synced, fills, [synced, recorded]) == FeeMatch()
+    assert match(recorded, fills, [synced, recorded]).status == "verified"
+
+
+def test_rolled_order_charges_each_trade_only_its_own_fills(synced, fills):
+    next_open = replace(
+        fills[0], raw_id=3, order_id="101", executed_at=fills[1].executed_at, symbol="SPY   260116C00600000",
+        strike=600, price=1.0, gross_value=100, commission=7.0,
+    )
+    next_close = replace(
+        next_open, raw_id=4, order_id="102", executed_at="2026-01-09T18:00:00Z", price=1.5, gross_value=150,
+        commission=0.0, open_close="CLOSE", side="SELL",
+    )
+    following = replace(
+        synced, trade_id="next", opened_at=synced.closed_at, closed_at="2026-01-09T18:00:00Z",
+        net_opening_cashflow=-100.0, net_closing_cashflow=150.0,
+        legs_json=synced.legs_json.replace("590", "600"),
+    )
+    rows, both = [*fills, next_open, next_close], [synced, following]
+    assert match(synced, rows, both).fees["commission"] == 1.0
+    assert match(following, rows, both).fees["commission"] == 7.0
+    # A second closing leg that this trade does not hold is not a roll.
+    assert match(synced, [*fills, replace(next_close, order_id="101")]) == FeeMatch()
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_expiry_and_cash_settlement_complete_the_close(trade, fills, tracked):
+    opening = fills[0]
+    notes = "" if tracked else "SPY history backfill; open order 100; close order expiration-SPY   260116C00590000"
+    tags = "[REVIEW]" if tracked else trade.tags
+    expired = replace(
+        trade, status="EXPIRED", realised_pnl_source="EXPIRED", notes=notes, tags=tags,
+        realised_pnl=-200.0, net_closing_cashflow=0.0,
+    )
+    result = match(expired, [opening, settlement(opening, 5, "Expiration")])
+    assert result.status == "verified" and result.fees["total"] == 1.12
+    assert match(expired, [opening]) == FeeMatch()
+    assert match(expired, [opening, settlement(opening, 5, "Expiration", quantity=2)]) == FeeMatch()
+
+    settled = replace(expired, status="CLOSED", realised_pnl_source="CASH_SETTLED", realised_pnl=50.0, net_closing_cashflow=250.0)
+    cash = settlement(opening, 5, "Cash Settled Exercise", gross=250.0, fee=5.0)
+    removal = settlement(opening, 6, "Exercise")
+    result = match(settled, [opening, cash, removal])
+    assert result.status == "verified" and result.fees["clearing_fees"] == 5.1 and result.fees["total"] == 6.12
+    assert match(settled, [opening, cash]) == FeeMatch()
+    assert match(settled, [opening, removal]) == FeeMatch()
+    assert match(settled, [opening, replace(cash, net_value=240.0), removal]) == FeeMatch()
+    assert match(settled, [opening, cash, settlement(opening, 6, "Assignment")]) == FeeMatch()
+
+
+def test_fee_evidence_refresh_feeds_the_dashboard(tmp_path, monkeypatch, synced):
+    path = tmp_path / "journal.sqlite"
+    expired = replace(
+        synced, status="EXPIRED", realised_pnl_source="EXPIRED", realised_pnl=-200.0, net_closing_cashflow=0.0,
+    )
+    db.upsert_trade(expired, path)
+    contract = {"symbol": "SPY   260116C00590000", "underlying-symbol": "SPY", "instrument-type": "Equity Option"}
+    opening = {
+        **contract, "id": 1, "order-id": 100, "transaction-type": "Trade", "transaction-sub-type": "Buy to Open",
+        "action": "Buy to Open", "executed-at": synced.opened_at, "quantity": "1", "price": "2.0",
+        "value": "-200.0", "net-value": "-201.12", "commission": "-1.0", "clearing-fees": "-0.1",
+        "regulatory-fees": "-0.02", "proprietary-index-option-fees": "0.0",
+    }
+    expiry = {
+        **contract, "id": 2, "transaction-type": "Receive Deliver", "transaction-sub-type": "Expiration",
+        "executed-at": synced.closed_at, "quantity": "1", "value": "0.0", "net-value": "0.0",
+    }
+    payloads = [opening, expiry]
+
+    async def history(*_args):
+        return [{"raw": payload, "page_offset": 0} for payload in payloads]
+
+    monkeypatch.setattr(tasty_checklist, "DB_PATH", path)
+    monkeypatch.setattr(tasty_checklist, "fetch_account_history", history)
+
+    def refresh():
+        return asyncio.run(tasty_checklist.refresh_fee_evidence(None, None, synced.source_account, 365))
+
+    def fact():
+        payload = other_trades_api_payload(path, None, "facts", vix_history_path=tmp_path / "absent.csv")
+        return payload["trades"][0]
+
+    assert fact()["fee_match_status"] == "unmatched"
+    assert (refresh(), refresh()) == (2, 0)
+    assert (fact()["fee_match_status"], fact()["after_cost_pnl"]) == ("verified", -201.12)
+    # The broker revises a stored transaction: count the new version once.
+    payloads[0] = {**opening, "regulatory-fees": "-0.03", "net-value": "-201.13"}
+    assert refresh() == 1
+    assert (fact()["fee_match_status"], fact()["after_cost_pnl"]) == ("verified", -201.13)
