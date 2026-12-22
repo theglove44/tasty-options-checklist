@@ -24,6 +24,12 @@ STANDARD_OPTION_INSTRUMENT_TYPES = {
 }
 
 
+SETTLEMENT = "SETTLEMENT"
+SETTLEMENT_SUB_TYPES = {
+    "expiration", "exercise", "assignment", "cash settled exercise", "cash settled assignment",
+}
+
+
 STANDARD_OPTION_RE = re.compile(r"^\s*([A-Z][A-Z0-9.]{0,5})\s+(\d{6})([CP])(\d{8})\s*$")
 
 
@@ -120,6 +126,22 @@ def parse_open_close_side(*values: str | None) -> tuple[str, str, str] | None:
         if parsed:
             return parsed
     return None
+
+
+def settlement_fill(fill: NormalizedHistoryFill, raw_json: str) -> NormalizedHistoryFill | None:
+    """Add the contract and quantity that normalization leaves out of option settlement rows."""
+    parsed = parse_standard_option_symbol(fill.symbol or "")
+    if normalized_label(fill.transaction_sub_type) not in SETTLEMENT_SUB_TYPES or parsed is None:
+        return None
+    try:
+        quantity = parse_number(json.loads(raw_json).get("quantity"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return replace(
+        fill, quantity=quantity, occ_symbol=fill.symbol, expiration=parsed["expiration"], strike=parsed["strike"],
+        option_type=parsed["option_type"], underlying_symbol=fill.underlying_symbol or parsed["underlying"],
+        open_close=SETTLEMENT,
+    )
 
 
 def empty_candidate(raw: RawAccountTransaction, created_at: str) -> NormalizedHistoryFill:

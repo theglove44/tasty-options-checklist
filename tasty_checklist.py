@@ -7177,6 +7177,37 @@ def import_other_history_trades_csv(
     return len(records), imported, skipped
 
 
+async def refresh_fee_evidence(session: Any, account: Any, source_account: str, days: int) -> int:
+    """Store new broker transactions so completed trades can have their fees verified."""
+    end = date.today()
+    start = end - timedelta(days=max(int(days), 1))
+    records = await fetch_account_history(session, account, start, end, None)
+    known = journal_db.known_raw_transaction_hashes(source_account, DB_PATH)
+    fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    stored = 0
+    for record in records:
+        payload = record.get("raw")
+        if not isinstance(payload, dict) or journal_db.raw_transaction_hash(payload) in known:
+            continue
+        stored += journal_db.upsert_raw_account_transaction(
+            source_account=source_account,
+            source_type="account_history",
+            external_id=raw_history_external_id(payload),
+            transaction_time=raw_history_transaction_time(payload),
+            import_start_date=start.isoformat(),
+            import_end_date=end.isoformat(),
+            page_offset=str(record["page_offset"]) if record.get("page_offset") is not None else None,
+            fetched_at=fetched_at,
+            raw_payload=payload,
+            path=DB_PATH,
+        ) == "inserted"
+    for raw in journal_db.unnormalized_raw_transactions(source_account, DB_PATH):
+        journal_db.upsert_normalized_history_fill(
+            normalize_raw_account_transaction(raw, created_at=fetched_at), DB_PATH
+        )
+    return stored
+
+
 def closed_unknown_journal_trades(source_account: str | None) -> list[JournalTrade]:
     trades = journal_db.list_trades({"status": "CLOSED", "limit": 100000}, DB_PATH)
     return [
@@ -7739,6 +7770,15 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         other_history_imported, other_history_skipped = await backfill_other_history_trades(
             session, account, source_account, other_history_days, debug_fills
         )
+    fee_evidence_status: str | None = None
+    fee_evidence_days = max(index_history_days, other_history_days)
+    if account is not None and source_account and fee_evidence_days > 0:
+        try:
+            stored = await refresh_fee_evidence(session, account, str(source_account), fee_evidence_days)
+            fee_evidence_status = f"Fee evidence transactions stored {stored}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
+            fee_evidence_status = f"Fee evidence refresh failed {error}; new closes stay fees unverified"
     dashboard_status: str | None = None
     dashboard_transaction_status: str | None = None
     cache_value = getattr(args, "dashboard_transactions_cache", None)
@@ -7819,6 +7859,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
             if other_history_days > 0
             else []
         ),
+        *([fee_evidence_status] if fee_evidence_status else []),
         *([dashboard_transaction_status] if dashboard_transaction_status else []),
         *([balance_snapshot_status] if balance_snapshot_status else []),
         *([dashboard_status] if dashboard_status else []),
@@ -7834,7 +7875,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         console.print(Panel("\n\n".join(split_debug_blocks), title="Split Lifecycle Repair Debug", border_style="blue", box=box.ROUNDED))
     warnings = [
         status
-        for status in (dashboard_transaction_status, dashboard_status, other_dashboard_status)
+        for status in (fee_evidence_status, dashboard_transaction_status, dashboard_status, other_dashboard_status)
         if status and "failed" in status.lower()
     ]
     summary = f"Journal synced: {len(strategies)} open strategies, {imported} rows created or updated."

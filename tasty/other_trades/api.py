@@ -23,7 +23,8 @@ from journal.stats import (
     is_rolled_defined_risk,
     premium_capture,
 )
-from tasty.other_trades.fees import FEE_FIELDS, FeeMatch, csv_fee_match, match_trade_fees
+from tasty.history_normalization import settlement_fill
+from tasty.other_trades.fees import FEE_FIELDS, FeeMatch, csv_fee_match, match_trade_fees, parse_legs
 from tasty.other_trades.performance import default_vix_history_path, other_trade_has_undefined_risk
 from tasty.other_trades.rows import (
     dashboard_account_for_rows,
@@ -96,14 +97,6 @@ NEUTRAL_STRATEGIES = {
     "condor",
     "box-spread",
 }
-
-
-def parse_legs(raw: str) -> list[dict]:
-    try:
-        legs = json.loads(raw)
-    except (TypeError, ValueError):
-        return []
-    return legs if isinstance(legs, list) and all(isinstance(leg, dict) for leg in legs) else []
 
 
 class VixContext:
@@ -451,6 +444,21 @@ def other_trades_api_payload(
             else:
                 records = conn.execute(query)
             fills = [db.row_to_normalized_history_fill(row) for row in records]
+            if "raw_account_transactions" in tables:
+                settlements = conn.execute(
+                    """SELECT f.*, r.raw_json FROM normalized_history_fills f
+                       JOIN raw_account_transactions r USING (raw_id)
+                       WHERE f.order_id IS NULL AND f.transaction_type = 'Receive Deliver'
+                         AND (? IS NULL OR f.source_account = ?)""", (account, account),
+                )
+                fills += [
+                    fill for row in settlements
+                    if (fill := settlement_fill(db.row_to_normalized_history_fill(row), row["raw_json"]))
+                ]
+            # The broker can revise a transaction after it was first stored. Use its latest version.
+            latest = {(fill.source_account, fill.external_id or fill.raw_id): fill
+                      for fill in sorted(fills, key=lambda fill: fill.raw_id)}
+            fills = list(latest.values())
 
         evidence = csv_evidence.evidence_rows(conn) if rows and "csv_trade_evidence" in tables else {}
         snapshots = []

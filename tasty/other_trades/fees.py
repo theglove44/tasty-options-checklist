@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import isfinite
@@ -9,10 +11,12 @@ from typing import NamedTuple
 
 from journal.csv_evidence import amount, order_references as _order_references
 from journal.models import JournalTrade, NormalizedHistoryFill
-from tasty.history_normalization import NORMALIZED
-from tasty.other_trades.rows import history_close_time_key, zero_dte_display_symbol
+from tasty.history_normalization import NORMALIZED, SETTLEMENT, normalized_label
+from tasty.other_trades.rows import history_close_time_key, parse_opened_at, zero_dte_display_symbol
 
 FEE_FIELDS = ("commission", "clearing_fees", "regulatory_fees", "proprietary_index_option_fees")
+FEE_SOURCES = {"FILL_RECONCILED", "EXPIRED", "CASH_SETTLED"}
+SETTLED_OPENING = re.compile(r"history backfill; open order ([\w.:+-]+); close order (?:expiration|cash-settlement)-")
 
 
 class Contract(NamedTuple):
@@ -46,17 +50,74 @@ def _contracts(trade: JournalTrade, legs: list[dict]) -> dict[Contract, tuple[in
     return contracts
 
 
+def parse_legs(raw: str) -> list[dict]:
+    try:
+        legs = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return legs if isinstance(legs, list) and all(isinstance(leg, dict) for leg in legs) else []
+
+
+def _occ(symbol: str | None) -> str:
+    return "".join((symbol or "").upper().split())
+
+
+def _settlement_cashflow(
+    contracts: dict[Contract, tuple[int, int, str]], rows: list[NormalizedHistoryFill],
+) -> tuple[Counter[Contract], float] | None:
+    """Count each settled contract once and pair every exercise or assignment with its cash row."""
+    removed: Counter[Contract] = Counter()
+    unpaired: Counter[tuple[Contract, str]] = Counter()
+    cashflow = 0.0
+    for row in rows:
+        key = Contract(
+            zero_dte_display_symbol(row.underlying_symbol or ""),
+            row.expiration or "", (row.option_type or "").lower(), row.strike,
+        )
+        costs = [getattr(row, field) or 0.0 for field in FEE_FIELDS]
+        values = (row.quantity, row.gross_value, row.net_value, *costs)
+        if key not in contracts or any(value is None or not isfinite(value) for value in values):
+            return None
+        held, _, symbol = contracts[key]
+        # Settlement rows leave unused fee fields empty, so the net value must prove the fees complete.
+        if (
+            row.quantity <= 0 or (symbol and symbol != _occ(row.symbol))
+            or round(row.gross_value - sum(abs(cost) for cost in costs), 2) != round(row.net_value, 2)
+        ):
+            return None
+        kind = normalized_label(row.transaction_sub_type)
+        cashflow += row.gross_value
+        if kind.startswith("cash settled "):
+            unpaired[key, kind.removeprefix("cash settled ")] -= row.quantity
+            continue
+        if kind != "expiration":
+            if (kind == "exercise") != (held > 0):
+                return None
+            unpaired[key, kind] += row.quantity
+        removed[key] += -row.quantity if held > 0 else row.quantity
+    return None if any(unpaired.values()) else (removed, cashflow)
+
+
+def _opened_when(trade: JournalTrade, first_fill: str) -> bool:
+    if "T" in trade.opened_at or " " in trade.opened_at:
+        return first_fill == history_close_time_key(trade.opened_at)
+    # Sync stamps a bare first-seen date, which can be later than the fill.
+    first_seen = parse_opened_at(trade.opened_at)
+    return first_seen is not None and first_fill[:10] <= first_seen.date().isoformat()
+
+
 def _verified_match(
     trade: JournalTrade,
     legs: list[dict],
     opening: list[NormalizedHistoryFill],
     closing: list[NormalizedHistoryFill],
-    split_opening: bool,
+    settlements: list[NormalizedHistoryFill],
+    closes_on_last_fill: bool,
 ) -> FeeMatch:
     contracts = _contracts(trade, legs)
-    fill_rows = opening + closing
+    fill_rows = opening + closing + settlements
     if (
-        not contracts or not opening or not closing
+        not contracts or not opening or not (closing or settlements)
         or len({fill.raw_id for fill in fill_rows}) != len(fill_rows)
         or len({fill.external_id for fill in fill_rows if fill.external_id})
         != sum(bool(fill.external_id) for fill in fill_rows)
@@ -84,7 +145,7 @@ def _verified_match(
             ):
                 return FeeMatch()
             expected_quantity, multiplier, symbol = contracts[key]
-            if symbol and symbol != "".join((fill.occ_symbol or fill.symbol or "").upper().split()):
+            if symbol and symbol != _occ(fill.occ_symbol or fill.symbol):
                 return FeeMatch()
             signed_quantity = fill.quantity if fill.side == "BUY" else -fill.quantity
             if signed_quantity * expected_quantity * direction <= 0:
@@ -97,14 +158,22 @@ def _verified_match(
                 return FeeMatch()
             cashflow -= value
             times.append(timestamp)
+        if phase == "CLOSE" and settlements:
+            settled = _settlement_cashflow(contracts, settlements)
+            settled_times = [history_close_time_key(row.executed_at) for row in settlements]
+            if settled is None or None in settled_times:
+                return FeeMatch()
+            quantities.update(settled[0])
+            cashflow += settled[1]
+            times.extend(settled_times)
         if quantities != {key: qty * direction for key, (qty, _, _) in contracts.items()}:
             return FeeMatch()
         cashflows.append(round(cashflow, 2))
         timestamps.append(times)
 
-    close_time = max(timestamps[1]) if split_opening else min(timestamps[1])
+    close_time = max(timestamps[1]) if closes_on_last_fill else min(timestamps[1])
     if (
-        min(timestamps[0]) != history_close_time_key(trade.opened_at)
+        not _opened_when(trade, min(timestamps[0]))
         or close_time != history_close_time_key(trade.closed_at)
         or max(timestamps[0]) > min(timestamps[1])
         or round(sum(cashflows), 2) != round(trade.realised_pnl, 2)
@@ -118,13 +187,68 @@ def _verified_match(
     ordered_fills = tuple(sorted(fill_rows, key=lambda fill: (history_close_time_key(fill.executed_at), fill.raw_id)))
     if any(
         (value := getattr(fill, field)) is None or not isfinite(value)
-        for fill in ordered_fills for field in FEE_FIELDS
+        for fill in opening + closing for field in FEE_FIELDS
     ):
         return FeeMatch("fees_incomplete", ordered_fills)
 
     # Normalized fees store broker amounts without their debit/credit effect.
-    fees = {field: round(sum(abs(getattr(fill, field)) for fill in ordered_fills), 2) for field in FEE_FIELDS}
+    fees = {field: round(sum(abs(getattr(fill, field) or 0.0) for fill in ordered_fills), 2) for field in FEE_FIELDS}
     return FeeMatch("verified", ordered_fills, {**fees, "total": round(sum(fees.values()), 2)})
+
+
+def _references(trade: JournalTrade) -> tuple[list[str], list[str]] | None:
+    """Return recorded opening and closing orders. Settled trades have no closing order."""
+    if trade.realised_pnl_source in {"EXPIRED", "CASH_SETTLED"} and "[HISTORY-BACKFILL]" in trade.tags:
+        opened = SETTLED_OPENING.findall(trade.notes)
+        return (opened[0].split("+"), []) if len(opened) == 1 else None
+    return _order_references(trade)
+
+
+def _inferred_fills(
+    trade: JournalTrade,
+    orders: dict[tuple[str, str], list[NormalizedHistoryFill]],
+    by_symbol: dict[tuple[str, str], list[NormalizedHistoryFill]],
+) -> dict[str, list[NormalizedHistoryFill]] | None:
+    """Find the fills that took a live-synced trade's contracts from flat to flat at its close.
+
+    The result only nominates fills. `_verified_match` still has to prove quantity, cash and time.
+    """
+    symbols = {_occ(leg.get("symbol")) for leg in parse_legs(trade.legs_json)}
+    if not symbols or "" in symbols:
+        return None
+    rows = [
+        (time, fill.raw_id, fill)
+        for symbol in symbols for fill in by_symbol.get((trade.source_account, symbol), [])
+        if (time := parse_opened_at(fill.executed_at or "")) is not None
+    ]
+    held: Counter[str] = Counter()
+    phases: dict[str, list[NormalizedHistoryFill]] = {"OPEN": [], "CLOSE": []}
+    for _, _, fill in sorted(rows, key=lambda row: row[:2]):
+        symbol = _occ(fill.symbol)
+        if not fill.quantity or normalized_label(fill.transaction_sub_type).startswith("cash settled "):
+            continue
+        if fill.open_close == SETTLEMENT:
+            held[symbol] += -fill.quantity if held[symbol] > 0 else fill.quantity
+        elif fill.open_close in phases:
+            held[symbol] += fill.quantity if fill.side == "BUY" else -fill.quantity
+            phases[fill.open_close].append(fill)
+        if any(held.values()):
+            continue
+        if history_close_time_key(fill.executed_at) == history_close_time_key(trade.closed_at):
+            break
+        phases = {"OPEN": [], "CLOSE": []}
+    else:
+        return None
+    for phase, fills in phases.items():
+        used = {fill.raw_id for fill in fills}
+        for order in {fill.order_id for fill in fills}:
+            # A roll closes one trade and opens the next in one order. Any other extra leg is unexplained.
+            if any(
+                fill.raw_id not in used and fill.open_close == phase
+                for fill in orders[trade.source_account, order]
+            ):
+                return None
+    return phases
 
 
 def match_trade_fees(
@@ -134,40 +258,73 @@ def match_trade_fees(
     *,
     claimants: list[JournalTrade] | None = None,
 ) -> dict[str, FeeMatch]:
-    """Match explicit broker order references and give each order at most one owner."""
+    """Match recorded or uniquely inferred broker orders and give each order at most one owner."""
     orders = defaultdict(list)
+    by_symbol = defaultdict(list)
     for fill in fills:
         if fill.order_id:
             orders[fill.source_account, fill.order_id].append(fill)
+        if fill.order_id or fill.open_close == SETTLEMENT:
+            by_symbol[fill.source_account, _occ(fill.symbol)].append(fill)
 
     claimants = trades if claimants is None else claimants
-    references = {trade.trade_id: _order_references(trade) for trade in claimants}
+    references = {trade.trade_id: _references(trade) for trade in claimants}
     claims = Counter(
         (trade.source_account, order)
         for trade in claimants
         if (reference := references[trade.trade_id])
         for order in (*reference[0], *reference[1])
     )
+    inferred = {
+        trade.trade_id: phases
+        for trade in claimants
+        # A backfilled trade that lost its order references has unproven provenance.
+        if not references[trade.trade_id] and "[HISTORY-BACKFILL]" not in trade.tags
+        and trade.status in {"CLOSED", "EXPIRED"} and trade.realised_pnl_source in FEE_SOURCES
+        and (phases := _inferred_fills(trade, orders, by_symbol))
+    }
+    inferred_claims = Counter(
+        fill.raw_id for phases in inferred.values() for rows in phases.values() for fill in rows
+    )
     matches = {}
     for trade in trades:
         reference = references[trade.trade_id]
+        phases = inferred.get(trade.trade_id)
         if (
-            not trade.source_account or not reference or trade.status != "CLOSED"
-            or trade.realised_pnl_source != "FILL_RECONCILED"
+            not trade.source_account or not (reference or phases) or trade.status not in {"CLOSED", "EXPIRED"}
+            or trade.realised_pnl_source not in FEE_SOURCES
             or trade.realised_pnl is None or not isfinite(trade.realised_pnl)
-            or any(claims[trade.source_account, order] != 1 for order in (*reference[0], *reference[1]))
         ):
             continue
-        opening, closing = (
-            [fill for order in ids for fill in orders[trade.source_account, order]]
-            for ids in reference
-        )
-        if any(not orders[trade.source_account, order] for order in (*reference[0], *reference[1])):
-            continue
+        if reference:
+            keys = [(trade.source_account, order) for order in (*reference[0], *reference[1])]
+            if any(claims[key] != 1 or not orders[key] for key in keys):
+                continue
+            opening, closing = (
+                [fill for order in ids for fill in orders[trade.source_account, order]] for ids in reference
+            )
+        else:
+            opening, closing = phases["OPEN"], phases["CLOSE"]
+            # An inferred match never takes an order away from a trade that recorded it.
+            if any(
+                inferred_claims[fill.raw_id] != 1 or claims[trade.source_account, fill.order_id]
+                for fill in opening + closing
+            ):
+                continue
+        settlements = []
+        if not (reference and reference[1]):
+            # A recorded closing order is the whole close. Otherwise settlement rows can complete it.
+            symbols = {_occ(leg.get("symbol")) for leg in legs_by_trade[trade.trade_id]}
+            settlements = [
+                fill for symbol in symbols for fill in by_symbol.get((trade.source_account, symbol), [])
+                if fill.open_close == SETTLEMENT
+            ]
         matches[trade.trade_id] = _verified_match(
-            trade, legs_by_trade[trade.trade_id], opening, closing, len(reference[0]) > 1,
+            trade, legs_by_trade[trade.trade_id], opening, closing, settlements,
+            phases is not None or len(reference[0]) > 1,
         )
     return matches
+
 
 def csv_fee_match(trade: JournalTrade, rows: list[dict]) -> FeeMatch:
     """Broker totals include per-row rounding. The export has no exchange fee breakdown."""
