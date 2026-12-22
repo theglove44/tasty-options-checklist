@@ -563,3 +563,46 @@ def test_fee_evidence_refresh_feeds_the_dashboard(tmp_path, monkeypatch, synced)
     payloads[0] = {**opening, "regulatory-fees": "-0.03", "net-value": "-201.13"}
     assert refresh() == 1
     assert (fact()["fee_match_status"], fact()["after_cost_pnl"]) == ("verified", -201.13)
+
+
+def test_csv_reconciled_trade_must_open_with_its_recorded_orders(trade, fills):
+    reconciled = replace(
+        trade, realised_pnl_source="CSV_RECONCILED", tags="[OTHER-TRADES] [HISTORY-BACKFILL] [CSV-RECONCILE]",
+        notes="SPY history from tastytrade CSV export (fixture); open orders 100; realised P/L = broker cash",
+    )
+    assert match(reconciled, fills).status == "verified"
+    assert match(replace(reconciled, notes=reconciled.notes.replace("100", "999")), fills) == FeeMatch()
+    assert match(replace(reconciled, notes="SPY history from tastytrade CSV export"), fills) == FeeMatch()
+
+
+def test_recorded_roll_gives_each_side_of_the_order_one_owner(trade, fills):
+    next_open = replace(
+        fills[0], raw_id=3, order_id="101", executed_at=fills[1].executed_at, symbol="SPY   260116C00600000",
+        strike=600, price=1.0, gross_value=100, commission=7.0,
+    )
+    next_close = replace(
+        next_open, raw_id=4, order_id="102", executed_at="2026-01-09T18:00:00Z", price=1.5, gross_value=150,
+        commission=0.0, open_close="CLOSE", side="SELL",
+    )
+    following = replace(
+        trade, trade_id="next", opened_at=trade.closed_at, closed_at="2026-01-09T18:00:00Z",
+        notes="SPY history backfill; open order 101; close order 102",
+        net_opening_cashflow=-100.0, net_closing_cashflow=150.0, legs_json=trade.legs_json.replace("590", "600"),
+    )
+    rows, both = [*fills, next_open, next_close], [trade, following]
+    assert match(trade, rows, both).fees["commission"] == 1.0
+    assert match(following, rows, both).fees["commission"] == 7.0
+    assert match(following, rows, [*both, replace(following, trade_id="twin")]) == FeeMatch()
+
+    legs = parse_legs(trade.legs_json) + parse_legs(following.legs_json)
+    lifecycle = replace(
+        trade, trade_id="lifecycle", closed_at=following.closed_at, realised_pnl=100.0,
+        net_opening_cashflow=-200.0, net_closing_cashflow=300.0, legs_json=json.dumps(legs),
+        tags="[OTHER-TRADES] [HISTORY-BACKFILL] [MULTI-ORDER-LIFECYCLE]",
+        notes="SPY history lifecycle; orders 100+101+102; lifecycle component close times: x",
+    )
+    result = match(lifecycle, rows)
+    assert result.status == "verified" and result.fees["commission"] == 8.0
+    assert match(replace(lifecycle, realised_pnl=99.0), rows) == FeeMatch()
+    assert match(lifecycle, rows[:-1]) == FeeMatch()
+    assert match(lifecycle, rows, [lifecycle, trade]) == FeeMatch()

@@ -15,8 +15,10 @@ from tasty.history_normalization import NORMALIZED, SETTLEMENT, normalized_label
 from tasty.other_trades.rows import history_close_time_key, parse_opened_at, zero_dte_display_symbol
 
 FEE_FIELDS = ("commission", "clearing_fees", "regulatory_fees", "proprietary_index_option_fees")
-FEE_SOURCES = {"FILL_RECONCILED", "EXPIRED", "CASH_SETTLED"}
+FEE_SOURCES = {"FILL_RECONCILED", "EXPIRED", "CASH_SETTLED", "CSV_RECONCILED"}
 SETTLED_OPENING = re.compile(r"history backfill; open order ([\w.:+-]+); close order (?:expiration|cash-settlement)-")
+CSV_OPENING = re.compile(r"history from tastytrade CSV export \([^)]*\); open orders ([\w+, ]+);")
+LIFECYCLE_ORDERS = re.compile(r"history lifecycle; orders ([\w+]+);")
 
 
 class Contract(NamedTuple):
@@ -113,6 +115,7 @@ def _verified_match(
     closing: list[NormalizedHistoryFill],
     settlements: list[NormalizedHistoryFill],
     closes_on_last_fill: bool,
+    lifecycle: bool = False,
 ) -> FeeMatch:
     contracts = _contracts(trade, legs)
     fill_rows = opening + closing + settlements
@@ -175,9 +178,10 @@ def _verified_match(
     if (
         not _opened_when(trade, min(timestamps[0]))
         or close_time != history_close_time_key(trade.closed_at)
-        or max(timestamps[0]) > min(timestamps[1])
+        or (max(timestamps[0]) > min(timestamps[1]) and not lifecycle)
         or round(sum(cashflows), 2) != round(trade.realised_pnl, 2)
-        or any(
+        # A lifecycle stores its first order's opening cashflow, not the total across its rolls.
+        or not lifecycle and any(
             stored is not None and calculated != round(stored, 2)
             for calculated, stored in zip(cashflows, (trade.net_opening_cashflow, trade.net_closing_cashflow))
         )
@@ -201,7 +205,19 @@ def _references(trade: JournalTrade) -> tuple[list[str], list[str]] | None:
     if trade.realised_pnl_source in {"EXPIRED", "CASH_SETTLED"} and "[HISTORY-BACKFILL]" in trade.tags:
         opened = SETTLED_OPENING.findall(trade.notes)
         return (opened[0].split("+"), []) if len(opened) == 1 else None
+    if "[MULTI-ORDER-LIFECYCLE]" in trade.tags:
+        orders = LIFECYCLE_ORDERS.findall(trade.notes)
+        # Every order can both close old legs and open new ones.
+        return (orders[0].split("+"), orders[0].split("+")) if len(orders) == 1 else None
     return _order_references(trade)
+
+
+def _may_infer(trade: JournalTrade) -> bool:
+    # A backfilled trade that lost its order references has unproven provenance.
+    return (
+        trade.status in {"CLOSED", "EXPIRED"} and trade.realised_pnl_source in FEE_SOURCES
+        and ("[HISTORY-BACKFILL]" not in trade.tags or len(CSV_OPENING.findall(trade.notes)) == 1)
+    )
 
 
 def _inferred_fills(
@@ -248,6 +264,9 @@ def _inferred_fills(
                 for fill in orders[trade.source_account, order]
             ):
                 return None
+    recorded = CSV_OPENING.findall(trade.notes)
+    if recorded and set(re.findall(r"\w+", recorded[0])) != {fill.order_id for fill in phases["OPEN"]}:
+        return None
     return phases
 
 
@@ -269,18 +288,17 @@ def match_trade_fees(
 
     claimants = trades if claimants is None else claimants
     references = {trade.trade_id: _references(trade) for trade in claimants}
+    # One order can close a trade and open the next, so each side of an order has its own owner.
     claims = Counter(
-        (trade.source_account, order)
+        (trade.source_account, order, phase)
         for trade in claimants
         if (reference := references[trade.trade_id])
-        for order in (*reference[0], *reference[1])
+        for phase, ids in zip(("OPEN", "CLOSE"), reference) for order in ids
     )
     inferred = {
         trade.trade_id: phases
         for trade in claimants
-        # A backfilled trade that lost its order references has unproven provenance.
-        if not references[trade.trade_id] and "[HISTORY-BACKFILL]" not in trade.tags
-        and trade.status in {"CLOSED", "EXPIRED"} and trade.realised_pnl_source in FEE_SOURCES
+        if not references[trade.trade_id] and _may_infer(trade)
         and (phases := _inferred_fills(trade, orders, by_symbol))
     }
     inferred_claims = Counter(
@@ -297,17 +315,24 @@ def match_trade_fees(
         ):
             continue
         if reference:
-            keys = [(trade.source_account, order) for order in (*reference[0], *reference[1])]
-            if any(claims[key] != 1 or not orders[key] for key in keys):
+            if any(
+                claims[trade.source_account, order, phase] != 1 or not orders[trade.source_account, order]
+                for phase, ids in zip(("OPEN", "CLOSE"), reference) for order in ids
+            ):
                 continue
             opening, closing = (
-                [fill for order in ids for fill in orders[trade.source_account, order]] for ids in reference
+                [
+                    fill for order in ids for fill in orders[trade.source_account, order]
+                    # Keep unrecognised rows so that they fail verification.
+                    if fill.open_close == phase or fill.open_close not in {"OPEN", "CLOSE"}
+                ]
+                for phase, ids in zip(("OPEN", "CLOSE"), reference)
             )
         else:
             opening, closing = phases["OPEN"], phases["CLOSE"]
             # An inferred match never takes an order away from a trade that recorded it.
             if any(
-                inferred_claims[fill.raw_id] != 1 or claims[trade.source_account, fill.order_id]
+                inferred_claims[fill.raw_id] != 1 or claims[trade.source_account, fill.order_id, fill.open_close]
                 for fill in opening + closing
             ):
                 continue
@@ -322,6 +347,7 @@ def match_trade_fees(
         matches[trade.trade_id] = _verified_match(
             trade, legs_by_trade[trade.trade_id], opening, closing, settlements,
             phases is not None or len(reference[0]) > 1,
+            lifecycle="[MULTI-ORDER-LIFECYCLE]" in trade.tags,
         )
     return matches
 
