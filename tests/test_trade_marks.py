@@ -116,7 +116,7 @@ def test_capture_requires_good_quotes_and_matching_open_journal(journal):
 
 
 @pytest.mark.asyncio
-async def test_alert_stream_records_mark_from_its_quote_cache(journal, monkeypatch):
+async def test_alert_stream_records_mark_from_its_quote_cache(journal):
     import asyncio
     from tasty import stream_alerts
 
@@ -127,18 +127,17 @@ async def test_alert_stream_records_mark_from_its_quote_cache(journal, monkeypat
     await cache.update("TEST", bid=100, ask=102, last=None)
     shutdown = asyncio.Event()
 
-    def send(*args, **kwargs):
-        if db.list_trade_marks(trade.trade_id, path):
-            shutdown.set()
-        return []
+    async def stop_after_first_mark():
+        while not db.list_trade_marks(trade.trade_id, path):
+            await asyncio.sleep(0.01)
+        shutdown.set()
 
-    monkeypatch.setattr(stream_alerts, "send_trade_alerts", send)
-    await asyncio.wait_for(
-        stream_alerts._evaluation_loop(
-            [strategy], cache, shutdown, 0.01, SimpleNamespace(), None,
+    await asyncio.wait_for(asyncio.gather(
+        stream_alerts._capture_loop(
+            [strategy], cache, shutdown, 0.01,
             market_hours_only=False, source_account="fixture",
         ),
-        timeout=3,
-    )
+        stop_after_first_mark(),
+    ), timeout=3)
     mark, = db.list_trade_marks(trade.trade_id, path)
     assert (mark.source, mark.underlying_price, mark.unrealised_pnl) == ("alert-stream", 101, 25)
