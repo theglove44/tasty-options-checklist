@@ -36,7 +36,7 @@ These live in the shared `theglove44/my-ai-files-SOT` repo (`~/.agents`), or in 
    - It calls `/codex:review`, which isn't installed in every session.
 4. **Minor `CLAUDE.md` gaps** (F12, F13):
    - It says "Python 3.11", but `pyproject.toml` allows 3.11 up to below 3.15, and hivemind's `.venv` runs 3.14.
-   - The supporting-package list omits `tasty/stream_alerts.py`, `telegram_alerts.py`, `vix.py`, `other_trades/` and `journal/csv_evidence.py`.
+   - The supporting-package list omits `tasty/stream_alerts.py`, `vix.py`, `other_trades/` and `journal/csv_evidence.py`.
 5. **Scanner skill**: still says tests "usually live in `tests/test_risk.py`".
 
 ## Re-run when

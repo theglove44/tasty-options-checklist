@@ -1,38 +1,18 @@
-"""Tests for the streaming alert monitor (tasty/stream_alerts.py).
+"""Tests for the live trade mark stream (tasty/stream_alerts.py).
 
-These tests mock the DXLink streamer layer and focus on:
-- Quote cache updates
-- P/L evaluation per strategy
-- Alert threshold cross detection
-- Deduplication (alerts not re-fired within cooldown)
-- Re-fire after cooldown expiry
+These tests mock the DXLink streamer layer.
 """
 
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tasty.stream_alerts import (
-    QuoteCache,
-    _gate_rows_by_consecutive_ticks,
-    _pnl_pct,
-    evaluate_strategies,
-    fetch_open_strategies,
-)
-from tasty.telegram_alerts import (
-    NEW_POSITION_ALERT,
-    TelegramConfig,
-    _load_state,
-    evaluate_alerts,
-    send_trade_alerts,
-)
+from tasty.stream_alerts import QuoteCache, fetch_open_strategies
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -109,12 +89,6 @@ def _model_from_dict(d: dict):
     return TypeAdapter(OpenStrategy).validate_python(d)
 
 
-def _quote_point(symbol: str, bid: float | None, ask: float | None):
-    from tasty_checklist import QuotePoint
-
-    return QuotePoint(symbol=symbol, bid=bid, ask=ask, last=None)
-
-
 # ── QuoteCache tests ─────────────────────────────────────────────────────────
 
 
@@ -138,429 +112,6 @@ async def test_quote_cache_get():
     qp = await cache.get("SPX")
     assert qp is not None
     assert qp.mid == 100.0
-
-
-def _make_butterfly_strategy(
-    underlying: str = "RUTW",
-    expiration: date = date(2025, 1, 17),
-) -> dict:
-    """Long call butterfly: +1 lower, -2 middle, +1 upper.  Net debit 200."""
-    return {
-        "strategy": "unknown-complex",
-        "underlying": underlying,
-        "expiration": expiration,
-        "quantity": 1,
-        "legs": [
-            _make_leg(
-                symbol="RUTW  250117C2945",
-                streamer_symbol=".RUTW250117C2945",
-                option_type="call",
-                strike=2945.0,
-                avg_open=16.10,
-                quantity=1,
-                underlying=underlying,
-            ),
-            _make_leg(
-                symbol="RUTW  250117C2950",
-                streamer_symbol=".RUTW250117C2950",
-                option_type="call",
-                strike=2950.0,
-                avg_open=10.235,
-                quantity=-2,
-                underlying=underlying,
-            ),
-            _make_leg(
-                symbol="RUTW  250117C2955",
-                streamer_symbol=".RUTW250117C2955",
-                option_type="call",
-                strike=2955.0,
-                avg_open=6.37,
-                quantity=1,
-                underlying=underlying,
-            ),
-        ],
-        "max_loss": None,
-        "max_profit": None,
-        "net_credit": -200.0,
-        "opening_side": "DEBIT",
-        "note": "REVIEW REQUIRED",
-    }
-
-
-# ── _pnl_pct tests ───────────────────────────────────────────────────────────
-
-
-def test_pnl_pct_with_entry_credit():
-    strategy = _model_from_dict(_make_strategy(legs=[]))
-    strategy.net_credit = 200.0
-    pct = _pnl_pct(100.0, strategy)
-    assert pct == 0.5  # 100 / 200
-
-
-def test_pnl_pct_none_pnl():
-    strategy = _model_from_dict(_make_strategy(legs=[]))
-    strategy.net_credit = 200.0
-    assert _pnl_pct(None, strategy) is None
-
-
-def test_pnl_pct_debit_strategy():
-    """Debit / butterfly strategies use entry debit as the P/L base."""
-    strategy = _model_from_dict(_make_butterfly_strategy())
-    assert strategy.net_credit == -200.0
-    # Lost the full debit.
-    assert _pnl_pct(-200.0, strategy) == -1.0
-    # Lost half the debit.
-    assert _pnl_pct(-100.0, strategy) == -0.5
-    # Up 50% of debit.
-    assert _pnl_pct(100.0, strategy) == 0.5
-
-
-def test_pnl_pct_net_credit_fallback():
-    """If the classifier has no entry credit/debit, fall back to net_credit."""
-    strategy = _model_from_dict(_make_strategy(legs=[]))
-    strategy.net_credit = 100.0
-    assert _pnl_pct(50.0, strategy) == 0.5
-
-
-# ── evaluate_strategies tests ────────────────────────────────────────────────
-# The test strategy is a put-credit-spread:
-#   short put at 6000, sold at 2.50 (qty=-1)
-#   long  put at 5900, bought at 0.50 (qty=+1)
-#   net_credit = 200.0  (2.00 * 100)
-#   evaluate_strategies now uses NATURAL close prices:
-#     short leg P/L uses ask, long leg P/L uses bid.
-
-
-def test_evaluate_strategies_no_alerts():
-    """P/L within normal range produces HOLD status.
-
-    Short put natural uses ask=1.55 -> (1.55 - 2.50) * -1 * 100 = +95.00
-    Long put natural uses bid=0.01  -> (0.01 - 0.50) *  1 * 100 = -49.00
-    Total PnL = +46.00 / $200 entry = 0.23 -> HOLD
-    """
-    strategy = _model_from_dict(_make_strategy())
-    quotes = {
-        ".SPXW2517P6000": _quote_point("SPX", 1.50, 1.55),
-        ".SPXW2517P5900": _quote_point("SPX", 0.01, 0.02),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["symbol"] == "SPX"
-    assert row["strategy"] == "put-credit-spread"
-    assert row["status"] == "HOLD"
-    assert row["action"] == "Hold - no action"
-
-
-def test_evaluate_strategies_loss_threshold():
-    """P/L <= -1.0 triggers MAX LOSS.
-
-    Short put natural uses ask=5.10 -> (5.10 - 2.50) * -1 * 100 = -260.00
-    Long put natural uses bid=0.01  -> (0.01 - 0.50) *  1 * 100 = -49.00
-    Total PnL = -309.00 / $200 = -1.545 -> MAX LOSS
-    """
-    strategy = _model_from_dict(_make_strategy())
-    strategy.net_credit = 200.0
-    quotes = {
-        ".SPXW2517P6000": _quote_point("SPX", 5.0, 5.10),
-        ".SPXW2517P5900": _quote_point("SPX", 0.01, 0.02),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    assert rows[0]["status"] == "MAX LOSS"
-    assert rows[0]["action"] == "Review loss / close"
-
-
-def test_evaluate_strategies_profit_threshold():
-    """P/L >= 0.5 triggers PROFIT TARGET.
-
-    Short put natural uses ask=0.10 -> (0.10 - 2.50) * -1 * 100 = +240.00
-    Long put natural uses bid=0.00  -> (0.00 - 0.50) *  1 * 100 = -50.00
-    Total PnL = +190.00 / $200 = 0.95 -> PROFIT TARGET
-    """
-    strategy = _model_from_dict(_make_strategy())
-    strategy.net_credit = 200.0
-    quotes = {
-        ".SPXW2517P6000": _quote_point("SPX", 0.05, 0.10),
-        ".SPXW2517P5900": _quote_point("SPX", 0.00, 0.01),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    assert rows[0]["status"] == "PROFIT TARGET"
-    assert rows[0]["action"] == "Close near target"
-
-
-def test_evaluate_strategies_debit_butterfly_max_loss():
-    """A debit butterfly that loses its full entry debit triggers MAX LOSS.
-
-    Butterfly: +1 2945C / -2 2950C / +1 2955C, net debit 200.
-    If all legs mark at their average open prices except the body goes ITM,
-    we can simulate the spread value collapsing to its max loss.
-    """
-    strategy = _model_from_dict(_make_butterfly_strategy())
-    quotes = {
-        ".RUTW250117C2945": _quote_point("RUTW", 16.10, 16.10),  # long body unchanged
-        ".RUTW250117C2950": _quote_point("RUTW", 10.235, 10.235),  # short body unchanged
-        ".RUTW250117C2955": _quote_point("RUTW", 6.37, 6.37),  # long wing unchanged
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["pnl"] == 0.0
-    assert row["pnl_pct"] == 0.0
-    assert row["max_risk"] == 200.0
-    assert row["status"] == "HOLD"
-
-
-def test_evaluate_strategies_debit_butterfly_loss_threshold():
-    """Mark the butterfly at full loss: current value = 2x debit, pnl = -200."""
-    strategy = _model_from_dict(_make_butterfly_strategy())
-    # Make the spread worth 400 debit (2x entry) -> pnl = -200.
-    # Bump the long wing and short body by enough to double current value.
-    # Net debit at open was 200.  Current value = sum(mark * qty * 100).
-    # At open marks it was 16.10*1 + (-10.235*2) + 6.37*1 = 1.20 per spread? Wait.
-    # Easier: just construct quotes that produce pnl = -200.
-    # pnl = sum((mark - avg_open) * qty * 100) = -200.
-    # If all marks = avg_open, pnl = 0.  To get -200, shift the body by 2.00.
-    # (mark_body - 10.235) * -2 * 100 = -200  => mark_body - 10.235 = 1.0 => mark_body = 11.235.
-    quotes = {
-        ".RUTW250117C2945": _quote_point("RUTW", 16.10, 16.10),
-        ".RUTW250117C2950": _quote_point("RUTW", 11.235, 11.235),
-        ".RUTW250117C2955": _quote_point("RUTW", 6.37, 6.37),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["pnl"] == -200.0
-    assert row["pnl_pct"] == -1.0
-    assert row["status"] == "MAX LOSS"
-
-
-def test_evaluate_strategies_debit_butterfly_profit_threshold():
-    """Capture 50% of the debit -> pnl = 100."""
-    strategy = _model_from_dict(_make_butterfly_strategy())
-    # (mark_body - 10.235) * -2 * 100 = +100 => mark_body - 10.235 = -0.5 => mark_body = 9.735.
-    quotes = {
-        ".RUTW250117C2945": _quote_point("RUTW", 16.10, 16.10),
-        ".RUTW250117C2950": _quote_point("RUTW", 9.735, 9.735),
-        ".RUTW250117C2955": _quote_point("RUTW", 6.37, 6.37),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["pnl"] == 100.0
-    assert row["pnl_pct"] == 0.5
-    assert row["status"] == "PROFIT TARGET"
-
-
-# ── edge cases ───────────────────────────────────────────────────────────────
-
-
-def test_evaluate_strategies_empty():
-    assert evaluate_strategies([], {}) == []
-
-
-def test_evaluate_strategies_no_quotes():
-    """Missing quotes for all legs should not crash."""
-    strategy = _model_from_dict(_make_strategy())
-    rows = evaluate_strategies([strategy], {})
-    assert len(rows) == 1
-    assert rows[0]["pnl"] is None
-    assert rows[0]["status"] == "HOLD"
-
-
-def test_evaluate_strategies_mixed_quotes():
-    """Partial quotes — one leg missing — should still produce None PnL."""
-    strategy = _model_from_dict(_make_strategy())
-    quotes = {
-        ".SPXW2517P6000": _quote_point("SPX", 1.50, 1.55),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    assert rows[0]["pnl"] is None  # missing long put quote
-
-
-def test_evaluate_strategies_uses_natural_not_mid():
-    """Natural close P/L is conservative vs mid; a mid-based +50% spike can be
-    only +25% when measured with bid/ask.
-
-    short 6000P avg=2.50, long 5900P avg=0.50, entry credit=200.
-    quotes: short bid=0.90 ask=1.50, long bid=0.00 ask=0.20.
-    Mid short=1.20 -> +130; mid long=0.10 -> -40; mid PnL=90 / 200 = 0.45.
-    Natural short ask=1.50 -> +100; natural long bid=0.00 -> -50; natural PnL=50 / 200 = 0.25.
-    """
-    strategy = _model_from_dict(_make_strategy())
-    strategy.net_credit = 200.0
-    quotes = {
-        ".SPXW2517P6000": _quote_point("SPX", 0.90, 1.50),
-        ".SPXW2517P5900": _quote_point("SPX", 0.00, 0.20),
-    }
-    rows = evaluate_strategies([strategy], quotes)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["pnl"] == 50.0
-    assert row["pnl_pct"] == 0.25
-    assert row["status"] == "HOLD"
-
-
-# ── consecutive-tick gating tests ─────────────────────────────────────────────
-
-
-def _row(symbol: str = "SPX", pnl_pct: float | None = 0.5, created_at: str | None = None) -> dict[str, Any]:
-    return {
-        "symbol": symbol,
-        "strategy": "put-credit-spread",
-        "expiration": "2025-01-17",
-        "pnl": 100.0 if pnl_pct is not None else None,
-        "pnl_pct": pnl_pct,
-        "entry_credit": 200.0,
-        "current_mark": 100.0,
-        "max_risk": 5000.0,
-        "status": "PROFIT TARGET",
-        "action": "Close near target",
-        "quantity": 1,
-        "created_at": created_at,
-    }
-
-
-def test_gate_rows_by_consecutive_ticks_single_tick_suppresses():
-    """A single +50% tick does not fire because it hasn't held for 3 ticks."""
-    rows = [_row(pnl_pct=0.5)]
-    candidates = evaluate_alerts(rows)
-    counts: dict[tuple[str, str], int] = {}
-    gated, counts = _gate_rows_by_consecutive_ticks(rows, candidates, counts, required_consecutive_ticks=3)
-    assert len(gated) == 1
-    assert gated[0]["pnl_pct"] is None
-    assert gated[0]["pnl"] is None
-    key = "SPX::PUT-CREDIT-SPREAD::2025-01-17"
-    assert counts[(key, "PROFIT +50%")] == 1
-
-
-def test_gate_rows_by_consecutive_ticks_reaches_threshold():
-    """After 3 consecutive +50% ticks the row is ripe and passes through."""
-    rows = [_row(pnl_pct=0.5)]
-    candidates = evaluate_alerts(rows)
-    counts: dict[tuple[str, str], int] = {}
-    for _ in range(3):
-        gated, counts = _gate_rows_by_consecutive_ticks(rows, candidates, counts, required_consecutive_ticks=3)
-    assert gated[0]["pnl_pct"] == 0.5
-    assert gated[0]["pnl"] == 100.0
-
-
-def test_gate_rows_by_consecutive_ticks_resets_on_drop():
-    """If the tier drops before reaching the threshold, the count resets."""
-    ripe_rows = [_row(pnl_pct=0.5)]
-    low_rows = [_row(pnl_pct=0.05)]
-    counts: dict[tuple[str, str], int] = {}
-
-    # Two ticks at +50%.
-    for _ in range(2):
-        candidates = evaluate_alerts(ripe_rows)
-        _, counts = _gate_rows_by_consecutive_ticks(ripe_rows, candidates, counts, required_consecutive_ticks=3)
-
-    # Third tick drops below all profit tiers.
-    candidates = evaluate_alerts(low_rows)
-    gated, counts = _gate_rows_by_consecutive_ticks(low_rows, candidates, counts, required_consecutive_ticks=3)
-
-    assert gated[0]["pnl_pct"] is None
-    key = "SPX::PUT-CREDIT-SPREAD::2025-01-17"
-    assert (key, "PROFIT +50%") not in counts
-    assert (key, "PROFIT +10%") not in counts
-
-
-def test_gate_rows_by_consecutive_ticks_new_position_unaffected():
-    """New-position alerts are never gated, even when profit tiers are."""
-    created = datetime.now(timezone.utc).isoformat()
-    rows = [_row(pnl_pct=0.05, created_at=created)]
-    candidates = evaluate_alerts(rows)
-    counts: dict[tuple[str, str], int] = {}
-    gated, counts = _gate_rows_by_consecutive_ticks(rows, candidates, counts, required_consecutive_ticks=3)
-    # New position alert row should still have its profit data suppressed (the
-    # new-position alert itself flows through send_trade_alerts).
-    assert gated[0]["pnl_pct"] is None
-    key = "SPX::PUT-CREDIT-SPREAD::2025-01-17"
-    assert NEW_POSITION_ALERT in {t for _, t in candidates}
-
-
-# ── end-to-end dedup via send_trade_alerts ────────────────────────────────────
-
-
-def test_send_trade_alerts_dedup_stream(tmp_path, monkeypatch):
-    """Same threshold cross is not re-sent within cooldown."""
-    state_path = tmp_path / "stream-state.json"
-    config = TelegramConfig(bot_token="fake", chat_id="123", cooldown_hours=4.0)
-    calls: list[str] = []
-
-    def fake_send(cfg, message):
-        calls.append(message)
-        return {"ok": True}
-
-    monkeypatch.setattr("tasty.telegram_alerts.send_telegram_message", fake_send)
-
-    rows = [
-        {
-            "symbol": "SPX",
-            "strategy": "put-credit-spread",
-            "expiration": "2025-01-17",
-            "pnl": -200.0,
-            "pnl_pct": -1.0,
-            "status": "MAX LOSS",
-            "action": "Review loss / close",
-            "quantity": 1,
-            "strikes": "6000/5900",
-            "entry_credit": 200.0,
-            "max_risk": 5000.0,
-            "legs": [],
-        }
-    ]
-
-    # First call: should send alert.
-    sent = send_trade_alerts(rows, config=config, state_path=state_path)
-    assert len(sent) == 1
-    assert len(calls) == 1
-
-    # Second call within cooldown: should NOT re-send.
-    sent = send_trade_alerts(rows, config=config, state_path=state_path)
-    assert len(sent) == 0
-    assert len(calls) == 1
-
-
-def test_send_trade_alerts_refire_after_cooldown(tmp_path, monkeypatch):
-    """After cooldown expires, the same threshold cross fires again."""
-    state_path = tmp_path / "stream-state-refire.json"
-    config = TelegramConfig(bot_token="fake", chat_id="123", cooldown_hours=0.0)
-    calls: list[str] = []
-
-    def fake_send(cfg, message):
-        calls.append(message)
-        return {"ok": True}
-
-    monkeypatch.setattr("tasty.telegram_alerts.send_telegram_message", fake_send)
-
-    rows = [
-        {
-            "symbol": "SPX",
-            "strategy": "put-credit-spread",
-            "expiration": "2025-01-17",
-            "pnl": -200.0,
-            "pnl_pct": -1.0,
-            "status": "MAX LOSS",
-            "action": "Review loss / close",
-            "quantity": 1,
-            "strikes": "6000/5900",
-            "entry_credit": 200.0,
-            "max_risk": 5000.0,
-            "legs": [],
-        }
-    ]
-
-    sent = send_trade_alerts(rows, config=config, state_path=state_path)
-    assert len(sent) == 1
-
-    # Second call with 0 cooldown: should fire again.
-    sent = send_trade_alerts(rows, config=config, state_path=state_path)
-    assert len(sent) == 1
-    assert len(calls) == 2
 
 
 # ── fetch_open_strategies (mocked) ────────────────────────────────────────────
@@ -591,12 +142,10 @@ async def test_run_stream_alert_monitor_stops_cleanly():
 
     with (
         patch("tasty.stream_alerts.Settings.from_env") as mock_settings,
-        patch("tasty.stream_alerts.TelegramConfig.from_env") as mock_telegram,
         patch("tasty.stream_alerts.make_session") as mock_make_session,
         patch("tasty.stream_alerts._stream_alerts", new_callable=AsyncMock) as mock_stream,
     ):
         mock_settings.return_value = MagicMock()
-        mock_telegram.return_value = MagicMock()
         mock_make_session.return_value = MagicMock()
 
         await run_stream_alert_monitor(account=None, debug=False)
@@ -896,7 +445,7 @@ async def test_stream_alerts_reconnects_on_position_change_without_error(caplog)
 
     first, second = _spread(6000, 5900), _spread(5800, 5700)
     fetch_calls = 0
-    evaluated: list[int] = []
+    captured: list[int] = []
 
     async def fake_fetch(*_args):
         nonlocal fetch_calls
@@ -907,9 +456,9 @@ async def test_stream_alerts_reconnects_on_position_change_without_error(caplog)
     async def fake_consume(_streamer, _cache, shutdown):
         await shutdown.wait()
 
-    async def fake_evaluate(strategies, _cache, shutdown, *_args, **_kwargs):
-        evaluated.append(len(strategies))
-        if len(evaluated) == 2:
+    async def fake_capture(strategies, _cache, shutdown, *_args, **_kwargs):
+        captured.append(len(strategies))
+        if len(captured) == 2:
             shutdown.set()
             return
         await shutdown.wait()
@@ -925,18 +474,18 @@ async def test_stream_alerts_reconnects_on_position_change_without_error(caplog)
         patch("tasty.stream_alerts.fetch_open_strategies", fake_fetch),
         patch("tasty.stream_alerts.DXLinkStreamer", return_value=streamer_cm),
         patch("tasty.stream_alerts._consume_quotes", fake_consume),
-        patch("tasty.stream_alerts._evaluation_loop", fake_evaluate),
+        patch("tasty.stream_alerts._capture_loop", fake_capture),
         caplog.at_level("INFO", logger="stream_alerts"),
     ):
         await asyncio.wait_for(
             _stream_alerts(
-                MagicMock(), None, 0.01, MagicMock(),
+                MagicMock(), None, 0.01,
                 market_hours_only=False, strategy_refresh_interval=0.01,
             ),
             timeout=5,
         )
 
-    assert evaluated == [1, 2]
+    assert captured == [1, 2]
     assert "Reconnecting to pick up position changes." in caplog.text
     assert "Streamer error" not in caplog.text
     assert "reconnecting in" not in caplog.text

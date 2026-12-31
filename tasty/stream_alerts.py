@@ -1,28 +1,23 @@
-"""Real-time streaming alert monitor for open-trade P/L thresholds and new positions.
+"""Record live marks for open trades during market hours.
 
-Uses the tastytrade DXLink WebSocket streamer to receive live quote ticks
-for all open option positions, recomputes P/L per strategy on each tick,
-and fires Telegram alerts via `send_trade_alerts()` when P/L breaches the
-configured thresholds (default: -1.0 MAX LOSS, +0.10/+0.25/+0.40 profit tiers)
-or when a position is opened during the current US equity options session.
+Uses the tastytrade DXLink WebSocket streamer to receive live quote ticks for
+all open option positions and saves a mark per open journal trade about once a
+minute. It sends no alerts; the module, command and mark source keep their
+``alert-stream`` names so the service and existing marks stay valid.
 
-Deduplication is handled by the existing cooldown/state logic in
-`tasty/telegram_alerts.py`.  The streamer runs as a long-lived background
-process with exponential-backoff reconnection and graceful shutdown on
-SIGINT/SIGTERM.
+Runs as a long-lived background process with exponential-backoff reconnection
+and graceful shutdown on SIGINT/SIGTERM.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import signal
 import sys
 import time
 from contextlib import suppress
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -41,7 +36,6 @@ from tasty_checklist import (
     PositionLeg,
     QuotePoint,
     Settings,
-    closing_mark_value,
     get_account,
     group_open_strategies,
     is_option_position,
@@ -49,31 +43,13 @@ from tasty_checklist import (
     position_to_leg,
     record_open_trade_marks,
     resolve_position_streamers,
-    strategy_entry_credit,
-    strategy_entry_debit,
-    strategy_live_pnl_natural,
-    strategy_pnl_pct_natural,
     unwrap_sdk,
 )
-from tasty.telegram_alerts import (
-    NEW_POSITION_ALERT,
-    TelegramConfig,
-    TelegramConfigError,
-    _alert_key,
-    evaluate_alerts,
-    send_trade_alerts,
-)
-
 
 logger = logging.getLogger("stream_alerts")
 
-# Default evaluation interval in seconds between P/L threshold checks.
+# Default interval in seconds between market-hours and mark-capture checks.
 DEFAULT_EVAL_INTERVAL_SECONDS = 2.0
-
-# Number of consecutive evaluation ticks a profit/loss threshold must be
-# breached before a Telegram alert is sent.  Prevents a single transient
-# quote blip (e.g. a wide-spread mid tick) from waking you up.
-DEFAULT_CONSECUTIVE_TICKS = 3
 
 # Reconnection back-off range (seconds).
 RECONNECT_BASE_DELAY = 1.0
@@ -81,8 +57,7 @@ RECONNECT_MAX_DELAY = 60.0
 
 # Interval (seconds) between strategy re-fetches.  If open positions change
 # (newly opened or fully closed), the streamer reconnects to pick up the
-# updated set.  Prevents stale alerts on positions already closed at the
-# broker.
+# updated set.
 DEFAULT_STRATEGY_REFRESH_INTERVAL = 60.0
 
 # Default US equity options market hours (Eastern Time).
@@ -128,7 +103,7 @@ def is_market_open(
     then checks the configurable open/close window in the target timezone.
     Returns ``True`` during RTH, ``False`` on weekends, holidays, and outside
     the open/close window.  Falls back to ``True`` if the calendar cannot be
-    loaded (no false positives for critical alerting).
+    loaded, so marks are not missed.
     """
     tz = ZoneInfo(tz_name)
     if now is None:
@@ -329,106 +304,7 @@ class QuoteCache:
             return self._quotes.get(symbol)
 
 
-# ── alert evaluation ─────────────────────────────────────────────────────────
-
-
-def _pnl_pct(pnl: float | None, strategy: OpenStrategy) -> float | None:
-    """Compute P/L percentage relative to the strategy's entry credit or debit.
-
-    Handles defined-risk credit spreads, debit spreads, long options, and
-    complex multi-leg strategies (e.g. butterflies) that the main classifier
-    marks as ``unknown-complex``.
-    """
-    if pnl is None:
-        return None
-
-    # 1) Known credit-spread entry credit.
-    credit = strategy_entry_credit(strategy)
-    if credit is not None and credit > 0:
-        return round(pnl / credit, 4)
-
-    # 2) Known debit-spread / butterfly entry debit.
-    debit = strategy_entry_debit(strategy)
-    if debit is not None and debit > 0:
-        return round(pnl / debit, 4)
-
-    # 3) Fallback to the strategy's stored net credit (positive = credit,
-    #    negative = debit; use absolute value for the denominator).
-    net_credit = getattr(strategy, "net_credit", None)
-    if isinstance(net_credit, (int, float)) and net_credit != 0:
-        return round(pnl / abs(net_credit), 4)
-
-    return None
-
-
-def _max_risk(strategy: OpenStrategy) -> float | None:
-    """Best-effort max risk for alert context.
-
-    For credit spreads ``strategy.max_loss`` is populated by the classifier.
-    For debit spreads / butterflies the max risk is the entry debit.
-    """
-    if strategy.max_loss is not None:
-        return strategy.max_loss
-    debit = strategy_entry_debit(strategy)
-    if debit is not None and debit > 0:
-        return debit
-    net_credit = getattr(strategy, "net_credit", None)
-    if isinstance(net_credit, (int, float)) and net_credit < 0:
-        return abs(net_credit)
-    return None
-
-
-def evaluate_strategies(
-    strategies: list[OpenStrategy],
-    quotes: dict[str, QuotePoint],
-) -> list[dict[str, Any]]:
-    """Build monitor-row-like dicts for alert evaluation.
-
-    Returns a list of dicts suitable for ``send_trade_alerts()``.
-    """
-    rows: list[dict[str, Any]] = []
-    for strategy in strategies:
-        pnl = strategy_live_pnl_natural(strategy, quotes)
-        pnl_pct_val = strategy_pnl_pct_natural(strategy, quotes)
-        # Determine a coarse status/action just for alert context.
-        if pnl is not None and pnl_pct_val is not None and pnl_pct_val <= -1.0:
-            status, action = "MAX LOSS", "Review loss / close"
-        elif pnl is not None and pnl_pct_val is not None and pnl_pct_val >= 0.5:
-            status, action = "PROFIT TARGET", "Close near target"
-        else:
-            status, action = "HOLD", "Hold - no action"
-
-        legs_data = [
-            {
-                "symbol": leg.symbol,
-                "streamer_symbol": leg.streamer_symbol,
-                "strike": leg.strike,
-                "quantity": leg.quantity,
-                "option_type": leg.option_type,
-            }
-            for leg in strategy.legs
-        ]
-        current_mark = closing_mark_value(strategy, quotes)
-        created_at = strategy.created_at
-        rows.append(
-            {
-                "symbol": strategy.underlying.upper(),
-                "strategy": strategy.strategy,
-                "expiration": strategy.expiration.isoformat(),
-                "dte": (strategy.expiration - date.today()).days,
-                "quantity": strategy.quantity,
-                "entry_credit": strategy_entry_credit(strategy),
-                "current_mark": current_mark,
-                "pnl": pnl,
-                "pnl_pct": pnl_pct_val,
-                "max_risk": _max_risk(strategy),
-                "status": status,
-                "action": action,
-                "legs": legs_data,
-                "created_at": created_at.isoformat() if created_at is not None else None,
-            }
-        )
-    return rows
+# ── strategy identity ────────────────────────────────────────────────────────
 
 
 def _strategy_key(strategy: OpenStrategy) -> str:
@@ -526,83 +402,22 @@ def _to_float(val: Any) -> float | None:
     return float(val)
 
 
-def _gate_rows_by_consecutive_ticks(
-    rows: list[dict[str, Any]],
-    candidates: list[tuple[dict[str, Any], str]],
-    consecutive_counts: dict[tuple[str, str], int],
-    required_consecutive_ticks: int,
-) -> tuple[list[dict[str, Any]], dict[tuple[str, str], int]]:
-    """Return rows gated by consecutive-threshold ripeness and updated counts.
-
-    A profit/loss alert is only allowed to fire once its tier has been
-    triggered for ``required_consecutive_ticks`` evaluation cycles in a row.
-    New-position alerts are not gated.
-    """
-    updated_counts = dict(consecutive_counts)
-    triggered: set[tuple[str, str]] = set()
-    for row, alert_type in candidates:
-        if alert_type == NEW_POSITION_ALERT:
-            continue
-        key = _alert_key(row)
-        triggered.add((key, alert_type))
-        updated_counts[(key, alert_type)] = updated_counts.get((key, alert_type), 0) + 1
-
-    # Reset counts for alerts that are no longer triggered.
-    for stale_key in list(updated_counts):
-        if stale_key not in triggered:
-            del updated_counts[stale_key]
-
-    # A row is "ripe" only if its highest currently triggered tier has been
-    # triggered for the required number of consecutive ticks.
-    ripe_keys: set[str] = set()
-    for row, alert_type in candidates:
-        if alert_type == NEW_POSITION_ALERT:
-            continue
-        key = _alert_key(row)
-        if updated_counts.get((key, alert_type), 0) >= required_consecutive_ticks:
-            ripe_keys.add(key)
-
-    gated_rows: list[dict[str, Any]] = []
-    for row in rows:
-        key = _alert_key(row)
-        if key in ripe_keys:
-            gated_rows.append(row)
-        else:
-            gated = dict(row)
-            gated["pnl"] = None
-            gated["pnl_pct"] = None
-            gated_rows.append(gated)
-
-    return gated_rows, updated_counts
-
-
-async def _evaluation_loop(
+async def _capture_loop(
     strategies: list[OpenStrategy],
     cache: QuoteCache,
     shutdown: asyncio.Event,
     eval_interval: float,
-    telegram_config: TelegramConfig,
-    state_path: str | None,
     market_hours_only: bool = True,
     calendar_name: str = DEFAULT_MARKET_CALENDAR,
     open_time_str: str = DEFAULT_MARKET_OPEN,
     close_time_str: str = DEFAULT_MARKET_CLOSE,
     tz_name: str = DEFAULT_MARKET_TZ,
-    required_consecutive_ticks: int = DEFAULT_CONSECUTIVE_TICKS,
     source_account: str | None = None,
 ) -> None:
-    """Periodically evaluate strategies against latest quotes and fire alerts.
-
-    Profit/loss alerts are gated by ``required_consecutive_ticks``: a row must
-    breach its highest currently triggered tier for that many evaluation ticks
-    in a row before any profit/loss message is sent.  This prevents a single
-    transient quote blip (e.g. a wide mid) from firing alerts.  New-position
-    alerts are not gated.
-    """
+    """Save a mark for each open trade about once a minute until market close."""
     last_eval = 0.0
     last_capture = -float("inf")
     capture_task: asyncio.Task | None = None
-    consecutive_counts: dict[tuple[str, str], int] = {}
 
     while not shutdown.is_set():
         now_wall = time.monotonic()
@@ -640,63 +455,19 @@ async def _evaluation_loop(
                 "alert-stream", datetime.now(timezone.utc),
             ))
 
-        rows = evaluate_strategies(strategies, quotes)
-        candidates = evaluate_alerts(rows)
-        gated_rows, consecutive_counts = _gate_rows_by_consecutive_ticks(
-            rows,
-            candidates,
-            consecutive_counts,
-            required_consecutive_ticks,
-        )
-
-        state_path_obj = Path(os.getenv("TELEGRAM_ALERT_STATE_PATH", ".telegram-alert-state.json"))
-        if not state_path_obj.is_absolute():
-            state_path_obj = Path.cwd() / state_path_obj
-        try:
-            sent = send_trade_alerts(
-                gated_rows,
-                config=telegram_config,
-                state_path=state_path_obj,
-            )
-        except TelegramConfigError as exc:
-            logger.error("Telegram config error: %s", exc)
-            continue
-        except Exception as exc:
-            logger.exception("Telegram alert send failed: %s", exc)
-            continue
-
-        if sent:
-            logger.info(
-                "Sent %d alert(s): %s",
-                len(sent),
-                [f"{a[1]}: {a[0].get('symbol')}" for a in sent],
-            )
-        elif rows and any(r.get("pnl_pct") is not None for r in rows):
-            worst = min(
-                (r for r in rows if r.get("pnl_pct") is not None),
-                key=lambda r: float(r["pnl_pct"]),
-            )
-            logger.debug(
-                "No alerts sent; worst position %s at %.0f%% P/L.",
-                worst.get("symbol"),
-                float(worst["pnl_pct"]) * 100,
-            )
-
 
 async def _stream_alerts(
     settings: Settings,
     account_number: str | None,
     eval_interval: float,
-    telegram_config: TelegramConfig,
     market_hours_only: bool = True,
     calendar_name: str = DEFAULT_MARKET_CALENDAR,
     open_time_str: str = DEFAULT_MARKET_OPEN,
     close_time_str: str = DEFAULT_MARKET_CLOSE,
     tz_name: str = DEFAULT_MARKET_TZ,
-    required_consecutive_ticks: int = DEFAULT_CONSECUTIVE_TICKS,
     strategy_refresh_interval: float = DEFAULT_STRATEGY_REFRESH_INTERVAL,
 ) -> None:
-    """Full streaming lifecycle: connect, subscribe, evaluate, reconnect.
+    """Full streaming lifecycle: connect, subscribe, record marks, reconnect.
 
     When ``market_hours_only`` is True (default), the loop gates on market
     hours: it sleeps efficiently through weekends, holidays, and overnight.
@@ -773,7 +544,7 @@ async def _stream_alerts(
                     len(streamer_symbols),
                 )
                 await streamer.subscribe(Quote, streamer_symbols, refresh_interval=0.5)
-                # Optional underlying quotes must not break option alerts.
+                # Optional underlying quotes must not break option marks.
                 with suppress(Exception):
                     await asyncio.wait_for(
                         streamer.subscribe(Quote, sorted({strategy.underlying for strategy in strategies})),
@@ -785,19 +556,16 @@ async def _stream_alerts(
                     _consume_quotes(streamer, cache, shutdown)
                 )
                 evaluator = asyncio.create_task(
-                    _evaluation_loop(
+                    _capture_loop(
                         strategies,
                         cache,
                         shutdown,
                         eval_interval,
-                        telegram_config,
-                        state_path=None,
                         market_hours_only=market_hours_only,
                         calendar_name=calendar_name,
                         open_time_str=open_time_str,
                         close_time_str=close_time_str,
                         tz_name=tz_name,
-                        required_consecutive_ticks=required_consecutive_ticks,
                         source_account=source_account,
                     )
                 )
@@ -900,35 +668,22 @@ async def run_stream_alert_monitor(
     market_open_time: str = DEFAULT_MARKET_OPEN,
     market_close_time: str = DEFAULT_MARKET_CLOSE,
     timezone: str = DEFAULT_MARKET_TZ,
-    required_consecutive_ticks: int | None = None,
     strategy_refresh_interval: float = DEFAULT_STRATEGY_REFRESH_INTERVAL,
 ) -> None:
-    """Entry point: load config, authenticate, and start the streaming alert loop.
+    """Entry point: load config, authenticate, and start recording live marks.
 
     Args:
         account: Override account number (else env/best guess).
-        eval_interval: Seconds between P/L threshold evaluations.
+        eval_interval: Seconds between market-hours and mark-capture checks.
         debug: Enable debug logging.
         market_hours_only: When True, gate streaming to US equity options RTH.
         market_open_time: Market open time as "HH:MM" in *timezone*.
         market_close_time: Market close time as "HH:MM" in *timezone*.
         timezone: IANA timezone name (default ``America/New_York``).
-        required_consecutive_ticks: Number of consecutive evaluation ticks a
-            profit/loss threshold must hold before an alert fires.  Defaults to
-            the ``TELEGRAM_ALERT_CONSECUTIVE_TICKS`` env var or 3.
         strategy_refresh_interval: Seconds between strategy re-fetches.
             When positions change the streamer reconnects cleanly (no back-off).
             Default: 60.
     """
-    if required_consecutive_ticks is None:
-        try:
-            required_consecutive_ticks = int(
-                os.getenv("TELEGRAM_ALERT_CONSECUTIVE_TICKS", str(DEFAULT_CONSECUTIVE_TICKS))
-            )
-        except ValueError:
-            required_consecutive_ticks = DEFAULT_CONSECUTIVE_TICKS
-    required_consecutive_ticks = max(1, required_consecutive_ticks)
-
     level = logging.DEBUG if debug else logging.INFO
 
     # Ensure our logger always has a handler; calling basicConfig is a no-op if
@@ -940,13 +695,11 @@ async def run_stream_alert_monitor(
     logger.setLevel(level)
 
     settings = Settings.from_env()
-    telegram_config = TelegramConfig.from_env()
     logger.info(
-        "Starting stream alert monitor for account %s "
-        "(eval every %.1fs, consecutive-ticks=%d, market-hours-only=%s, hours=%s-%s %s).",
+        "Starting trade mark stream for account %s "
+        "(eval every %.1fs, market-hours-only=%s, hours=%s-%s %s).",
         account or settings.account_number or "default",
         eval_interval,
-        required_consecutive_ticks,
         market_hours_only,
         market_open_time,
         market_close_time,
@@ -957,15 +710,13 @@ async def run_stream_alert_monitor(
         settings,
         account,
         eval_interval,
-        telegram_config,
         market_hours_only=market_hours_only,
         open_time_str=market_open_time,
         close_time_str=market_close_time,
         tz_name=timezone,
-        required_consecutive_ticks=required_consecutive_ticks,
         strategy_refresh_interval=strategy_refresh_interval,
     )
-    logger.info("Stream alert monitor stopped cleanly.")
+    logger.info("Trade mark stream stopped cleanly.")
 
 
 # ── standalone CLI (also usable from systemd) ────────────────────────────────
@@ -977,14 +728,14 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(
         prog="stream-alerts",
-        description="Real-time open-trade streaming alert monitor.",
+        description="Record live marks for open trades.",
     )
     parser.add_argument("--account", help="tastytrade account number (overrides env).")
     parser.add_argument(
         "--eval-interval",
         type=float,
         default=DEFAULT_EVAL_INTERVAL_SECONDS,
-        help=f"Seconds between P/L threshold evaluations (default: {DEFAULT_EVAL_INTERVAL_SECONDS}).",
+        help=f"Seconds between market-hours and mark-capture checks (default: {DEFAULT_EVAL_INTERVAL_SECONDS}).",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
     parser.add_argument(
@@ -992,16 +743,6 @@ def main() -> None:
         dest="market_hours_only",
         action="store_false",
         help="Disable market-hours gating; stream 24/7.",
-    )
-    parser.add_argument(
-        "--consecutive-ticks",
-        type=int,
-        default=None,
-        help=(
-            f"Consecutive evaluation ticks a profit/loss threshold must hold "
-            f"before firing (default: env TELEGRAM_ALERT_CONSECUTIVE_TICKS or "
-            f"{DEFAULT_CONSECUTIVE_TICKS})."
-        ),
     )
     parser.add_argument(
         "--strategy-refresh-interval",
@@ -1036,7 +777,6 @@ def main() -> None:
                 market_open_time=args.market_open_time,
                 market_close_time=args.market_close_time,
                 timezone=args.timezone,
-                required_consecutive_ticks=args.consecutive_ticks,
                 strategy_refresh_interval=args.strategy_refresh_interval,
             )
         )
