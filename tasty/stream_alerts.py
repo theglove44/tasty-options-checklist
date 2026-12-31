@@ -36,6 +36,7 @@ from tasty_checklist import (
     PositionLeg,
     QuotePoint,
     Settings,
+    capture_entry_ivrs,
     get_account,
     group_open_strategies,
     is_option_position,
@@ -325,6 +326,17 @@ def _strategy_keys(strategies: list[OpenStrategy]) -> tuple[str, ...]:
 # ── strategy refresh ─────────────────────────────────────────────────────────
 
 
+async def _capture_entry_ivrs(session: Any, strategies: list[OpenStrategy], source_account: str | None) -> None:
+    """Record IV rank for newly opened positions; a failure is retried on the next refresh."""
+    try:
+        stored = await capture_entry_ivrs(session, strategies, source_account)
+    except Exception as exc:
+        logger.warning("Entry IV rank capture failed: %s: %s", type(exc).__name__, exc)
+        return
+    if stored:
+        logger.info("Recorded entry IV rank for %d new position(s).", stored)
+
+
 async def _refresh_strategies(
     session: Any,
     settings: Settings,
@@ -333,6 +345,7 @@ async def _refresh_strategies(
     shutdown: asyncio.Event,
     reconnect: asyncio.Event,
     refresh_interval: float = DEFAULT_STRATEGY_REFRESH_INTERVAL,
+    source_account: str | None = None,
 ) -> None:
     """Periodically re-fetch open strategies and signal *reconnect* on change.
 
@@ -360,6 +373,8 @@ async def _refresh_strategies(
         except Exception as exc:
             logger.warning("Strategy refresh fetch failed: %s", exc)
             continue
+
+        await _capture_entry_ivrs(session, new_strategies, source_account)
 
         new_keys = _strategy_keys(new_strategies)
         if new_keys != initial_keys:
@@ -536,6 +551,8 @@ async def _stream_alerts(
                     account = await asyncio.wait_for(get_account(session, settings, account_number), timeout=2.0)
                     source_account = getattr(account, "account_number", None)
 
+            await _capture_entry_ivrs(session, strategies, source_account)
+
             # 2. Subscribe and stream.
             cache = QuoteCache()
             async with DXLinkStreamer(session) as streamer:
@@ -578,6 +595,7 @@ async def _stream_alerts(
                         shutdown,
                         reconnect,
                         refresh_interval=strategy_refresh_interval,
+                        source_account=source_account,
                     )
                 )
 

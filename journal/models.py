@@ -53,6 +53,17 @@ class TradeMark:
 
 
 @dataclass(frozen=True)
+class EntryIvrObservation:
+    """Broker IV rank read soon after a position was opened."""
+
+    source_account: str
+    symbol: str
+    opened_at: str
+    observed_at: str
+    ivr: float
+
+
+@dataclass(frozen=True)
 class TradeEvent:
     event_id: int | None
     trade_id: str

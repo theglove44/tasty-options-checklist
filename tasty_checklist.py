@@ -68,7 +68,7 @@ from journal.history_lifecycle_matches_preview import (
     normalize_match_status_filter,
 )
 from journal.history_lifecycle_preview import build_history_lifecycle_previews
-from journal.models import AccountBalanceSnapshot, JournalTrade, TradeEvent, TradeMark
+from journal.models import AccountBalanceSnapshot, EntryIvrObservation, JournalTrade, TradeEvent, TradeMark
 from journal.stats import (
     HOLDING_BUCKETS,
     LOSS_RISK_BUCKETS,
@@ -4908,6 +4908,87 @@ def journal_spot(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) and value > 0 else None
 
 
+# Weekly index roots have no IV rank of their own; the broker reports it on the index.
+IVR_SYMBOLS = {"SPXW": "SPX", "RUTW": "RUT", "NDXP": "NDX", "VIXW": "VIX"}
+ENTRY_IVR_MATCH_WINDOW = timedelta(minutes=5)
+
+
+def ivr_symbol(symbol: str) -> str:
+    return IVR_SYMBOLS.get(symbol.upper(), symbol.upper())
+
+
+def opened_on_market_date(opened_at: datetime, now: datetime) -> bool:
+    return opened_at.astimezone(MARKET_TIMEZONE).date() == now.astimezone(MARKET_TIMEZONE).date()
+
+
+async def capture_entry_ivrs(
+    session: Any, strategies: list[OpenStrategy], source_account: str | None, now: datetime | None = None,
+) -> int:
+    """Store the IV rank for positions opened today that have no reading yet; return how many were stored."""
+    if not source_account or not DB_PATH.is_file():
+        return 0
+    now = now or datetime.now(timezone.utc)
+    opened = {
+        (ivr_symbol(strategy.underlying), strategy.created_at.astimezone(timezone.utc).isoformat())
+        for strategy in strategies
+        if strategy.created_at is not None and opened_on_market_date(strategy.created_at, now)
+    }
+    if not opened:
+        return 0
+    known = {(row.symbol, row.opened_at) for row in journal_db.list_entry_ivrs(source_account, DB_PATH)}
+    pending = sorted(opened - known)
+    if not pending:
+        return 0
+    ivrs = await asyncio.wait_for(collect_ivrs(session, sorted({symbol for symbol, _ in pending})), timeout=5.0)
+    stored = 0
+    for symbol, opened_at in pending:
+        ivr = ivrs.get(symbol)
+        if ivr is None or not math.isfinite(ivr):
+            continue
+        journal_db.record_entry_ivr(
+            EntryIvrObservation(source_account, symbol, opened_at, now.astimezone(timezone.utc).isoformat(), ivr), DB_PATH,
+        )
+        stored += 1
+    return stored
+
+
+def observed_entry_ivr(
+    observations: list[EntryIvrObservation], symbol: str, opened_at: datetime | None,
+) -> float | None:
+    if opened_at is None or opened_at.tzinfo is None:
+        return None
+    gaps = [
+        (abs(datetime.fromisoformat(row.opened_at) - opened_at), row.ivr)
+        for row in observations
+        if row.symbol == ivr_symbol(symbol)
+    ]
+    gap, ivr = min(gaps, default=(None, None))
+    return ivr if gap is not None and gap <= ENTRY_IVR_MATCH_WINDOW else None
+
+
+def attach_entry_ivrs(source_account: str | None, live_opened_at: dict[str, datetime | None]) -> int:
+    """Fill a missing entry IV rank from the reading stored when the position opened."""
+    observations = journal_db.list_entry_ivrs(source_account, DB_PATH) if source_account else []
+    if not observations:
+        return 0
+    attached = 0
+    for trade in journal_db.list_trades({"limit": 100000}, DB_PATH):
+        if trade.ivr_entry is not None or trade.source_account != source_account:
+            continue
+        opened_at = live_opened_at.get(trade.trade_id)
+        if opened_at is None:
+            try:
+                # Date-only values parse without a timezone and are never matched.
+                opened_at = datetime.fromisoformat(trade.opened_at)
+            except (TypeError, ValueError):
+                continue
+        ivr = observed_entry_ivr(observations, trade.symbol, opened_at)
+        if ivr is not None:
+            journal_db.upsert_trade(replace(trade, ivr_entry=ivr), DB_PATH)
+            attached += 1
+    return attached
+
+
 def record_open_trade_marks(
     strategies: list[OpenStrategy],
     quotes: dict[str, QuotePoint],
@@ -7641,6 +7722,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     adjustment_candidates: list[tuple[JournalTrade, OpenStrategy, str, str]] = []
     tracked_by_id = {existing.trade_id: existing for existing in existing_lifecycles}
     new_trades = []
+    live_opened_at: dict[str, datetime | None] = {}
     for strategy in strategies:
         trade = journal_trade_from_strategy(strategy, source_account, today)
         tracked = tracked_by_id.get(trade.trade_id)
@@ -7670,10 +7752,13 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         active_ids.add(trade.trade_id)
         if not tracked and not lifecycle:
             new_trades.append(trade)
+            live_opened_at[trade.trade_id] = strategy.created_at
         elif journal_db.upsert_trade(trade, DB_PATH):
             imported += 1
     if new_trades:
-        symbols = sorted({trade.symbol.upper() for trade in new_trades})
+        symbols = sorted({ivr_symbol(trade.symbol) for trade in new_trades})
+        observations = journal_db.list_entry_ivrs(source_account, DB_PATH) if source_account else []
+        now = datetime.now(timezone.utc)
         ivrs = {}
         if args.quote_timeout > 0:
             try:
@@ -7681,7 +7766,11 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
             except Exception:
                 pass
         for trade in new_trades:
-            ivr = ivrs.get(trade.symbol.upper())
+            opened_at = live_opened_at[trade.trade_id]
+            ivr = observed_entry_ivr(observations, trade.symbol, opened_at)
+            # A reading taken on a later day is not the IV rank at entry, so leave it blank.
+            if ivr is None and (opened_at is None or opened_on_market_date(opened_at, now)):
+                ivr = ivrs.get(ivr_symbol(trade.symbol))
             trade = replace(
                 trade,
                 underlying_price_entry=journal_spot(underlying_prices.get(trade.symbol)),
@@ -7725,6 +7814,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         other_history_imported, other_history_skipped = await backfill_other_history_trades(
             session, account, source_account, other_history_days, debug_fills
         )
+    entry_ivrs_attached = attach_entry_ivrs(source_account, live_opened_at)
     fee_evidence_status: str | None = None
     fee_evidence_days = max(index_history_days, other_history_days)
     if account is not None and source_account and fee_evidence_days > 0:
@@ -7796,6 +7886,7 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     lines = [
         f"open strategies synced {len(strategies)}",
         f"rows created/updated {imported}",
+        f"entry IV ranks attached {entry_ivrs_attached}",
         f"adjusted lifecycles {adjusted}",
         f"review lifecycles {review}",
         f"split lifecycle repairs {split_repaired}",

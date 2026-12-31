@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from .models import (
     AccountBalanceSnapshot,
+    EntryIvrObservation,
     JournalTrade,
     NormalizedHistoryFill,
     RawAccountTransaction,
@@ -38,6 +39,17 @@ CREATE TABLE IF NOT EXISTS trade_marks (
     ivr REAL,
     source TEXT NOT NULL,
     PRIMARY KEY (trade_id, mark_date)
+)
+"""
+
+ENTRY_IVR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS entry_ivr_observations (
+    source_account TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    ivr REAL NOT NULL,
+    PRIMARY KEY (source_account, symbol, opened_at)
 )
 """
 
@@ -322,6 +334,7 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
         conn.execute(SCHEMA)
         conn.execute(EVENT_SCHEMA)
         conn.execute(TRADE_MARK_SCHEMA)
+        conn.execute(ENTRY_IVR_SCHEMA)
         conn.execute(RAW_ACCOUNT_TRANSACTION_SCHEMA)
         conn.execute(NORMALIZED_HISTORY_FILL_SCHEMA)
         conn.execute(ACCOUNT_BALANCE_SNAPSHOT_SCHEMA)
@@ -696,6 +709,38 @@ def upsert_trade_mark(mark: TradeMark, path: Path = DEFAULT_DB_PATH) -> None:
             """,
             data,
         )
+
+
+def record_entry_ivr(observation: EntryIvrObservation, path: Path = DEFAULT_DB_PATH) -> None:
+    """Keep the first reading for a position; it is the closest to the open."""
+    data = asdict(observation)
+    with closing(connect(path)) as conn, conn:
+        conn.execute(ENTRY_IVR_SCHEMA)
+        conn.execute(
+            f"""
+            INSERT INTO entry_ivr_observations ({", ".join(data)})
+            VALUES ({", ".join(f":{column}" for column in data)})
+            ON CONFLICT(source_account, symbol, opened_at) DO NOTHING
+            """,
+            data,
+        )
+
+
+def list_entry_ivrs(source_account: str, path: Path = DEFAULT_DB_PATH) -> list[EntryIvrObservation]:
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_ivr_observations'"
+        ).fetchone():
+            return []
+        return [
+            EntryIvrObservation(**dict(row))
+            for row in conn.execute(
+                "SELECT * FROM entry_ivr_observations WHERE source_account = ? ORDER BY opened_at", (source_account,)
+            )
+        ]
 
 
 def read_trade_marks(conn: sqlite3.Connection, trade_id: str) -> list[TradeMark]:
