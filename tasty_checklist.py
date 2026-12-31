@@ -2491,14 +2491,10 @@ class DXLinkScanMarketData:
 
 
 def _ivr_from_metric(metric: Any) -> float | None:
-    for attr in ("tw_implied_volatility_index_rank", "tos_implied_volatility_index_rank", "implied_volatility_index_rank"):
-        value = getattr(metric, attr, None)
-        parsed = _float_or_none(value)
-        if parsed is not None:
-            if 0 <= parsed <= 1:
-                parsed *= 100
-            return round(parsed, 2)
-    return None
+    # Only the tos rank matches the tastytrade portal; the tw rank is a different measure, so never fall back to it.
+    parsed = _float_or_none(getattr(metric, "tos_implied_volatility_index_rank", None))
+    # The API sends a fraction that can fall outside 0-1 (1.013 is 101.3%), so always scale.
+    return round(parsed * 100, 2) if parsed is not None else None
 
 
 async def collect_ivrs(session: Any, symbols: list[str]) -> dict[str, float | None]:
