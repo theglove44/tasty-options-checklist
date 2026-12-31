@@ -35,6 +35,7 @@ Do not describe planned or desired behavior as current behavior.
 - `GreekPoint` stores delta and theta, defaulting missing event values to `0.0`.
 - Single-symbol `scan` exits when no greeks are received.
 - `scan-watchlist` can mark a symbol `[NO-DATA] no greeks`.
+- IVR is `tos-implied-volatility-index-rank` from `GET /market-metrics`, times 100. This is the IV Rank the tastytrade portal shows. The `tw-` rank is a different measure and is never used; a missing `tos-` rank means no IVR. The value can exceed 100.
 - Watchlist scans can print `Data quality` with DXLink quote/greek availability.
 - `scan-watchlist` opens one shared DXLink streamer for candidate market data during the command run when a real session is available.
 - Watchlist candidate market data is stored in an in-memory `MarketDataSnapshotCache` with quote/Greek timestamps and source.

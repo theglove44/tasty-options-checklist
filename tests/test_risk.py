@@ -1359,10 +1359,34 @@ def test_watchlist_ivr_prefilter_skips_symbols_below_min_before_scan():
     assert skipped[0].note.startswith("[LOW-IVR]")
 
 
-def test_ivr_metric_fraction_is_reported_on_percent_scale():
-    metric = SimpleNamespace(tw_implied_volatility_index_rank=0.36)
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("0.317835671", 31.78), (0.36, 36), (0, 0), (1, 100), ("1.013", 101.3), ("-0.02", -2)],
+)
+def test_ivr_metric_fraction_is_reported_on_percent_scale(raw, expected):
+    metric = SimpleNamespace(tos_implied_volatility_index_rank=raw)
 
-    assert _ivr_from_metric(metric) == 36
+    assert _ivr_from_metric(metric) == expected
+
+
+def test_ivr_metric_uses_tos_rank_over_other_ranks():
+    metric = SimpleNamespace(
+        tw_implied_volatility_index_rank=0.387932321,
+        tos_implied_volatility_index_rank=0.317835671,
+        implied_volatility_index_rank="0.387932321",
+    )
+
+    assert _ivr_from_metric(metric) == 31.78
+
+
+def test_ivr_metric_does_not_fall_back_when_tos_rank_is_missing():
+    metric = SimpleNamespace(
+        tw_implied_volatility_index_rank=0.387932321,
+        tos_implied_volatility_index_rank=None,
+        implied_volatility_index_rank="0.387932321",
+    )
+
+    assert _ivr_from_metric(metric) is None
 
 
 def test_low_ivr_symbols_are_not_sent_to_full_scan():
