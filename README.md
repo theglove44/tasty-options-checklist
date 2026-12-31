@@ -154,6 +154,9 @@ alerts:
 
 Every refresh interval it re-reads open positions from the broker. If a
 position was opened, closed, or resized, it reconnects to stream the new set.
+It also records the IV rank for each newly opened position. `sync-journal`
+copies that reading to the trade as its entry IV rank, including trades that
+were opened and closed between syncs.
 
 ### Keep The Journal Current
 
