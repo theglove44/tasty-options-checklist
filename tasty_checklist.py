@@ -7959,12 +7959,13 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
             other_dashboard_status = f"Other-trades dashboard update failed {error}"
+    settling_notes = [
+        f"{symbol} {expiration.isoformat()} still settling at the broker; left unchanged until a later sync"
+        for symbol, expiration in sorted(settling)
+    ]
     lines = [
         f"open strategies synced {len(strategies)}",
-        *(
-            f"{symbol} {expiration.isoformat()} still settling at the broker; left unchanged until a later sync"
-            for symbol, expiration in sorted(settling)
-        ),
+        *settling_notes,
         f"rows created/updated {imported}",
         f"entry IV ranks attached {entry_ivrs_attached}",
         f"adjusted lifecycles {adjusted}",
@@ -8004,7 +8005,10 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         for status in (fee_evidence_status, dashboard_transaction_status, dashboard_status, other_dashboard_status)
         if status and "failed" in status.lower()
     ]
-    summary = f"Journal synced: {len(strategies)} open strategies, {imported} rows created or updated."
+    summary = " ".join([
+        f"Journal synced: {len(strategies)} open strategies, {imported} rows created or updated.",
+        *(f"{note}." for note in settling_notes),
+    ])
     if warnings:
         return JournalSyncOutcome("warning", f"{summary} {' '.join(warnings)}")
     return JournalSyncOutcome("success", f"{summary} Dashboard rebuilt.")

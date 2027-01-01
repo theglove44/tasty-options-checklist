@@ -117,7 +117,7 @@ def sync(tmp_path, monkeypatch, history):
             account=None, quote_timeout=1, debug=False, index_0dte_backfill_days=0,
             other_history_backfill_days=30, no_dashboard=True,
         )
-        asyncio.run(checklist.sync_journal(args))
+        run.message = asyncio.run(checklist.sync_journal(args)).message
         return db.list_trades({"limit": 100}, path)
 
     run.path = path
@@ -135,6 +135,7 @@ def test_sync_leaves_half_settled_trade_alone_then_closes_it(sync, capsys):
     assert [(row.symbol, row.status) for row in rows.values()] == [("ABC", "OPEN")]
     assert db.list_trade_events(trade.trade_id, sync.path) == []
     assert "XSP 2026-12-31 still settling" in capsys.readouterr().out
+    assert "XSP 2026-12-31 still settling" in sync.message
 
     rows = {row.trade_id: row for row in sync(other, OPENING + EXERCISED + EXPIRED)}
     closed = rows.pop(trade.trade_id)
