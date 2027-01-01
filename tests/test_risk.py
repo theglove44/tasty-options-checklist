@@ -3599,6 +3599,8 @@ def test_sync_journal_handles_long_call_without_entry_credit(monkeypatch, tmp_pa
     monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
     monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
     monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
+    # These fixtures use fixed dates but model positions before expiry.
+    monkeypatch.setattr(checklist_module, "expiry_has_passed", lambda expiration, now: False)
 
     asyncio.run(sync_journal(SimpleNamespace(account=None, quote_timeout=0, debug=False)))
     rows = journal_db.list_trades({"limit": 10}, db_path)
@@ -3993,6 +3995,8 @@ def install_sync_journal_fakes(monkeypatch, strategies, db_path, fills, captured
     monkeypatch.setattr(checklist_module, "make_session", lambda settings: object())
     monkeypatch.setattr(checklist_module, "get_account", fake_get_account)
     monkeypatch.setattr(checklist_module, "live_open_strategy_context", fake_live_open_strategy_context)
+    # These fixtures use fixed dates but model positions before expiry.
+    monkeypatch.setattr(checklist_module, "expiry_has_passed", lambda expiration, now: False)
     monkeypatch.setattr(checklist_module, "fetch_recent_closing_fills", fake_fetch_recent_closing_fills)
     monkeypatch.setattr(checklist_module, "backfill_index_0dte_history_trades", fake_backfill_index_0dte_history_trades)
 
