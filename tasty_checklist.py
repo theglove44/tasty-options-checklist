@@ -7627,6 +7627,75 @@ async def repair_closed_unknown_journal_trades(
     return repaired, still_unknown
 
 
+def expiry_has_passed(expiration: date, now: datetime) -> bool:
+    market_now = now.astimezone(MARKET_TIMEZONE)
+    return expiration < market_now.date() or (expiration == market_now.date() and market_now.hour >= 16)
+
+
+async def settling_expiries(
+    session: Any,
+    account: Any,
+    strategies: list[OpenStrategy],
+    open_trades: list[JournalTrade],
+    now: datetime | None = None,
+) -> set[tuple[str, date]]:
+    """Find expired positions the broker has only partly removed.
+
+    Expired legs leave the account at different times, so what remains can look like an adjusted or new trade.
+    """
+    now = now or datetime.now(timezone.utc)
+    live: dict[tuple[str, date], dict[tuple[str, float], int]] = {}
+    for strategy in strategies:
+        if not expiry_has_passed(strategy.expiration, now):
+            continue
+        contracts = live.setdefault((strategy.underlying.upper(), strategy.expiration), {})
+        for leg in strategy.legs:
+            contract = (leg.option_type.lower(), round(leg.strike, 3))
+            contracts[contract] = contracts.get(contract, 0) + leg.quantity
+    if not live:
+        return set()
+
+    journal: dict[tuple[str, date], dict[tuple[str, float], int]] = {key: {} for key in live}
+    start = min(expiration for _, expiration in live)
+    for trade in open_trades:
+        for leg in parse_journal_legs(trade):
+            key = (trade.symbol.upper(), leg.expiration)
+            if key not in live:
+                continue
+            contract = (leg.option_type.lower(), round(leg.strike, 3))
+            journal[key][contract] = journal[key].get(contract, 0) + leg.quantity
+            start = min(start, journal_date(trade.opened_at) or start)
+    try:
+        records = await fetch_account_history(session, account, start, now.date(), None)
+    except Exception:
+        # Without history a settled leg cannot be told from a closed one, so wait for the next sync.
+        return set(live)
+
+    settled: set[tuple[str, date]] = set()
+    closed: dict[tuple[str, date], set[tuple[str, float]]] = {key: set() for key in live}
+    for record in records:
+        raw = record.get("raw", record)
+        parsed = parse_option_symbol(str(raw_history_value(raw, "symbol", "instrument-symbol") or "")) if isinstance(raw, dict) else None
+        key = (parsed["underlying"], parsed["expiration"]) if parsed else None
+        if key not in live:
+            continue
+        fill = history_fill_from_raw(raw)
+        if fill is not None:
+            if normalize_order_action(fill.action) in {"sell to close", "buy to close"}:
+                closed[key].add((parsed["option_type"], round(parsed["strike"], 3)))
+        elif normalize_history_subtype(raw_history_value(raw, "transaction-type", "transaction_type")) == "receive deliver":
+            # Ignore early assignments; only removals from the expiration date on are settlement.
+            removed_on = str(raw_history_value(raw, "executed-at", "executed_at", "transaction-date", "transaction_date") or "")[:10]
+            if removed_on >= key[1].isoformat():
+                settled.add(key)
+    for key, contracts in journal.items():
+        missing = {contract for contract, quantity in contracts.items() if abs(live[key].get(contract, 0)) < abs(quantity)}
+        # The position list can update before the history does.
+        if missing - closed[key]:
+            settled.add(key)
+    return settled
+
+
 async def reconcile_missing_journal_trades(
     session: Any,
     account: Any,
@@ -7719,6 +7788,13 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
     review = 0
     debug_adjustment_blocks: list[str] = []
     existing_lifecycles = journal_db.open_trades(source_account, DB_PATH)
+    settling = await settling_expiries(session, account, strategies, existing_lifecycles)
+    if settling:
+        strategies = [item for item in strategies if (item.underlying.upper(), item.expiration) not in settling]
+        active_ids.update(
+            trade.trade_id for trade in existing_lifecycles
+            if any((trade.symbol.upper(), leg.expiration) in settling for leg in parse_journal_legs(trade))
+        )
     adjustment_candidates: list[tuple[JournalTrade, OpenStrategy, str, str]] = []
     tracked_by_id = {existing.trade_id: existing for existing in existing_lifecycles}
     new_trades = []
@@ -7883,8 +7959,13 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}" if debug_fills else type(exc).__name__
             other_dashboard_status = f"Other-trades dashboard update failed {error}"
+    settling_notes = [
+        f"{symbol} {expiration.isoformat()} still settling at the broker; left unchanged until a later sync"
+        for symbol, expiration in sorted(settling)
+    ]
     lines = [
         f"open strategies synced {len(strategies)}",
+        *settling_notes,
         f"rows created/updated {imported}",
         f"entry IV ranks attached {entry_ivrs_attached}",
         f"adjusted lifecycles {adjusted}",
@@ -7924,7 +8005,10 @@ async def sync_journal(args: argparse.Namespace) -> JournalSyncOutcome:
         for status in (fee_evidence_status, dashboard_transaction_status, dashboard_status, other_dashboard_status)
         if status and "failed" in status.lower()
     ]
-    summary = f"Journal synced: {len(strategies)} open strategies, {imported} rows created or updated."
+    summary = " ".join([
+        f"Journal synced: {len(strategies)} open strategies, {imported} rows created or updated.",
+        *(f"{note}." for note in settling_notes),
+    ])
     if warnings:
         return JournalSyncOutcome("warning", f"{summary} {' '.join(warnings)}")
     return JournalSyncOutcome("success", f"{summary} Dashboard rebuilt.")
